@@ -39,12 +39,16 @@ export interface SceneModelAssetSubmesh<Image = SceneModelImage> {
 }
 
 /**
- * One mesh of the asset, in the canonical vertex layout the Swift engine
- * pins (`SceneModelAssetLoader.makeVertexDescriptor`): position xyz,
- * normal xyz, uv, interleaved, 8 floats and 32 bytes per vertex.
+ * One mesh of the asset:
+ * - Rigid (`isSkinned` false/undefined): canonical 32-byte vertex layout
+ *   (`SceneModelVertexLayout`): position xyz, normal xyz, uv (`Float32Array`).
+ * - Skinned (`isSkinned` true): canonical 56-byte interleaved skinned vertex
+ *   layout (`SceneModelSkinnedVertexLayout`): position float32x3 @0, normal
+ *   float32x3 @12, uv float32x2 @24, joints uint16x4 @32, weights float32x4 @40
+ *   (`Uint8Array`).
  */
 export interface SceneModelAssetMesh<Image = SceneModelImage> {
-  readonly vertices: Float32Array;
+  readonly vertices: Float32Array | Uint8Array;
   /** Triangle list. */
   readonly indices: Uint32Array;
   /**
@@ -52,10 +56,13 @@ export interface SceneModelAssetMesh<Image = SceneModelImage> {
    * mesh-local, and a mesh placed by node transforms carries them into the
    * draw. A glTF mesh several nodes instance appears once per node, with the
    * same `vertices` and `indices` arrays (a GPU store can share their
-   * buffers by identity).
+   * buffers by identity). Per glTF 2.0 §3.7.3.1, skinned meshes carry the
+   * identity matrix here so joint matrices alone deform them.
    */
   readonly localTransform: Mat4;
   readonly submeshes: readonly SceneModelAssetSubmesh<Image>[];
+  /** True when `vertices` uses the 56-byte skinned layout (`SceneModelSkinnedVertexLayout`). */
+  readonly isSkinned?: boolean;
 }
 
 /** A parsed asset: what the GPU side uploads, and the bounds that size and cull the model. */
@@ -76,6 +83,16 @@ export const SceneModelVertexLayout = Object.freeze({
   positionOffset: 0,
   normalOffset: 12,
   uvOffset: 24,
+});
+
+/** The canonical 56-byte interleaved skinned vertex layout (matching `scene-model-skinned.wgsl`). */
+export const SceneModelSkinnedVertexLayout = Object.freeze({
+  stride: 56,
+  positionOffset: 0,
+  normalOffset: 12,
+  uvOffset: 24,
+  jointsOffset: 32,
+  weightsOffset: 40,
 });
 
 export type SceneModelAssetLoadErrorKind = "unsupportedFormat" | "unreadableAsset" | "meshConversionFailed";

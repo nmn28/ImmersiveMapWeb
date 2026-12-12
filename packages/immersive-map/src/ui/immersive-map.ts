@@ -367,6 +367,7 @@ export class ImmersiveMapRenderer {
   private readonly occlusionGpu: GroundReliefOcclusionGpu | undefined;
   private reliefCasters: GroundReliefShadowCasterSubsystem | undefined;
   private readonly surroundingsListeners = new Set<(surroundings: ImmersiveMapTerrainSurroundings | null) => void>();
+  private readonly reliefLoadedListeners = new Set<() => void>();
   private lastSurroundings: ImmersiveMapTerrainSurroundings | null = null;
   /** The render camera the terrain follow was given to: a new camera gets it again. */
   private followedCamera: object | undefined;
@@ -614,6 +615,10 @@ export class ImmersiveMapRenderer {
       this.relief = new GroundReliefRuntime(settings, source, this.reliefGpu);
       this.relief.store.invalidate = () => {
         if (!this.destroyed) this.loop.requestFrame("tileAvailable");
+      };
+      this.relief.store.onTileLoaded = () => {
+        if (this.destroyed) return;
+        for (const listener of this.reliefLoadedListeners) listener();
       };
     }
     const placement = new PlacementPipeline(device, {
@@ -1156,6 +1161,21 @@ export class ImmersiveMapRenderer {
     return this.lastSurroundings;
   }
 
+  /**
+   * The terrain height in metres at `(longitude, latitude)` in degrees,
+   * bilinearly sampled from the finest loaded relief tile covering the point.
+   * Returns `undefined` if relief is disabled or no tile covers the coordinate yet.
+   */
+  elevation(longitude: number, latitude: number): number | undefined {
+    return this.relief?.elevation(longitude, latitude);
+  }
+
+  /** Every terrain tile that lands in the relief store. Returns the function that stops the listening. */
+  onReliefLoaded(listener: () => void): () => void {
+    this.reliefLoadedListeners.add(listener);
+    return () => this.reliefLoadedListeners.delete(listener);
+  }
+
   private publishTerrainSurroundings(surroundings: ImmersiveMapTerrainSurroundings | null): void {
     if (terrainSurroundingsEqual(surroundings, this.lastSurroundings)) return;
     this.lastSurroundings = surroundings;
@@ -1324,6 +1344,7 @@ export class ImmersiveMapRenderer {
     this.frameListeners.clear();
     this.tileListeners.clear();
     this.surroundingsListeners.clear();
+    this.reliefLoadedListeners.clear();
     this.selectionHandler.syncController(null);
     this.pins.clearChangeHandler(this);
     this.pinTapListeners.clear();
@@ -1518,7 +1539,17 @@ export class ImmersiveMapRenderer {
     this.pinFrame = { cameraUniform: { matrix: projectionView, eye: cameraFrame.cameraEye }, presentation, screenMatrix: cameraFrame.cameraMatrices.screen, timeSeconds: now };
     this.layerFrame = layerFrameOf(presentation, cameraFrame, reliefFrame?.isActive ?? false);
     this.tileGridFrame = tileGridFrameOf(presentation, cameraFrame);
-    this.sceneModelFrame = { drawWidth: width, drawHeight: height, projectionView: cameraFrame.cameraMatrices.projectionView, cameraEye: cameraFrame.cameraEye, presentation, timeSeconds: now, frameIndex: this.frameNumber };
+    this.sceneModelFrame = {
+      drawWidth: width,
+      drawHeight: height,
+      projectionView: cameraFrame.cameraMatrices.projectionView,
+      cameraEye: cameraFrame.cameraEye,
+      presentation,
+      timeSeconds: now,
+      frameIndex: this.frameNumber,
+      relief: reliefFrame,
+      tileZoomLevel: visibleContent.tileZoomLevel,
+    };
     this.modelTileFrame = {
       renderSurfaceMode: presentation.renderSurfaceMode,
       planningZoom: cameraFrame.planningZoom,

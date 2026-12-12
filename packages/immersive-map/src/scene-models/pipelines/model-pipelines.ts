@@ -34,6 +34,7 @@ import type { StandingPipelines } from "../../tile/pipelines/standing-pipelines.
 import type { TilePipelineContext } from "../../tile/pipelines/tile-pipeline.ts";
 import modelTileSource from "../shaders/model-tile.wgsl?raw";
 import sceneModelSource from "../shaders/scene-model.wgsl?raw";
+import skinnedSceneModelSource from "../shaders/scene-model-skinned.wgsl?raw";
 import { stageEntry } from "../../render/core/stage-constants.ts";
 
 /** The 16-byte vertex of a model tile (`ModelTileContents.vertexStride`). */
@@ -42,8 +43,14 @@ export const MODEL_TILE_VERTEX_STRIDE = 16;
 /** The scene models' canonical interleaved vertex: position @0, normal @12, uv @24 (Swift `SceneModelAssetLoader`). */
 export const SceneModelVertexLayout = { stride: 32, normalOffset: 12, uvOffset: 24 } as const;
 
+/** The skinned scene models' canonical 56-byte interleaved vertex: position @0, normal @12, uv @24, joints @32, weights @40. */
+export const SceneModelSkinnedVertexLayout = { stride: 56, normalOffset: 12, uvOffset: 24, jointsOffset: 32, weightsOffset: 40 } as const;
+
 /** One scene model draw's record (scene-model.wgsl `SceneModelDraw`): a matrix and four vec4f. */
 export const SCENE_MODEL_DRAW_BYTES = 128;
+
+/** One skinned scene model draw's record (scene-model-skinned.wgsl `SkinnedSceneModelDraw`): 128 bytes. */
+export const SKINNED_SCENE_MODEL_DRAW_BYTES = 128;
 
 /**
  * The model tile vertex through the formats WebGPU has (no three-component
@@ -82,6 +89,26 @@ const sceneModelPositionLayout: GPUVertexBufferLayout = {
   attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }],
 };
 
+const skinnedSceneModelVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: SceneModelSkinnedVertexLayout.stride,
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 1, offset: SceneModelSkinnedVertexLayout.normalOffset, format: "float32x3" },
+    { shaderLocation: 2, offset: SceneModelSkinnedVertexLayout.uvOffset, format: "float32x2" },
+    { shaderLocation: 3, offset: SceneModelSkinnedVertexLayout.jointsOffset, format: "uint16x4" },
+    { shaderLocation: 4, offset: SceneModelSkinnedVertexLayout.weightsOffset, format: "float32x4" },
+  ],
+};
+
+const skinnedSceneModelCasterVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: SceneModelSkinnedVertexLayout.stride,
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 3, offset: SceneModelSkinnedVertexLayout.jointsOffset, format: "uint16x4" },
+    { shaderLocation: 4, offset: SceneModelSkinnedVertexLayout.weightsOffset, format: "float32x4" },
+  ],
+};
+
 const P = TileSourceStencilPriority;
 
 /** The scene depth with the surface mask bit raised where the model lands (Swift `sceneModelSurfaceMaskState`). */
@@ -118,6 +145,10 @@ type Built = {
   sceneModelFootprintRaise: GPURenderPipeline;
   sceneModelFootprintLower: GPURenderPipeline;
   sceneModelCaster: GPURenderPipeline;
+  skinnedSceneModel: GPURenderPipeline;
+  skinnedSceneModelHoleInside: GPURenderPipeline;
+  skinnedSceneModelHoleOutside: GPURenderPipeline;
+  skinnedSceneModelCaster: GPURenderPipeline;
 };
 
 export class ModelPipelines {
@@ -127,6 +158,8 @@ export class ModelPipelines {
   readonly sceneModelTextureLayout: GPUBindGroupLayout;
   /** The scene models' own per-draw records (group 1): their record is larger than the shared one. */
   readonly sceneModelDrawLayout: GPUBindGroupLayout;
+  /** The skinned scene models' per-draw records (binding 0) and joint matrices (binding 1) in group 1. */
+  readonly skinnedSceneModelDrawLayout: GPUBindGroupLayout;
   /** The model tiles' sampler: no repeat (a tile's coordinates stay in the unit square), anisotropic (a facade is seen at a slant more often than head on). */
   readonly modelTileSampler: GPUSampler;
   /** The scene models' sampler: repeat, as Model I/O assets expect. */
@@ -158,6 +191,13 @@ export class ModelPipelines {
     this.sceneModelDrawLayout = device.createBindGroupLayout({
       label: "scene model draws",
       entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", minBindingSize: SCENE_MODEL_DRAW_BYTES } }],
+    });
+    this.skinnedSceneModelDrawLayout = device.createBindGroupLayout({
+      label: "skinned scene model draws",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", minBindingSize: SKINNED_SCENE_MODEL_DRAW_BYTES } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", minBindingSize: 64 } },
+      ],
     });
     this.modelTileSampler = device.createSampler({
       label: "model tile textures",
@@ -210,14 +250,18 @@ export class ModelPipelines {
     const variant = (source: string) => clipDistanceVariant(prefix + "\n" + source, this.clipDistances);
     const tileCode = variant(modelTileSource);
     const sceneCode = variant(sceneModelSource);
+    const skinnedCode = variant(skinnedSceneModelSource);
     const tileModule = device.createShaderModule({ label: "model tile", code: tileCode });
     const sceneModule = device.createShaderModule({ label: "scene model", code: sceneCode });
+    const skinnedModule = device.createShaderModule({ label: "skinned scene model", code: skinnedCode });
     const s = this.standing;
     const tileLayout = device.createPipelineLayout({ bindGroupLayouts: [s.standingFrameLayout, s.drawLayout, this.modelTileTextureLayout] });
     const tileCasterLayout = device.createPipelineLayout({ bindGroupLayouts: [s.emptyLayout, s.drawLayout] });
     const sceneLayout = device.createPipelineLayout({ bindGroupLayouts: [s.standingFrameLayout, this.sceneModelDrawLayout, this.sceneModelTextureLayout] });
     const sceneFootprintLayout = device.createPipelineLayout({ bindGroupLayouts: [s.standingFrameLayout, this.sceneModelDrawLayout] });
     const sceneCasterLayout = device.createPipelineLayout({ bindGroupLayouts: [s.emptyLayout, this.sceneModelDrawLayout] });
+    const skinnedSceneLayout = device.createPipelineLayout({ bindGroupLayouts: [s.standingFrameLayout, this.skinnedSceneModelDrawLayout, this.sceneModelTextureLayout] });
+    const skinnedSceneCasterLayout = device.createPipelineLayout({ bindGroupLayouts: [s.emptyLayout, this.skinnedSceneModelDrawLayout] });
     const multisample = { count: sampleCount };
     // The models are wound counter-clockwise seen from outside.
     const opaque: GPUPrimitiveState = { topology: "triangle-list", frontFace: "ccw", cullMode: "back" };
@@ -236,6 +280,15 @@ export class ModelPipelines {
       layout: sceneLayout,
       vertex: { module: sceneModule, ...stageEntry(sceneCode, "sceneModelVertex", { kSceneModelClipsBelowGround: clips ? 1 : 0 }), buffers: [sceneModelVertexLayout] },
       fragment: { module: sceneModule, ...stageEntry(sceneCode, "sceneModelFragment", { kSceneModelClipsBelowGround: clips ? 1 : 0 }), targets: [{ format: colorFormat }] },
+      primitive: opaque,
+      depthStencil,
+      multisample,
+    });
+    const skinnedSceneModel = (label: string, clips: boolean, depthStencil: GPUDepthStencilState): GPURenderPipelineDescriptor => ({
+      label,
+      layout: skinnedSceneLayout,
+      vertex: { module: skinnedModule, ...stageEntry(skinnedCode, "skinnedSceneModelVertex", { kSceneModelClipsBelowGround: clips ? 1 : 0 }), buffers: [skinnedSceneModelVertexLayout] },
+      fragment: { module: skinnedModule, ...stageEntry(skinnedCode, "skinnedSceneModelFragment", { kSceneModelClipsBelowGround: clips ? 1 : 0 }), targets: [{ format: colorFormat }] },
       primitive: opaque,
       depthStencil,
       multisample,
@@ -269,6 +322,16 @@ export class ModelPipelines {
         label: "scene model caster",
         layout: sceneCasterLayout,
         vertex: { module: sceneModule, entryPoint: "sceneModelShadowVertex", buffers: [sceneModelPositionLayout] },
+        primitive: both,
+        depthStencil: casterDepth,
+      },
+      skinnedSceneModel: skinnedSceneModel("skinned scene model", false, surfaceMask(depthStencilFormat)),
+      skinnedSceneModelHoleInside: skinnedSceneModel("skinned scene model in its ground hole", false, holeTest(depthStencilFormat)),
+      skinnedSceneModelHoleOutside: skinnedSceneModel("skinned scene model outside its ground hole", true, holeTest(depthStencilFormat)),
+      skinnedSceneModelCaster: {
+        label: "skinned scene model caster",
+        layout: skinnedSceneCasterLayout,
+        vertex: { module: skinnedModule, entryPoint: "skinnedSceneModelShadowVertex", buffers: [skinnedSceneModelCasterVertexLayout] },
         primitive: both,
         depthStencil: casterDepth,
       },

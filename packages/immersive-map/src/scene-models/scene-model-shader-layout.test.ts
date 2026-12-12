@@ -10,10 +10,17 @@
 import { describe, expect, test } from "vitest";
 import { DRAW_RECORD_BYTES } from "../render/core/draw-parameters.ts";
 import { TileSourceStencilPriority } from "../tile/drawers/depth-rank.ts";
-import { SceneModelVertexLayout as AssetVertexLayout } from "./asset/scene-model-asset-data.ts";
-import { MODEL_TILE_VERTEX_STRIDE, SCENE_MODEL_DRAW_BYTES, SceneModelVertexLayout } from "./pipelines/model-pipelines.ts";
+import { SceneModelSkinnedVertexLayout as AssetSkinnedVertexLayout, SceneModelVertexLayout as AssetVertexLayout } from "./asset/scene-model-asset-data.ts";
+import {
+  MODEL_TILE_VERTEX_STRIDE,
+  SCENE_MODEL_DRAW_BYTES,
+  SKINNED_SCENE_MODEL_DRAW_BYTES,
+  SceneModelSkinnedVertexLayout,
+  SceneModelVertexLayout,
+} from "./pipelines/model-pipelines.ts";
 import modelTileSource from "./shaders/model-tile.wgsl?raw";
 import sceneModelSource from "./shaders/scene-model.wgsl?raw";
+import skinnedSceneModelSource from "./shaders/scene-model-skinned.wgsl?raw";
 
 /** The fields of a WGSL struct, `name: type` each, in order. */
 function structFields(source: string, name: string): string[] {
@@ -38,11 +45,34 @@ describe("the models' GPU contracts", () => {
     expect(64 + 4 * 16).toBe(SCENE_MODEL_DRAW_BYTES);
   });
 
+  test("a skinned scene model draw is 128 bytes with jointOffset, jointCount and padding", () => {
+    expect(structFields(skinnedSceneModelSource, "SkinnedSceneModelDraw")).toEqual([
+      "model: mat4x4f",
+      "groundSurface: vec4f",
+      "groundUp: vec4f",
+      "baseColor: vec4f",
+      "jointOffset: u32",
+      "jointCount: u32",
+      "pad0: u32",
+      "pad1: u32",
+    ]);
+    expect(64 + 3 * 16 + 4 * 4).toBe(SKINNED_SCENE_MODEL_DRAW_BYTES);
+  });
+
   test("the canonical scene model vertex is pinned, on both sides", () => {
     expect(SceneModelVertexLayout).toEqual({ stride: 32, normalOffset: 12, uvOffset: 24 });
     expect(AssetVertexLayout.stride).toBe(SceneModelVertexLayout.stride);
     expect(AssetVertexLayout.normalOffset).toBe(SceneModelVertexLayout.normalOffset);
     expect(AssetVertexLayout.uvOffset).toBe(SceneModelVertexLayout.uvOffset);
+  });
+
+  test("the canonical skinned scene model vertex is 56 bytes, pinned on both sides", () => {
+    expect(SceneModelSkinnedVertexLayout).toEqual({ stride: 56, normalOffset: 12, uvOffset: 24, jointsOffset: 32, weightsOffset: 40 });
+    expect(AssetSkinnedVertexLayout.stride).toBe(SceneModelSkinnedVertexLayout.stride);
+    expect(AssetSkinnedVertexLayout.normalOffset).toBe(SceneModelSkinnedVertexLayout.normalOffset);
+    expect(AssetSkinnedVertexLayout.uvOffset).toBe(SceneModelSkinnedVertexLayout.uvOffset);
+    expect(AssetSkinnedVertexLayout.jointsOffset).toBe(SceneModelSkinnedVertexLayout.jointsOffset);
+    expect(AssetSkinnedVertexLayout.weightsOffset).toBe(SceneModelSkinnedVertexLayout.weightsOffset);
   });
 
   test("a model tile vertex is the format's 16 bytes", () => {

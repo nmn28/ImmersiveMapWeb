@@ -1,6 +1,7 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
+import { ImmersiveMapProjection } from "../../geo/immersive-map-projection.ts";
 import type { ViewMode } from "../../camera/view-mode.ts";
 import type { ImmersiveMapSettings } from "../../configuration/immersive-map-settings.ts";
 import { resolvedMaximumZoomLevel } from "../../configuration/tile-settings.ts";
@@ -12,6 +13,7 @@ import { GroundReliefFrame } from "./frame/ground-relief-frame.ts";
 import { GroundReliefFrameState } from "./frame/ground-relief-frame-state.ts";
 import type { GroundReliefHillshadeAmounts, GroundReliefHillshadeFade } from "./frame/ground-relief-hillshade.ts";
 import type { ImmersiveMapTerrainOcclusion } from "../../style/theme.ts";
+import { GroundRelief } from "./lifts/ground-relief.ts";
 import { GroundReliefCameraLift } from "./lifts/ground-relief-camera-lift.ts";
 import { GroundReliefSurroundings } from "./lifts/ground-relief-surroundings.ts";
 import type { ImmersiveMapTerrainSurroundings } from "./lifts/terrain-surroundings.ts";
@@ -70,6 +72,7 @@ export class GroundReliefRuntime {
   private surroundingsValue: ImmersiveMapTerrainSurroundings | null = null;
   private castsShadows: boolean;
   private surroundingsSettings: ImmersiveMapSettings["tiles"]["groundRelief"]["surroundings"];
+  private isEnabled: boolean;
 
   constructor(settings: ImmersiveMapSettings, source: GroundReliefTerrainSource, textures: GroundReliefTextures) {
     const relief = settings.tiles.groundRelief;
@@ -78,6 +81,7 @@ export class GroundReliefRuntime {
     this.state = new GroundReliefFrameState(this.store, relief, resolvedMaximumZoomLevel(settings.tiles), theme.hillshade, theme.terrainOcclusion);
     this.castsShadows = relief.castsShadows;
     this.surroundingsSettings = relief.surroundings;
+    this.isEnabled = relief.isEnabled;
   }
 
   /**
@@ -90,6 +94,7 @@ export class GroundReliefRuntime {
     const relief = settings.tiles.groundRelief;
     this.castsShadows = relief.castsShadows;
     this.surroundingsSettings = relief.surroundings;
+    this.isEnabled = relief.isEnabled;
     this.state.apply(relief);
     const theme = settings.data.mapStyle.theme;
     this.state.setStyle(theme.hillshade, theme.terrainOcclusion);
@@ -165,6 +170,33 @@ export class GroundReliefRuntime {
     const frame = this.state.frame;
     if (!frame.isActive) return undefined;
     return GroundReliefCameraLift.centreGroundDepth(frame, cameraMatrix, centerWorldMercator, tileZoom, renderMapSize);
+  }
+
+  /**
+   * The terrain height in metres at `(longitude, latitude)` in degrees,
+   * bilinearly sampled from the finest loaded relief tile covering the point.
+   * Returns `undefined` if relief is disabled or no loaded tile covers the coordinate yet.
+   */
+  elevation(longitude: number, latitude: number): number | undefined {
+    if (!this.isEnabled || !Number.isFinite(longitude) || !Number.isFinite(latitude)) return undefined;
+    const point = ImmersiveMapProjection.worldMercator((latitude * Math.PI) / 180, (longitude * Math.PI) / 180);
+    const mx = ImmersiveMapProjection.wrapNormalizedWorldX(point[0]);
+    const my = ImmersiveMapProjection.clampNormalizedWorldY(point[1]);
+    let maxZoom = Math.max(15, this.store.zooms.displacementMaximumZoom, this.store.cameraTerrainZoom);
+    for (const terrainZoom of this.store.zooms.terrainZoomByTargetZoom.values()) {
+      if (terrainZoom > maxZoom) maxZoom = terrainZoom;
+    }
+    const z = Math.min(maxZoom, 22);
+    const count = 2 ** z;
+    const x = Math.min(Math.floor(mx * count), count - 1);
+    const y = Math.min(Math.floor(my * count), count - 1);
+    const tile = { x, y, z };
+    const found = this.store.finestTerrain(tile, z, true);
+    if (found === undefined) return undefined;
+    const { originX, originY, scale } = GroundRelief.placement(tile, found.source);
+    const u = mx * count - x;
+    const v = my * count - y;
+    return found.terrain.metresAtTextureUV(originX + u * scale, originY + v * scale);
   }
 
   destroy(): void {

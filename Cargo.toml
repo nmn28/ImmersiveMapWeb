@@ -11,24 +11,24 @@ version = "0.1.0"
 # The shared engine code (github.com/nmn28/ImmersiveMapCore), pinned to a
 # commit. To build against a local checkout of it, add a `[patch]` section
 # naming its crates by path while you work, without committing it.
-pmtiles = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-tile-prep = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-ground-relief = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-layer-mesh = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-model-tile = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-map-frame = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-tile-loading = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-map-worker = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-map-visibility = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-system-glyphs = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-text-layout = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-map-style = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
+pmtiles = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+tile-prep = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+ground-relief = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+layer-mesh = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+model-tile = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+map-frame = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+tile-loading = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+map-worker = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+map-visibility = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+system-glyphs = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+text-layout = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+map-style = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
 # The map's shaders and the assets the ports share: crates/core-sync writes
 # them into the package's src and assets.
-map-shaders = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
-map-assets = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
+map-shaders = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
+map-assets = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
 # The .imstyle schema: crates/core-sync writes its table into the package's src/style-file.
-map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
+map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "4b9c4ad1c25d4cbc97a2f8a110b05c608b5c1a6b" }
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

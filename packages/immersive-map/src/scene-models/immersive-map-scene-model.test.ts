@@ -64,4 +64,22 @@ describe("scene model sources", () => {
     expect(resolveSceneModelSource({ url: "../models/tower.glb" }, page).url).toBe("https://example.test/models/tower.glb");
     expect(sceneModelSourceKey({ url: "https://example.test/models/tower.glb", format: "gltf" }, page)).not.toBe(absolute);
   });
+
+  test("glbData creates an in-memory GLB source keyed by cacheKey and slices subarray views cleanly", () => {
+    const backing = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);
+    const slice = backing.subarray(2, 6);
+    const fromView = ImmersiveMapSceneModelSource.glbData(slice, "avatar-1");
+    const fromBuffer = ImmersiveMapSceneModelSource.glbData(new Uint8Array([2, 3, 4, 5]).buffer, "avatar-1");
+    const otherKey = ImmersiveMapSceneModelSource.glbData(slice, "avatar-2");
+
+    const resolvedView = resolveSceneModelSource(fromView, page);
+    const resolvedBuffer = resolveSceneModelSource(fromBuffer, page);
+    const resolvedOther = resolveSceneModelSource(otherKey, page);
+
+    expect(resolvedView.format).toBe("glb");
+    expect(resolvedView.key).toBe(resolvedBuffer.key);
+    expect(resolvedView.key).not.toBe(resolvedOther.key);
+    expect([...new Uint8Array(resolvedView.data!)]).toEqual([2, 3, 4, 5]);
+    expect([...new Uint8Array(resolvedBuffer.data!)]).toEqual([2, 3, 4, 5]);
+  });
 });

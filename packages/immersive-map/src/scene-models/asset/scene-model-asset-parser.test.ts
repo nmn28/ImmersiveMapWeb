@@ -628,6 +628,87 @@ describe("glTF", () => {
     expect(material.baseColorImage).toMatchObject({ width: 16, height: 16, image: { label: "png", mimeType: "image/png" } });
     expectWindingMatchesNormals(mesh);
   });
+
+  test("skinned glTF/GLB primitives with JOINTS_0 (u8/u16) and WEIGHTS_0 (f32/u8/u16) emit 56-byte vertices and identity localTransform", async () => {
+    const readSkinnedVertex = (bytes: Uint8Array, index: number) => {
+      const view = new DataView(bytes.buffer, bytes.byteOffset + index * 56, 56);
+      return {
+        position: [view.getFloat32(0, true), view.getFloat32(4, true), view.getFloat32(8, true)],
+        normal: [view.getFloat32(12, true), view.getFloat32(16, true), view.getFloat32(20, true)],
+        uv: [view.getFloat32(24, true), view.getFloat32(28, true)],
+        joints: [view.getUint16(32, true), view.getUint16(34, true), view.getUint16(36, true), view.getUint16(38, true)],
+        weights: [view.getFloat32(40, true), view.getFloat32(44, true), view.getFloat32(48, true), view.getFloat32(52, true)],
+      };
+    };
+
+    // Case 1: u8 JOINTS_0 + f32 WEIGHTS_0 with a non-identity node translation (ignored per glTF 2.0 §3.7.3.1).
+    const gltfU8 = new TestGltf();
+    const quadU8 = addQuad(gltfU8);
+    (quadU8.attributes as Record<string, number>).JOINTS_0 = gltfU8.accessor(
+      new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 1, 0, 0, 0, 2, 3, 0, 0]),
+      "VEC4",
+    );
+    (quadU8.attributes as Record<string, number>).WEIGHTS_0 = gltfU8.accessor(
+      new Float32Array([0.5, 0.25, 0.15, 0.1, 1, 0, 0, 0, 0.75, 0.25, 0, 0, 0.5, 0.5, 0, 0]),
+      "VEC4",
+    );
+    gltfU8.node({ mesh: gltfU8.mesh([quadU8]), skin: 0, translation: [10, 20, 30] });
+    gltfU8.json.scenes.push({ nodes: [0] });
+    const parsedU8 = await parseSceneModelAsset({ bytes: gltfU8.toGlb(), url: "https://example.test/skinned.glb", format: "glb" }, makeIO());
+    expect(parsedU8.meshes).toHaveLength(1);
+    const meshU8 = parsedU8.meshes[0]!;
+    expect(meshU8.isSkinned).toBe(true);
+    expect(meshU8.vertices).toBeInstanceOf(Uint8Array);
+    expect(meshU8.vertices.byteLength).toBe(4 * 56);
+    // Node translation [10, 20, 30] is ignored per glTF 2.0 §3.7.3.1.
+    expect([...meshU8.localTransform]).toEqual([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const v0 = readSkinnedVertex(meshU8.vertices as Uint8Array, 0);
+    expect(v0.position).toEqual([0, 0, 0]);
+    expect(v0.normal).toEqual([0, 0, 1]);
+    expect(v0.uv).toEqual([0, 1]);
+    expect(v0.joints).toEqual([0, 1, 2, 3]);
+    expectClose(v0.weights[0]!, 0.5, 1e-6);
+    expectClose(v0.weights[1]!, 0.25, 1e-6);
+    expectClose(v0.weights[2]!, 0.15, 1e-6);
+    expectClose(v0.weights[3]!, 0.1, 1e-6);
+
+    // Case 2: u16 JOINTS_0 + normalized u8 and u16 WEIGHTS_0 + generated normals when NORMAL is absent.
+    const gltfU16 = new TestGltf();
+    const quadU16 = addQuad(gltfU16, { normals: false });
+    (quadU16.attributes as Record<string, number>).JOINTS_0 = gltfU16.accessor(
+      new Uint16Array([300, 12, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+      "VEC4",
+    );
+    (quadU16.attributes as Record<string, number>).WEIGHTS_0 = gltfU16.accessor(
+      new Uint16Array([65535, 0, 0, 0, 32768, 32767, 0, 0, 65535, 0, 0, 0, 65535, 0, 0, 0]),
+      "VEC4",
+      { normalized: true },
+    );
+    const quadU8Weights = addQuad(gltfU16);
+    (quadU8Weights.attributes as Record<string, number>).JOINTS_0 = gltfU16.accessor(
+      new Uint8Array([1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0, 0]),
+      "VEC4",
+    );
+    (quadU8Weights.attributes as Record<string, number>).WEIGHTS_0 = gltfU16.accessor(
+      new Uint8Array([255, 0, 0, 0, 128, 127, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]),
+      "VEC4",
+      { normalized: true },
+    );
+    gltfU16.node({ mesh: gltfU16.mesh([quadU16, quadU8Weights]), skin: 0 });
+    gltfU16.json.scenes.push({ nodes: [0] });
+    const parsedU16 = await parseSceneModelAsset({ bytes: gltfU16.toGlb(), url: "https://example.test/skinned-u16.glb", format: "glb" }, makeIO());
+    const meshU16 = parsedU16.meshes[0]!;
+    expect(meshU16.isSkinned).toBe(true);
+    const firstVert = readSkinnedVertex(meshU16.vertices as Uint8Array, 0);
+    expect(firstVert.joints).toEqual([300, 12, 0, 0]);
+    expectClose(firstVert.weights[0]!, 1, 1e-5);
+    expect(firstVert.normal.map(Math.round)).toEqual([0, 0, 1]);
+    // Second primitive starts at vertex index 4; vertex 5 has u8 normalized weights [128/255, 127/255, 0, 0].
+    const secondPrimV1 = readSkinnedVertex(meshU16.vertices as Uint8Array, 5);
+    expect(secondPrimV1.joints).toEqual([1, 2, 0, 0]);
+    expectClose(secondPrimV1.weights[0]!, 128 / 255, 1e-5);
+    expectClose(secondPrimV1.weights[1]!, 127 / 255, 1e-5);
+  });
 });
 
 // MARK: - Generated normals

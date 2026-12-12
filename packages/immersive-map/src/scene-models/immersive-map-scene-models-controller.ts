@@ -62,6 +62,8 @@ export class ImmersiveMapSceneModelsController {
    * then must leave the model where it was, not glide it to the destination.
    */
   private readonly descriptorsBeforePathAnimationById = new Map<number, ImmersiveMapSceneModel>();
+  /** Skinning joint matrices (column-major 4x4 float32 matrices packed sequentially) per model id. */
+  private readonly jointMatricesById = new Map<number | string, Float32Array>();
   private pathAnimationGeneration = 0;
   private version = 0;
   private hasChanges = false;
@@ -91,6 +93,9 @@ export class ImmersiveMapSceneModelsController {
     for (const id of [...this.pathAnimationsById.keys()]) if (!newIds.has(id)) this.pathAnimationsById.delete(id);
     for (const id of [...this.cancelledPathAnimationIds]) if (!newIds.has(id)) this.cancelledPathAnimationIds.delete(id);
     for (const id of [...this.descriptorsBeforePathAnimationById.keys()]) if (!newIds.has(id)) this.descriptorsBeforePathAnimationById.delete(id);
+    for (const key of [...this.jointMatricesById.keys()]) {
+      if (typeof key === "number" && !newIds.has(key)) this.jointMatricesById.delete(key);
+    }
     this.markChanged();
 
     for (const completion of droppedCompletions) deliver(completion, false);
@@ -137,6 +142,33 @@ export class ImmersiveMapSceneModelsController {
 
   setAltitude(id: number, meters: number, duration = defaultTransformDuration): void {
     this.mutateTransform(id, duration, (model) => ImmersiveMapSceneModel.with(model, { altitudeMeters: meters }));
+  }
+
+  /**
+   * Sets the skeletal joint matrices for a skinned scene model (`16 * jointCount`
+   * floats, column-major `mat4x4f` per joint) and triggers a redraw.
+   */
+  setJointMatrices(id: number | string, matrices: Float32Array): void {
+    const key = normalizeJointId(id);
+    const existing = this.jointMatricesById.get(key);
+    if (existing !== undefined && existing.length === matrices.length) {
+      existing.set(matrices);
+    } else {
+      this.jointMatricesById.set(key, new Float32Array(matrices));
+    }
+    this.notifyChanged();
+  }
+
+  /** Clears the skeletal joint matrices for a skinned scene model (reverting to bind pose) and triggers a redraw. */
+  clearJointMatrices(id: number | string): void {
+    const key = normalizeJointId(id);
+    this.jointMatricesById.delete(key);
+    this.notifyChanged();
+  }
+
+  /** Returns the current skeletal joint matrices for `id`, or `undefined` if none are set. */
+  jointMatrices(id: number | string): Float32Array | undefined {
+    return this.jointMatricesById.get(normalizeJointId(id));
   }
 
   /**
@@ -228,6 +260,7 @@ export class ImmersiveMapSceneModelsController {
       this.pathAnimationsById.delete(id);
       this.cancelledPathAnimationIds.delete(id);
       this.descriptorsBeforePathAnimationById.delete(id);
+      this.jointMatricesById.delete(id);
       const completion = this.takeCompletion(id);
       if (completion !== null) droppedCompletions.push(completion);
     }
@@ -244,6 +277,7 @@ export class ImmersiveMapSceneModelsController {
     this.pathAnimationsById.clear();
     this.cancelledPathAnimationIds.clear();
     this.descriptorsBeforePathAnimationById.clear();
+    this.jointMatricesById.clear();
     const droppedCompletions = [...this.pathAnimationCompletionsById.values()].map((entry) => entry.completion);
     this.pathAnimationCompletionsById.clear();
     this.markChanged();
@@ -379,6 +413,16 @@ export class ImmersiveMapSceneModelsController {
 
 function isModelList(models: ImmersiveMapSceneModel | readonly ImmersiveMapSceneModel[]): models is readonly ImmersiveMapSceneModel[] {
   return Array.isArray(models);
+}
+
+/** Normalizes numeric string IDs (e.g. `"42"`) to safe integers so `number` and `string` callers share the same slot. */
+function normalizeJointId(id: number | string): number | string {
+  if (typeof id === "number") return id;
+  if (/^-?\d+$/.test(id)) {
+    const numeric = Number(id);
+    if (Number.isSafeInteger(numeric)) return numeric;
+  }
+  return id;
 }
 
 /** Every exit of a completion routes through here: asynchronously, so a completion never runs inside the call that ended its animation. */

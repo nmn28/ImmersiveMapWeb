@@ -3,9 +3,11 @@
 
 import type { GeoScreenProjectionFrameConstants } from "../geo/geo-screen-projection-math.ts";
 import { GeoSurfaceFrameMath } from "../geo/geo-surface-frame-math.ts";
+import { ImmersiveMapProjection } from "../geo/immersive-map-projection.ts";
 import { type Mat4, Matrix, mat4FromColumns, mat4Identity, mat4Multiply, mat4TransformInto } from "../math/matrix.ts";
 import { quatToMat4 } from "../math/quaternion.ts";
-import type { Vec3 } from "../math/vec.ts";
+import type { Vec2, Vec3 } from "../math/vec.ts";
+import type { GroundReliefFrame } from "../tile/relief/frame/ground-relief-frame.ts";
 import type { PresentedSceneModel } from "./presentation/scene-model-presentation-state-store.ts";
 import type { SceneModelBounds } from "./scene-model-bounds.ts";
 
@@ -51,15 +53,37 @@ const centerScratch = [0, 0, 0, 0];
  * precision. The GPU side rounds the matrix to f32 when it writes it.
  */
 export const SceneModelAnchorMath = Object.freeze({
-  resolveAnchor(presented: PresentedSceneModel, bounds: SceneModelBounds, constants: GeoScreenProjectionFrameConstants): SceneModelAnchor {
+  resolveAnchor(
+    presented: PresentedSceneModel,
+    bounds: SceneModelBounds,
+    constants: GeoScreenProjectionFrameConstants,
+    relief?: GroundReliefFrame,
+    tileZoomLevel?: number,
+  ): SceneModelAnchor {
     const frame = GeoSurfaceFrameMath.resolve(presented.projectionBasis, constants);
 
     const fitDiameterMeters = presented.fitDiameterMeters;
     const fitScale = fitDiameterMeters !== null && fitDiameterMeters > 0 ? fitDiameterMeters / bounds.maxExtent : 1;
     const scale = frame.unitsPerMeter * presented.scale * fitScale;
     const lift = presented.altitudeMeters * frame.unitsPerMeter;
-    const position = frame.worldPosition;
+    let position = frame.worldPosition;
     const up = frame.up;
+
+    // On the flat map with active ground relief, lift the anchor's ground
+    // surface onto the drawn terrain so `altitudeMeters` is always height
+    // above the terrain surface (matching buildings and labels).
+    if (relief !== undefined && relief.isActive && constants.mode === "flat") {
+      const point: Vec2 = [
+        ImmersiveMapProjection.wrapNormalizedWorldX(presented.projectionBasis.normalizedWorldX),
+        ImmersiveMapProjection.clampNormalizedWorldY((1.0 - presented.projectionBasis.mercatorYNormalized) * 0.5),
+      ];
+      const terrainZoom = tileZoomLevel !== undefined ? relief.terrainZoom(tileZoomLevel) : relief.cameraTerrainZoom;
+      const metres = relief.elevation(point, terrainZoom) ?? relief.elevation(point, relief.cameraTerrainZoom);
+      if (metres !== undefined) {
+        const reliefZ = (metres - relief.datumMetres) * relief.strength * relief.worldUnitsPerMetre;
+        position = [position[0], position[1], position[2] + reliefZ];
+      }
+    }
 
     // Column-vector composition, rightmost first: uniform scale in asset
     // units, then the asset's Y-up to the anchor's Z-up, then heading, pitch

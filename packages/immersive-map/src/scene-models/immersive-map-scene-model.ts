@@ -35,12 +35,33 @@ export type SceneModelAssetFormat = "gltf" | "glb" | "obj";
 export interface ImmersiveMapSceneModelSource {
   readonly url: string;
   readonly format?: SceneModelAssetFormat;
+  /**
+   * Optional in-memory asset bytes (for example from `ImmersiveMapSceneModelSource.glbData`).
+   * When present, the engine parses these bytes directly instead of fetching `url`.
+   */
+  readonly data?: ArrayBuffer | Uint8Array;
+  /** Optional mesh-sharing cache key for in-memory sources. */
+  readonly cacheKey?: string;
 }
 
 export const ImmersiveMapSceneModelSource = Object.freeze({
   make(url: string | URL, format?: SceneModelAssetFormat): ImmersiveMapSceneModelSource {
     const href = typeof url === "string" ? url : url.href;
     return Object.freeze(format === undefined ? { url: href } : { url: href, format });
+  },
+  /**
+   * Creates a GLB scene model source backed by in-memory bytes (`ArrayBuffer`
+   * or `Uint8Array`), bypassing network fetches. Models sharing `cacheKey`
+   * share one uploaded GPU mesh.
+   */
+  glbData(bytes: ArrayBuffer | Uint8Array, cacheKey: string): ImmersiveMapSceneModelSource {
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return Object.freeze({
+      url: `memory://scene-model/${encodeURIComponent(cacheKey)}.glb`,
+      format: "glb" as const,
+      data,
+      cacheKey,
+    });
   },
 });
 
@@ -129,6 +150,8 @@ export interface ResolvedSceneModelSource {
   readonly url: string;
   readonly format: SceneModelAssetFormat | null;
   readonly key: string;
+  /** Present for in-memory sources (`ImmersiveMapSceneModelSource.glbData`): parsed directly without fetching. */
+  readonly data?: ArrayBuffer;
 }
 
 const formatsByExtension: Readonly<Record<string, SceneModelAssetFormat>> = Object.freeze({ gltf: "gltf", glb: "glb", obj: "obj" });
@@ -157,6 +180,16 @@ export function sceneModelFormatOfURL(url: URL): SceneModelAssetFormat | null {
  * for a URL that does not parse.
  */
 export function resolveSceneModelSource(source: ImmersiveMapSceneModelSource, baseURL: string | URL): ResolvedSceneModelSource {
+  if (source.data !== undefined) {
+    const data =
+      source.data instanceof Uint8Array
+        ? (source.data.buffer.slice(source.data.byteOffset, source.data.byteOffset + source.data.byteLength) as ArrayBuffer)
+        : source.data;
+    const format = source.format ?? "glb";
+    const cacheKey = source.cacheKey ?? source.url;
+    const url = source.url !== "" ? source.url : `memory://scene-model/${encodeURIComponent(cacheKey)}.${format}`;
+    return { url, format, key: `memory:${format} ${cacheKey}`, data };
+  }
   const url = new URL(source.url, baseURL);
   const format = source.format ?? sceneModelFormatOfURL(url);
   return { url: url.href, format, key: `${format ?? "unknown"} ${url.href}` };

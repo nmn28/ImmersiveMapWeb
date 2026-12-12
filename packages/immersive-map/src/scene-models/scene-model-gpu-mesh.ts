@@ -18,8 +18,8 @@
  */
 
 import type { Mat4 } from "../math/matrix.ts";
-import { loadSceneModelAsset } from "./asset/scene-model-asset-parser.ts";
-import { type SceneModelAssetData, sceneModelAssetGeometryBytes, type SceneModelImage } from "./asset/scene-model-asset-data.ts";
+import { loadSceneModelAsset, parseSceneModelAsset } from "./asset/scene-model-asset-parser.ts";
+import { type SceneModelAssetData, type SceneModelAssetIO, sceneModelAssetGeometryBytes, type SceneModelImage } from "./asset/scene-model-asset-data.ts";
 import type { ResolvedSceneModelSource } from "./immersive-map-scene-model.ts";
 import type { ModelPipelines } from "./pipelines/model-pipelines.ts";
 import { makeSceneModelBounds, type SceneModelBounds } from "./scene-model-bounds.ts";
@@ -40,6 +40,8 @@ export interface SceneModelGpuMeshPart {
   /** The node transform of the mesh inside the asset. */
   readonly localTransform: Mat4;
   readonly submeshes: readonly SceneModelGpuSubmesh[];
+  /** True when `vertexBuffer` carries the 56-byte interleaved skinned vertex layout. */
+  readonly isSkinned: boolean;
 }
 
 export class SceneModelGpuMesh implements SceneModelStoreMesh {
@@ -72,10 +74,10 @@ export class SceneModelGpuMeshFactory {
     this.whiteGroup = this.textureGroup(this.white);
   }
 
-  /** Fetches, parses and uploads one source. Rejects with a `SceneModelAssetLoadError` (or the fetch's error). */
+  /** Fetches (or reads in-memory), parses and uploads one source. Rejects with a `SceneModelAssetLoadError` (or the fetch's error). */
   async load(source: ResolvedSceneModelSource): Promise<SceneModelGpuMesh> {
     if (source.format === null) throw new Error(`the format of ${source.url} is unknown: give the source a format`);
-    const data = await loadSceneModelAsset<SceneModelImage>(source.url, source.format, {
+    const io: SceneModelAssetIO<SceneModelImage> = {
       fetchBytes: async (url) => {
         const response = await fetch(url, { credentials: "same-origin" });
         if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
@@ -85,7 +87,11 @@ export class SceneModelGpuMeshFactory {
         const bitmap = await createImageBitmap(new Blob([bytes], mimeType === undefined ? {} : { type: mimeType }), { colorSpaceConversion: "none", premultiplyAlpha: "none" });
         return { width: bitmap.width, height: bitmap.height, image: bitmap };
       },
-    });
+    };
+    const data =
+      source.data !== undefined
+        ? await parseSceneModelAsset<SceneModelImage>({ bytes: source.data, url: source.url, format: source.format }, io)
+        : await loadSceneModelAsset<SceneModelImage>(source.url, source.format, io);
     return this.upload(data, source.url);
   }
 
@@ -96,11 +102,11 @@ export class SceneModelGpuMeshFactory {
     const buffers = new Map<ArrayBufferView, GPUBuffer>();
     const textures = new Map<unknown, { group: GPUBindGroup; bytes: number }>();
     let cost = sceneModelAssetGeometryBytes(data);
-    const bufferOf = (array: Float32Array | Uint32Array, usage: number): GPUBuffer => {
+    const bufferOf = (array: Float32Array | Uint32Array | Uint8Array, usage: number): GPUBuffer => {
       let buffer = buffers.get(array);
       if (buffer === undefined) {
         buffer = device.createBuffer({ label: `scene model ${label}`, size: Math.max(16, Math.ceil(array.byteLength / 4) * 4), usage: usage | GPUBufferUsage.COPY_DST });
-        device.queue.writeBuffer(buffer, 0, array as Float32Array<ArrayBuffer>);
+        device.queue.writeBuffer(buffer, 0, array.buffer as ArrayBuffer, array.byteOffset, array.byteLength);
         buffers.set(array, buffer);
         resources.push(buffer);
       }
@@ -111,6 +117,7 @@ export class SceneModelGpuMeshFactory {
       vertexBuffer: bufferOf(mesh.vertices, GPUBufferUsage.VERTEX),
       indexBuffer: bufferOf(mesh.indices, GPUBufferUsage.INDEX),
       localTransform: mesh.localTransform,
+      isSkinned: mesh.isSkinned === true,
       submeshes: mesh.submeshes.map((submesh) => {
         const image = submesh.material.baseColorImage;
         let textureGroup = this.whiteGroup;

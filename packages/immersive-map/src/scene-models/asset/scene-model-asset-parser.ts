@@ -14,6 +14,7 @@ import {
   type SceneModelAssetSource,
   type SceneModelAssetSubmesh,
   type SceneModelImage,
+  SceneModelSkinnedVertexLayout,
   SceneModelVertexLayout,
 } from "./scene-model-asset-data.ts";
 
@@ -178,6 +179,101 @@ class MeshBuilder<MaterialRef> {
     const submesh = this.submeshes[this.submeshes.length - 1]!;
     submesh.indexCount = this.indices.length - submesh.firstIndex;
     if (submesh.indexCount === 0) this.submeshes.pop();
+  }
+}
+
+/**
+ * One skinned mesh under construction in the canonical 56-byte layout
+ * (`SceneModelSkinnedVertexLayout`): position f32x3 @0, normal f32x3 @12,
+ * uv f32x2 @24, joints u16x4 @32, weights f32x4 @40.
+ */
+class SkinnedMeshBuilder<MaterialRef> {
+  private capacity = 128;
+  private buffer = new ArrayBuffer(128 * SceneModelSkinnedVertexLayout.stride);
+  private f32 = new Float32Array(this.buffer);
+  private u16 = new Uint16Array(this.buffer);
+  vertexCount = 0;
+  readonly indices = new GrowableUint32();
+  readonly submeshes: { firstIndex: number; indexCount: number; material: MaterialRef }[] = [];
+  readonly minimum = [Infinity, Infinity, Infinity];
+  readonly maximum = [-Infinity, -Infinity, -Infinity];
+
+  addVertex(
+    px: number,
+    py: number,
+    pz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    u: number,
+    v: number,
+    j0: number,
+    j1: number,
+    j2: number,
+    j3: number,
+    w0: number,
+    w1: number,
+    w2: number,
+    w3: number,
+  ): number {
+    if (this.vertexCount === this.capacity) this.grow();
+    const index = this.vertexCount++;
+    const baseF32 = index * 14;
+    const baseU16 = index * 28;
+    const f32 = this.f32;
+    const u16 = this.u16;
+    f32[baseF32] = px;
+    f32[baseF32 + 1] = py;
+    f32[baseF32 + 2] = pz;
+    f32[baseF32 + 3] = nx;
+    f32[baseF32 + 4] = ny;
+    f32[baseF32 + 5] = nz;
+    f32[baseF32 + 6] = u;
+    f32[baseF32 + 7] = v;
+    u16[baseU16 + 16] = j0;
+    u16[baseU16 + 17] = j1;
+    u16[baseU16 + 18] = j2;
+    u16[baseU16 + 19] = j3;
+    f32[baseF32 + 10] = w0;
+    f32[baseF32 + 11] = w1;
+    f32[baseF32 + 12] = w2;
+    f32[baseF32 + 13] = w3;
+    const stored = [f32[baseF32]!, f32[baseF32 + 1]!, f32[baseF32 + 2]!];
+    for (let axis = 0; axis < 3; axis++) {
+      const value = stored[axis]!;
+      if (value < this.minimum[axis]!) this.minimum[axis] = value;
+      if (value > this.maximum[axis]!) this.maximum[axis] = value;
+    }
+    return index;
+  }
+
+  normalAt(index: number): Vec3 {
+    const base = index * 14 + 3;
+    return [this.f32[base]!, this.f32[base + 1]!, this.f32[base + 2]!];
+  }
+
+  beginSubmesh(material: MaterialRef): void {
+    this.submeshes.push({ firstIndex: this.indices.length, indexCount: 0, material });
+  }
+
+  endSubmesh(): void {
+    const submesh = this.submeshes[this.submeshes.length - 1]!;
+    submesh.indexCount = this.indices.length - submesh.firstIndex;
+    if (submesh.indexCount === 0) this.submeshes.pop();
+  }
+
+  toVertexBytes(): Uint8Array {
+    return new Uint8Array(this.buffer.slice(0, this.vertexCount * SceneModelSkinnedVertexLayout.stride));
+  }
+
+  private grow(): void {
+    const nextCapacity = this.capacity * 2;
+    const nextBuffer = new ArrayBuffer(nextCapacity * SceneModelSkinnedVertexLayout.stride);
+    new Uint8Array(nextBuffer).set(new Uint8Array(this.buffer, 0, this.vertexCount * SceneModelSkinnedVertexLayout.stride));
+    this.capacity = nextCapacity;
+    this.buffer = nextBuffer;
+    this.f32 = new Float32Array(nextBuffer);
+    this.u16 = new Uint16Array(nextBuffer);
   }
 }
 
@@ -356,6 +452,48 @@ class GeneratedNormalEmitter<MaterialRef> {
   }
 }
 
+class GeneratedSkinnedNormalEmitter<MaterialRef> {
+  private readonly firstOutputByKey = new Map<number | string, number>();
+  private readonly nextOutput: number[] = [];
+
+  constructor(private readonly builder: SkinnedMeshBuilder<MaterialRef>) {}
+
+  emit(
+    key: number | string,
+    px: number,
+    py: number,
+    pz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    u: number,
+    v: number,
+    j0: number,
+    j1: number,
+    j2: number,
+    j3: number,
+    w0: number,
+    w1: number,
+    w2: number,
+    w3: number,
+  ): number {
+    const builder = this.builder;
+    let candidate = this.firstOutputByKey.get(key) ?? -1;
+    let last = -1;
+    while (candidate >= 0) {
+      const normal = builder.normalAt(candidate);
+      if (normal[0] * nx + normal[1] * ny + normal[2] * nz >= sameNormalCosine) return candidate;
+      last = candidate;
+      candidate = this.nextOutput[candidate] ?? -1;
+    }
+    const index = builder.addVertex(px, py, pz, nx, ny, nz, u, v, j0, j1, j2, j3, w0, w1, w2, w3);
+    this.nextOutput[index] = -1;
+    if (last < 0) this.firstOutputByKey.set(key, index);
+    else this.nextOutput[last] = index;
+    return index;
+  }
+}
+
 function normalizeInto(out: number[], x: number, y: number, z: number): void {
   const length = Math.hypot(x, y, z);
   if (length > 0) {
@@ -499,6 +637,7 @@ interface GltfMaterial {
 interface GltfNode {
   children?: number[];
   mesh?: number;
+  skin?: number;
   matrix?: number[];
   translation?: number[];
   rotation?: number[];
@@ -573,6 +712,8 @@ function componentReader(componentType: number, normalized: boolean): ComponentR
 
 class GltfReader<Image> {
   private readonly accessorCache = new Map<number, Float32Array>();
+  private readonly jointsAccessorCache = new Map<number, Uint16Array>();
+  private readonly weightsAccessorCache = new Map<number, Float32Array>();
 
   constructor(
     readonly document: GltfDocument,
@@ -650,6 +791,110 @@ class GltfReader<Image> {
     return { data, count, componentCount };
   }
 
+  /** A `JOINTS_0` accessor (VEC4 of UNSIGNED_BYTE or UNSIGNED_SHORT) widened to `Uint16Array`. */
+  jointsAccessor(index: number): { data: Uint16Array; count: number } {
+    const accessor = this.document.accessors?.[index];
+    if (accessor === undefined) this.fail(`accessor ${index} is missing`);
+    if (accessor.type !== "VEC4") this.fail(`JOINTS_0 accessor ${index} is not VEC4`);
+    if (accessor.componentType !== 5121 && accessor.componentType !== 5123) {
+      this.fail(`JOINTS_0 accessor ${index} has unsupported component type ${accessor.componentType}`);
+    }
+    const cached = this.jointsAccessorCache.get(index);
+    if (cached !== undefined) return { data: cached, count: accessor.count };
+
+    const count = accessor.count;
+    const data = new Uint16Array(count * 4);
+    const componentSize = accessor.componentType === 5121 ? 1 : 2;
+    const read = (view: DataView, offset: number): number => (componentSize === 1 ? view.getUint8(offset) : view.getUint16(offset, true));
+    const elementSize = componentSize * 4;
+
+    if (accessor.bufferView !== undefined) {
+      const { view, stride } = this.bufferView(accessor.bufferView);
+      const byteStride = stride ?? elementSize;
+      const start = accessor.byteOffset ?? 0;
+      if (count > 0 && start + byteStride * (count - 1) + elementSize > view.byteLength) this.fail(`JOINTS_0 accessor ${index} is out of its bufferView`);
+      for (let element = 0; element < count; element++) {
+        const base = start + element * byteStride;
+        for (let component = 0; component < 4; component++) {
+          data[element * 4 + component] = read(view, base + component * componentSize);
+        }
+      }
+    }
+
+    const sparse = accessor.sparse;
+    if (sparse !== undefined) {
+      const indices = this.readIntegers(sparse.indices.bufferView, sparse.indices.byteOffset ?? 0, sparse.indices.componentType, sparse.count);
+      const { view } = this.bufferView(sparse.values.bufferView);
+      const valuesStart = sparse.values.byteOffset ?? 0;
+      if (valuesStart + elementSize * sparse.count > view.byteLength) this.fail(`JOINTS_0 accessor ${index} has sparse values out of range`);
+      for (let entry = 0; entry < sparse.count; entry++) {
+        const target = indices[entry]!;
+        if (target >= count) this.fail(`JOINTS_0 accessor ${index} has a sparse index out of range`);
+        for (let component = 0; component < 4; component++) {
+          data[target * 4 + component] = read(view, valuesStart + entry * elementSize + component * componentSize);
+        }
+      }
+    }
+
+    this.jointsAccessorCache.set(index, data);
+    return { data, count };
+  }
+
+  /** A `WEIGHTS_0` accessor (VEC4 of FLOAT, normalized UNSIGNED_BYTE, or normalized UNSIGNED_SHORT) as floats. */
+  weightsAccessor(index: number): { data: Float32Array; count: number } {
+    const accessor = this.document.accessors?.[index];
+    if (accessor === undefined) this.fail(`accessor ${index} is missing`);
+    if (accessor.type !== "VEC4") this.fail(`WEIGHTS_0 accessor ${index} is not VEC4`);
+    if (accessor.componentType !== 5126 && accessor.componentType !== 5121 && accessor.componentType !== 5123) {
+      this.fail(`WEIGHTS_0 accessor ${index} has unsupported component type ${accessor.componentType}`);
+    }
+    const cached = this.weightsAccessorCache.get(index);
+    if (cached !== undefined) return { data: cached, count: accessor.count };
+
+    // Integer WEIGHTS_0 accessors are always normalized in glTF 2.0.
+    const count = accessor.count;
+    const data = new Float32Array(count * 4);
+    const normalized = accessor.componentType !== 5126;
+    const read = componentReader(accessor.componentType, normalized)!;
+    const componentSize = componentSizes[accessor.componentType]!;
+    const elementSize = componentSize * 4;
+
+    if (accessor.bufferView !== undefined) {
+      const { view, stride } = this.bufferView(accessor.bufferView);
+      const byteStride = stride ?? elementSize;
+      const start = accessor.byteOffset ?? 0;
+      if (count > 0 && start + byteStride * (count - 1) + elementSize > view.byteLength) this.fail(`WEIGHTS_0 accessor ${index} is out of its bufferView`);
+      if (accessor.componentType === 5126 && byteStride === elementSize && (view.byteOffset + start) % 4 === 0) {
+        data.set(new Float32Array(view.buffer, view.byteOffset + start, count * 4));
+      } else {
+        for (let element = 0; element < count; element++) {
+          const base = start + element * byteStride;
+          for (let component = 0; component < 4; component++) {
+            data[element * 4 + component] = read(view, base + component * componentSize);
+          }
+        }
+      }
+    }
+
+    const sparse = accessor.sparse;
+    if (sparse !== undefined) {
+      const indices = this.readIntegers(sparse.indices.bufferView, sparse.indices.byteOffset ?? 0, sparse.indices.componentType, sparse.count);
+      const { view } = this.bufferView(sparse.values.bufferView);
+      const valuesStart = sparse.values.byteOffset ?? 0;
+      if (valuesStart + elementSize * sparse.count > view.byteLength) this.fail(`WEIGHTS_0 accessor ${index} has sparse values out of range`);
+      for (let entry = 0; entry < sparse.count; entry++) {
+        const target = indices[entry]!;
+        if (target >= count) this.fail(`WEIGHTS_0 accessor ${index} has a sparse index out of range`);
+        for (let component = 0; component < 4; component++) {
+          data[target * 4 + component] = read(view, valuesStart + entry * elementSize + component * componentSize);
+        }
+      }
+    }
+
+    this.weightsAccessorCache.set(index, data);
+    return { data, count };
+  }
+
   /** Unsigned integers of a tightly packed run (indices, sparse indices). */
   readIntegers(bufferViewIndex: number, byteOffset: number, componentType: number, count: number): Uint32Array {
     const { view } = this.bufferView(bufferViewIndex);
@@ -711,11 +956,12 @@ class GltfReader<Image> {
     return this.document.materials?.[materialIndex]?.pbrMetallicRoughness?.baseColorTexture?.texCoord ?? 0;
   }
 
-  /** Converts a glTF mesh into the canonical layout, one submesh per triangle primitive. Null when it has no triangles. */
-  convertMesh(meshIndex: number): MeshBuilder<number | undefined> | null {
+  /** Converts a glTF mesh into rigid and/or skinned builders, one submesh per triangle primitive. */
+  convertMesh(meshIndex: number): { rigid: MeshBuilder<number | undefined> | null; skinned: SkinnedMeshBuilder<number | undefined> | null } {
     const mesh = this.document.meshes?.[meshIndex];
     if (mesh === undefined) this.fail(`mesh ${meshIndex} is missing`);
-    const builder = new MeshBuilder<number | undefined>();
+    const rigidBuilder = new MeshBuilder<number | undefined>();
+    const skinnedBuilder = new SkinnedMeshBuilder<number | undefined>();
     const normal = [0, 0, 0];
     for (const primitive of mesh.primitives ?? []) {
       const mode = primitive.mode ?? 4;
@@ -734,13 +980,80 @@ class GltfReader<Image> {
       const uvs = uvAccessor === undefined ? null : this.accessor(uvAccessor);
       if (uvs !== null && (uvs.componentCount !== 2 || uvs.count < vertexCount)) this.fail("TEXCOORD does not match POSITION");
 
+      const jointsAccessor = primitive.attributes.JOINTS_0;
+      const weightsAccessor = primitive.attributes.WEIGHTS_0;
       const p = positions.data;
-      builder.beginSubmesh(primitive.material);
+
+      if (jointsAccessor !== undefined && weightsAccessor !== undefined) {
+        const joints = this.jointsAccessor(jointsAccessor);
+        const weights = this.weightsAccessor(weightsAccessor);
+        if (joints.count < vertexCount) this.fail("JOINTS_0 does not match POSITION");
+        if (weights.count < vertexCount) this.fail("WEIGHTS_0 does not match POSITION");
+        const j = joints.data;
+        const w = weights.data;
+        skinnedBuilder.beginSubmesh(primitive.material);
+        if (normals !== null) {
+          const base = skinnedBuilder.vertexCount;
+          for (let vertex = 0; vertex < vertexCount; vertex++) {
+            normalizeInto(normal, normals.data[vertex * 3]!, normals.data[vertex * 3 + 1]!, normals.data[vertex * 3 + 2]!);
+            skinnedBuilder.addVertex(
+              p[vertex * 3]!,
+              p[vertex * 3 + 1]!,
+              p[vertex * 3 + 2]!,
+              normal[0]!,
+              normal[1]!,
+              normal[2]!,
+              uvs === null ? 0 : uvs.data[vertex * 2]!,
+              uvs === null ? 0 : uvs.data[vertex * 2 + 1]!,
+              j[vertex * 4]!,
+              j[vertex * 4 + 1]!,
+              j[vertex * 4 + 2]!,
+              j[vertex * 4 + 3]!,
+              w[vertex * 4]!,
+              w[vertex * 4 + 1]!,
+              w[vertex * 4 + 2]!,
+              w[vertex * 4 + 3]!,
+            );
+          }
+          for (const index of triangles) skinnedBuilder.indices.push(base + index);
+        } else {
+          const cornerNormals = generateCornerNormals(p, triangles);
+          const emitter = new GeneratedSkinnedNormalEmitter(skinnedBuilder);
+          for (let corner = 0; corner < triangles.length; corner++) {
+            const vertex = triangles[corner]!;
+            skinnedBuilder.indices.push(
+              emitter.emit(
+                vertex,
+                p[vertex * 3]!,
+                p[vertex * 3 + 1]!,
+                p[vertex * 3 + 2]!,
+                cornerNormals[corner * 3]!,
+                cornerNormals[corner * 3 + 1]!,
+                cornerNormals[corner * 3 + 2]!,
+                uvs === null ? 0 : uvs.data[vertex * 2]!,
+                uvs === null ? 0 : uvs.data[vertex * 2 + 1]!,
+                j[vertex * 4]!,
+                j[vertex * 4 + 1]!,
+                j[vertex * 4 + 2]!,
+                j[vertex * 4 + 3]!,
+                w[vertex * 4]!,
+                w[vertex * 4 + 1]!,
+                w[vertex * 4 + 2]!,
+                w[vertex * 4 + 3]!,
+              ),
+            );
+          }
+        }
+        skinnedBuilder.endSubmesh();
+        continue;
+      }
+
+      rigidBuilder.beginSubmesh(primitive.material);
       if (normals !== null) {
-        const base = builder.vertexCount;
+        const base = rigidBuilder.vertexCount;
         for (let vertex = 0; vertex < vertexCount; vertex++) {
           normalizeInto(normal, normals.data[vertex * 3]!, normals.data[vertex * 3 + 1]!, normals.data[vertex * 3 + 2]!);
-          builder.addVertex(
+          rigidBuilder.addVertex(
             p[vertex * 3]!,
             p[vertex * 3 + 1]!,
             p[vertex * 3 + 2]!,
@@ -751,13 +1064,13 @@ class GltfReader<Image> {
             uvs === null ? 0 : uvs.data[vertex * 2 + 1]!,
           );
         }
-        for (const index of triangles) builder.indices.push(base + index);
+        for (const index of triangles) rigidBuilder.indices.push(base + index);
       } else {
         const cornerNormals = generateCornerNormals(p, triangles);
-        const emitter = new GeneratedNormalEmitter(builder);
+        const emitter = new GeneratedNormalEmitter(rigidBuilder);
         for (let corner = 0; corner < triangles.length; corner++) {
           const vertex = triangles[corner]!;
-          builder.indices.push(
+          rigidBuilder.indices.push(
             emitter.emit(
               vertex,
               p[vertex * 3]!,
@@ -772,9 +1085,12 @@ class GltfReader<Image> {
           );
         }
       }
-      builder.endSubmesh();
+      rigidBuilder.endSubmesh();
     }
-    return builder.submeshes.length === 0 ? null : builder;
+    return {
+      rigid: rigidBuilder.submeshes.length === 0 ? null : rigidBuilder,
+      skinned: skinnedBuilder.submeshes.length === 0 ? null : skinnedBuilder,
+    };
   }
 
   /** The image a texture shows: its own source, or a WebP or AVIF one of the extensions. */
@@ -889,16 +1205,23 @@ async function parseGltf<Image>(source: SceneModelAssetSource, io: SceneModelAss
     roots = nodes.map((_, index) => index).filter((index) => !children.has(index));
   }
 
-  const converted = new Map<number, MeshBuilder<number | undefined> | null>();
-  const instances: { builder: MeshBuilder<number | undefined>; localTransform: Mat4 }[] = [];
+  type ConvertedMesh = { rigid: MeshBuilder<number | undefined> | null; skinned: SkinnedMeshBuilder<number | undefined> | null };
+  type MeshInstance = { builder: MeshBuilder<number | undefined> | SkinnedMeshBuilder<number | undefined>; localTransform: Mat4; isSkinned: boolean };
+  const converted = new Map<number, ConvertedMesh>();
+  const instances: MeshInstance[] = [];
   const visit = (nodeIndex: number, parent: Mat4, path: Set<number>): void => {
     const node = nodes[nodeIndex];
     if (node === undefined || path.has(nodeIndex)) throw new SceneModelAssetLoadError("meshConversionFailed", url, `node ${nodeIndex} is missing or in a cycle`);
     const world = mat4Multiply(mat4Identity(), parent, nodeMatrix(node));
     if (node.mesh !== undefined) {
-      if (!converted.has(node.mesh)) converted.set(node.mesh, reader.convertMesh(node.mesh));
-      const builder = converted.get(node.mesh);
-      if (builder !== null && builder !== undefined) instances.push({ builder, localTransform: world });
+      let parts = converted.get(node.mesh);
+      if (parts === undefined) {
+        parts = reader.convertMesh(node.mesh);
+        converted.set(node.mesh, parts);
+      }
+      if (parts.rigid !== null) instances.push({ builder: parts.rigid, localTransform: world, isSkinned: false });
+      // Per glTF 2.0 §3.7.3.1, only the joint transforms apply to a skinned mesh; the node's own transform is ignored.
+      if (parts.skinned !== null) instances.push({ builder: parts.skinned, localTransform: mat4Identity(), isSkinned: true });
     }
     path.add(nodeIndex);
     for (const child of node.children ?? []) visit(child, world, path);
@@ -907,8 +1230,9 @@ async function parseGltf<Image>(source: SceneModelAssetSource, io: SceneModelAss
   if (nodes.length === 0) {
     // Meshes without nodes: each at the origin.
     for (let meshIndex = 0; meshIndex < (document.meshes ?? []).length; meshIndex++) {
-      const builder = reader.convertMesh(meshIndex);
-      if (builder !== null) instances.push({ builder, localTransform: mat4Identity() });
+      const parts = reader.convertMesh(meshIndex);
+      if (parts.rigid !== null) instances.push({ builder: parts.rigid, localTransform: mat4Identity(), isSkinned: false });
+      if (parts.skinned !== null) instances.push({ builder: parts.skinned, localTransform: mat4Identity(), isSkinned: true });
     }
   } else {
     for (const root of roots) visit(root, mat4Identity(), new Set());
@@ -949,18 +1273,21 @@ async function parseGltf<Image>(source: SceneModelAssetSource, io: SceneModelAss
   const materials = new Map<number | undefined, SceneModelAssetMaterial<Image>>();
   for (const [index, promise] of materialPromises) materials.set(index, await promise);
 
-  const finished = new Map<MeshBuilder<number | undefined>, { vertices: Float32Array; indices: Uint32Array; submeshes: SceneModelAssetSubmesh<Image>[] }>();
-  const meshes: SceneModelAssetMesh<Image>[] = instances.map(({ builder, localTransform }) => {
+  const finished = new Map<
+    MeshBuilder<number | undefined> | SkinnedMeshBuilder<number | undefined>,
+    { vertices: Float32Array | Uint8Array; indices: Uint32Array; submeshes: SceneModelAssetSubmesh<Image>[] }
+  >();
+  const meshes: SceneModelAssetMesh<Image>[] = instances.map(({ builder, localTransform, isSkinned }) => {
     let arrays = finished.get(builder);
     if (arrays === undefined) {
       arrays = {
-        vertices: builder.vertices.toArray(),
+        vertices: builder instanceof SkinnedMeshBuilder ? builder.toVertexBytes() : builder.vertices.toArray(),
         indices: builder.indices.toArray(),
         submeshes: builder.submeshes.map((submesh) => ({ firstIndex: submesh.firstIndex, indexCount: submesh.indexCount, material: materials.get(submesh.material)! })),
       };
       finished.set(builder, arrays);
     }
-    return { vertices: arrays.vertices, indices: arrays.indices, localTransform, submeshes: arrays.submeshes };
+    return { vertices: arrays.vertices, indices: arrays.indices, localTransform, submeshes: arrays.submeshes, isSkinned };
   });
 
   return {
@@ -1244,6 +1571,7 @@ async function parseObj<Image>(source: SceneModelAssetSource, io: SceneModelAsse
         indices: builder.indices.toArray(),
         localTransform,
         submeshes: builder.submeshes.map((submesh) => ({ firstIndex: submesh.firstIndex, indexCount: submesh.indexCount, material: materialById.get(submesh.material)! })),
+        isSkinned: false,
       },
     ],
     bounds: assetBounds([{ localTransform, minimum: builder.minimum, maximum: builder.maximum }]),

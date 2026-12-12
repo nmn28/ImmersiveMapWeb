@@ -23,7 +23,8 @@ import { SceneModelAnimationMath } from "./presentation/scene-model-animation-ma
 import type { PresentedSceneModel } from "./presentation/scene-model-presentation-state-store.ts";
 import { SceneModelAnchorMath } from "./scene-model-anchor-math.ts";
 import { makeSceneModelBounds } from "./scene-model-bounds.ts";
-import { daySettings } from "../testing/day-settings.ts";
+import { daySettings, groundReliefSettings } from "../testing/day-settings.ts";
+import { flatAnswer, loadUntil, makeTestRelief } from "../tile/relief/testing/ground-relief-fakes.ts";
 
 const drawWidth = 800;
 const drawHeight = 600;
@@ -290,6 +291,33 @@ describe("SceneModelAnchorMath", () => {
     expect(projected.visible).not.toBe(0);
     expectClose(anchorScreen[0], projected.positionX, 0.01);
     expectClose(anchorScreen[1], projected.positionY, 0.01);
+  });
+
+  test("active ground relief lifts both modelMatrix and groundPlane onto terrain while keeping altitudeMeters above ground", async () => {
+    const latitude = 45;
+    const longitude = 10;
+    const { constants, presentation } = makeEnvironment(latitude, longitude, 14);
+    expect(constants.mode).toBe("flat");
+
+    const ground = makeTestRelief(groundReliefSettings({ isEnabled: true, minimumSourceZoom: 0, cameraTerrainZoom: 10 }), () => flatAnswer(1500));
+    try {
+      const point = ImmersiveMapProjection.worldMercator((latitude * Math.PI) / 180, (longitude * Math.PI) / 180);
+      const tile = { x: Math.floor(point[0] * 2 ** 10), y: Math.floor(point[1] * 2 ** 10), z: 10 };
+      expect(await loadUntil(ground, [tile], () => ground.store.isResident(tile))).toBe(true);
+      ground.state.setActive(true);
+      ground.state.setDatum(1000);
+      ground.state.setWorldScale(point, presentation.flatRenderState.renderMapSize);
+      const reliefFrame = ground.state.frame;
+
+      const presented = makePresented(latitude, longitude, { altitudeMeters: 25 });
+      const anchor = SceneModelAnchorMath.resolveAnchor(presented, unitBounds, constants, reliefFrame, 14);
+      const unitsPerMeter = ImmersiveMapProjection.worldUnitsPerMeter((latitude * Math.PI) / 180, presentation.flatRenderState.renderMapSize);
+      const expectedReliefZ = (1500 - 1000) * reliefFrame.strength * reliefFrame.worldUnitsPerMetre;
+      expectClose(anchor.groundPlane.surfacePosition[2], expectedReliefZ, 1e-4);
+      expectClose(translation(anchor.modelMatrix)[2], expectedReliefZ + 25 * unitsPerMeter, 1e-4);
+    } finally {
+      ground.store.destroy();
+    }
   });
 });
 

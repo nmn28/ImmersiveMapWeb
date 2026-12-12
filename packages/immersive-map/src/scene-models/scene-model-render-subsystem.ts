@@ -36,11 +36,12 @@ import type { FrameContext, RenderSubsystem } from "../render/frame-engine.ts";
 import { ShadowCascadeAtlas, type ShadowCascadeSlot } from "../shadows/shadow-cascade-atlas.ts";
 import { ShadowFrameState } from "../shadows/shadow-frame-state.ts";
 import { TileSourceStencilPriority } from "../tile/drawers/depth-rank.ts";
+import type { GroundReliefFrame } from "../tile/relief/frame/ground-relief-frame.ts";
 import type { StandingFrame } from "../tile/subsystems/standing-frame.ts";
 import type { Vec3 } from "../math/vec.ts";
 import { resolveSceneModelSource, type ResolvedSceneModelSource } from "./immersive-map-scene-model.ts";
 import type { ImmersiveMapSceneModelsController } from "./immersive-map-scene-models-controller.ts";
-import { type ModelPipelines, SCENE_MODEL_DRAW_BYTES } from "./pipelines/model-pipelines.ts";
+import { type ModelPipelines, SCENE_MODEL_DRAW_BYTES, SKINNED_SCENE_MODEL_DRAW_BYTES } from "./pipelines/model-pipelines.ts";
 import { SceneModelPresentationStateStore } from "./presentation/scene-model-presentation-state-store.ts";
 import type { SceneModelPathAnimationResult } from "./scene-model-render-source.ts";
 import { SceneModelAnchorMath, type SceneModelGroundPlane } from "./scene-model-anchor-math.ts";
@@ -60,6 +61,10 @@ export interface SceneModelFrameInput {
   readonly frameIndex: number;
   /** The light's windows before the shadow gate, what the casters are culled by. */
   readonly shadowFrameState: ShadowFrameState | undefined;
+  /** Active ground relief for the frame, if enabled. */
+  readonly relief?: GroundReliefFrame | undefined;
+  /** Current flat tile zoom level for sampling relief under anchored models. */
+  readonly tileZoomLevel?: number | undefined;
 }
 
 interface DrawItem {
@@ -67,9 +72,19 @@ interface DrawItem {
   readonly modelMatrix: Mat4;
   readonly groundPlane: SceneModelGroundPlane;
   readonly cutsIntoGround: boolean;
+  readonly jointOffset: number;
+  readonly jointCount: number;
+}
+
+interface PassBindState {
+  pipeline: GPURenderPipeline | undefined;
+  group1: GPUBindGroup | undefined;
 }
 
 const RECORD_FLOATS = SCENE_MODEL_DRAW_BYTES / 4;
+const SKINNED_RECORD_FLOATS = SKINNED_SCENE_MODEL_DRAW_BYTES / 4;
+const JOINT_MATRIX_FLOATS = 16;
+const JOINT_MATRIX_BYTES = 64;
 const P = TileSourceStencilPriority;
 
 export class SceneModelRenderSubsystem implements RenderSubsystem {
@@ -83,8 +98,17 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
   private records: Float32Array<ArrayBuffer> = new Float32Array(64 * RECORD_FLOATS);
   private recordBuffer: GPUBuffer;
   private recordGroup: GPUBindGroup;
+  private skinnedRecordsData: ArrayBuffer = new ArrayBuffer(64 * SKINNED_SCENE_MODEL_DRAW_BYTES);
+  private skinnedRecords: Float32Array<ArrayBuffer> = new Float32Array(this.skinnedRecordsData);
+  private skinnedRecordsU32: Uint32Array<ArrayBuffer> = new Uint32Array(this.skinnedRecordsData);
+  private skinnedRecordBuffer: GPUBuffer;
+  private jointMatrices: Float32Array<ArrayBuffer> = new Float32Array(256 * JOINT_MATRIX_FLOATS);
+  private jointMatricesBuffer: GPUBuffer;
+  private skinnedRecordGroup: GPUBindGroup;
   private retiredBuffers: GPUBuffer[] = [];
   private usedRecords = 0;
+  private usedSkinnedRecords = 0;
+  private usedJointMatrices = 0;
   private readonly matrix: Mat4 = new Float64Array(16);
   private readonly composed: Mat4 = new Float64Array(16);
   private pathResults: SceneModelPathAnimationResult[] = [];
@@ -107,6 +131,9 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
   ) {
     this.recordBuffer = this.makeRecordBuffer(64);
     this.recordGroup = this.makeRecordGroup();
+    this.skinnedRecordBuffer = this.makeSkinnedRecordBuffer(64);
+    this.jointMatricesBuffer = this.makeJointMatricesBuffer(256);
+    this.skinnedRecordGroup = this.makeSkinnedRecordGroup();
   }
 
   /** Whether a model is moving, turning or flying: the frames keep coming. */
@@ -145,6 +172,7 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
     this.pathResults.push(...this.presentation.consumePathAnimationResults());
     this.drawItems = [];
     this.casterItems = [];
+    this.usedJointMatrices = 0;
     this.pendingCount = 0;
     if (presented.length === 0) {
       this.meshes.requestMeshes(new Map());
@@ -153,7 +181,10 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
     }
     const sources = new Map<string, ResolvedSceneModelSource>();
     const keyOf = presented.map((model) => {
-      const key = `${model.source.format ?? ""} ${model.source.url}`;
+      const key =
+        model.source.data !== undefined
+          ? `memory:${model.source.format ?? "glb"} ${model.source.cacheKey ?? model.source.url}`
+          : `${model.source.format ?? ""} ${model.source.url}`;
       let resolved = this.resolved.get(key);
       if (resolved === undefined) {
         try {
@@ -181,11 +212,23 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
       const key = keyOf[index];
       const mesh = key === undefined ? undefined : ready.get(key);
       if (mesh === undefined) return;
-      const anchor = SceneModelAnchorMath.resolveAnchor(model, mesh.localBounds, constants);
+      const anchor = SceneModelAnchorMath.resolveAnchor(model, mesh.localBounds, constants, input.relief, input.tileZoomLevel);
       if (!(anchor.boundingSphereRadius > 0)) return;
-      const item: DrawItem = { mesh, modelMatrix: anchor.modelMatrix, groundPlane: anchor.groundPlane, cutsIntoGround: model.cutsIntoGround };
-      if (shadowState !== undefined && this.shadowFrustum.isSphereVisible(anchor.boundingSphereCenter, anchor.boundingSphereRadius)) this.casterItems.push(item);
-      if (!anchor.passesHorizonGate || !this.frustum.isSphereVisible(anchor.boundingSphereCenter, anchor.boundingSphereRadius)) return;
+      const castsShadow = shadowState !== undefined && this.shadowFrustum.isSphereVisible(anchor.boundingSphereCenter, anchor.boundingSphereRadius);
+      const visibleInView = anchor.passesHorizonGate && this.frustum.isSphereVisible(anchor.boundingSphereCenter, anchor.boundingSphereRadius);
+      if (!castsShadow && !visibleInView) return;
+      let jointOffset = 0;
+      let jointCount = 0;
+      if (controller !== null && mesh.meshes.some((part) => part.isSkinned)) {
+        const matrices = controller.jointMatrices(model.id);
+        if (matrices !== undefined && matrices.length >= JOINT_MATRIX_FLOATS) {
+          jointCount = Math.floor(matrices.length / JOINT_MATRIX_FLOATS);
+          jointOffset = this.appendJointMatrices(matrices, jointCount);
+        }
+      }
+      const item: DrawItem = { mesh, modelMatrix: anchor.modelMatrix, groundPlane: anchor.groundPlane, cutsIntoGround: model.cutsIntoGround, jointOffset, jointCount };
+      if (castsShadow) this.casterItems.push(item);
+      if (!visibleInView) return;
       this.drawItems.push(item);
       // Built from the drawn item: the hit volume is the geometry this frame put on screen.
       selection.push({ id: model.id, coordinate: model.coordinate, modelMatrix: anchor.modelMatrix, boundsMin: mesh.localBounds.minimum, boundsMax: mesh.localBounds.maximum });
@@ -210,10 +253,14 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
     if (layer === "sceneModels") this.drawModels(pass);
   }
 
-  /** The records the frame's draws wrote, uploaded before the submit (`FrameEngine.registerFlush`). */
+  /** The records and joint matrices the frame's draws wrote, uploaded before the submit (`FrameEngine.registerFlush`). */
   flush(): void {
     if (this.usedRecords > 0) this.device.queue.writeBuffer(this.recordBuffer, 0, this.records, 0, this.usedRecords * RECORD_FLOATS);
     this.usedRecords = 0;
+    if (this.usedSkinnedRecords > 0) this.device.queue.writeBuffer(this.skinnedRecordBuffer, 0, this.skinnedRecords, 0, this.usedSkinnedRecords * SKINNED_RECORD_FLOATS);
+    this.usedSkinnedRecords = 0;
+    if (this.usedJointMatrices > 0) this.device.queue.writeBuffer(this.jointMatricesBuffer, 0, this.jointMatrices, 0, this.usedJointMatrices * JOINT_MATRIX_FLOATS);
+    this.usedJointMatrices = 0;
   }
 
   /** After the frame's submit: the outgrown record buffers go. */
@@ -225,6 +272,8 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
   destroy(): void {
     this.controller()?.cancelAllPathAnimations();
     this.recordBuffer.destroy();
+    this.skinnedRecordBuffer.destroy();
+    this.jointMatricesBuffer.destroy();
     this.frameCommitted();
     this.meshes.destroy();
   }
@@ -238,11 +287,7 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
     if (this.drawItems.length === 0) return;
     const p = this.pipelines.pipelines;
     pass.setBindGroup(0, this.frame.bindGroup());
-    pass.setBindGroup(1, this.recordGroup);
-    let current: GPURenderPipeline | undefined;
-    const select = (pipeline: GPURenderPipeline): void => {
-      if (pipeline !== current) pass.setPipeline((current = pipeline));
-    };
+    const passState: PassBindState = { pipeline: undefined, group1: undefined };
     for (const item of this.drawItems) {
       const records = this.writeItemRecords(item, undefined);
       if (item.cutsIntoGround) {
@@ -250,20 +295,15 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
         // the bit the inside draw tests for and the surface mask bit both
         // draws raise.
         pass.setStencilReference(P.groundHoleBit);
-        select(p.sceneModelFootprintRaise);
-        this.drawGeometry(pass, item, records, false);
+        this.drawGeometry(pass, item, records, false, p.sceneModelFootprintRaise, undefined, passState);
         pass.setStencilReference(P.groundHoleBit | P.surfaceMaskBit);
-        select(p.sceneModelHoleInside);
-        this.drawGeometry(pass, item, records, true);
+        this.drawGeometry(pass, item, records, true, p.sceneModelHoleInside, p.skinnedSceneModelHoleInside, passState);
         pass.setStencilReference(P.surfaceMaskBit);
-        select(p.sceneModelHoleOutside);
-        this.drawGeometry(pass, item, records, true);
-        select(p.sceneModelFootprintLower);
-        this.drawGeometry(pass, item, records, false);
+        this.drawGeometry(pass, item, records, true, p.sceneModelHoleOutside, p.skinnedSceneModelHoleOutside, passState);
+        this.drawGeometry(pass, item, records, false, p.sceneModelFootprintLower, undefined, passState);
       } else {
         pass.setStencilReference(P.surfaceMaskBit);
-        select(p.sceneModel);
-        this.drawGeometry(pass, item, records, true);
+        this.drawGeometry(pass, item, records, true, p.sceneModel, p.skinnedSceneModel, passState);
       }
     }
   }
@@ -273,19 +313,42 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
     const shadows = this.frame.shadows.frameState;
     const lightProjectionView = shadows === undefined ? undefined : ShadowFrameState.lightProjectionView(shadows, slot);
     if (lightProjectionView === undefined || this.casterItems.length === 0) return;
-    pass.setPipeline(this.pipelines.pipelines.sceneModelCaster);
+    const p = this.pipelines.pipelines;
     pass.setBindGroup(0, this.pipelines.emptyGroup);
-    pass.setBindGroup(1, this.recordGroup);
-    for (const item of this.casterItems) this.drawGeometry(pass, item, this.writeItemRecords(item, lightProjectionView), false);
+    const passState: PassBindState = { pipeline: undefined, group1: undefined };
+    for (const item of this.casterItems) {
+      this.drawGeometry(pass, item, this.writeItemRecords(item, lightProjectionView), false, p.sceneModelCaster, p.skinnedSceneModelCaster, passState);
+    }
   }
 
   /**
    * Every submesh of the item, its record a submesh (`records`, in the
-   * item's meshes' order), with its material for a colour draw.
+   * item's meshes' order), selecting the rigid or skinned pipeline and group 1
+   * per mesh part, with its material for a colour draw.
    */
-  private drawGeometry(pass: GPURenderPassEncoder, item: DrawItem, records: readonly number[], withMaterials: boolean): void {
+  private drawGeometry(
+    pass: GPURenderPassEncoder,
+    item: DrawItem,
+    records: readonly number[],
+    withMaterials: boolean,
+    rigidPipeline: GPURenderPipeline | undefined,
+    skinnedPipeline: GPURenderPipeline | undefined,
+    passState: PassBindState,
+  ): void {
     let r = 0;
     for (const mesh of item.mesh.meshes) {
+      const pipeline = mesh.isSkinned ? skinnedPipeline : rigidPipeline;
+      if (pipeline === undefined) {
+        r += mesh.submeshes.length;
+        continue;
+      }
+      if (passState.pipeline !== pipeline) {
+        pass.setPipeline((passState.pipeline = pipeline));
+      }
+      const group1 = mesh.isSkinned ? this.skinnedRecordGroup : this.recordGroup;
+      if (passState.group1 !== group1) {
+        pass.setBindGroup(1, (passState.group1 = group1));
+      }
       pass.setVertexBuffer(0, mesh.vertexBuffer);
       pass.setIndexBuffer(mesh.indexBuffer, "uint32");
       for (const submesh of mesh.submeshes) {
@@ -297,38 +360,91 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
     }
   }
 
-  /** The item's records, one a submesh: the mesh's model matrix (the light's projection-view times it for a caster), the ground plane and the base colour. */
+  /** The item's records, one a submesh: rigid draws go into `records`, skinned draws go into `skinnedRecords`. */
   private writeItemRecords(item: DrawItem, lightProjectionView: Mat4 | undefined): number[] {
     const records: number[] = [];
-    const f = this.records;
+    const rigidF32 = this.records;
+    const skinnedF32 = this.skinnedRecords;
+    const skinnedU32 = this.skinnedRecordsU32;
+    const ground = item.groundPlane;
     for (const mesh of item.mesh.meshes) {
       mat4Multiply(this.matrix, item.modelMatrix, mesh.localTransform);
       const matrix = lightProjectionView === undefined ? this.matrix : mat4Multiply(this.composed, lightProjectionView, this.matrix);
-      for (const submesh of mesh.submeshes) {
-        const instance = this.usedRecords++;
-        const base = instance * RECORD_FLOATS;
-        for (let i = 0; i < 16; i++) f[base + i] = matrix[i]!;
-        const ground = item.groundPlane;
-        f.set([ground.surfacePosition[0], ground.surfacePosition[1], ground.surfacePosition[2], 0, ground.up[0], ground.up[1], ground.up[2], 0], base + 16);
-        f.set(submesh.baseColor, base + 24);
-        records.push(instance);
+      if (mesh.isSkinned) {
+        for (const submesh of mesh.submeshes) {
+          const instance = this.usedSkinnedRecords++;
+          const base = instance * SKINNED_RECORD_FLOATS;
+          for (let i = 0; i < 16; i++) skinnedF32[base + i] = matrix[i]!;
+          skinnedF32.set([ground.surfacePosition[0], ground.surfacePosition[1], ground.surfacePosition[2], 0, ground.up[0], ground.up[1], ground.up[2], 0], base + 16);
+          skinnedF32.set(submesh.baseColor, base + 24);
+          skinnedU32[base + 28] = item.jointOffset;
+          skinnedU32[base + 29] = item.jointCount;
+          skinnedU32[base + 30] = 0;
+          skinnedU32[base + 31] = 0;
+          records.push(instance);
+        }
+      } else {
+        for (const submesh of mesh.submeshes) {
+          const instance = this.usedRecords++;
+          const base = instance * RECORD_FLOATS;
+          for (let i = 0; i < 16; i++) rigidF32[base + i] = matrix[i]!;
+          rigidF32.set([ground.surfacePosition[0], ground.surfacePosition[1], ground.surfacePosition[2], 0, ground.up[0], ground.up[1], ground.up[2], 0], base + 16);
+          rigidF32.set(submesh.baseColor, base + 24);
+          records.push(instance);
+        }
       }
     }
     return records;
   }
 
+  /** Appends `jointCount` mat4x4f joint matrices into the shared staging buffer, growing the GPU buffer as needed. */
+  private appendJointMatrices(matrices: Float32Array, jointCount: number): number {
+    const needed = this.usedJointMatrices + jointCount;
+    const capacity = this.jointMatrices.length / JOINT_MATRIX_FLOATS;
+    if (needed > capacity) {
+      let nextCapacity = capacity;
+      while (nextCapacity < needed) nextCapacity *= 2;
+      const next = new Float32Array(nextCapacity * JOINT_MATRIX_FLOATS);
+      next.set(this.jointMatrices.subarray(0, this.usedJointMatrices * JOINT_MATRIX_FLOATS));
+      this.jointMatrices = next;
+      this.retiredBuffers.push(this.jointMatricesBuffer);
+      this.jointMatricesBuffer = this.makeJointMatricesBuffer(nextCapacity);
+      this.skinnedRecordGroup = this.makeSkinnedRecordGroup();
+    }
+    const offset = this.usedJointMatrices;
+    this.jointMatrices.set(matrices.subarray(0, jointCount * JOINT_MATRIX_FLOATS), offset * JOINT_MATRIX_FLOATS);
+    this.usedJointMatrices += jointCount;
+    return offset;
+  }
+
   /** Room for every record the frame can write: one a submesh for the world pass, and one a submesh for each window's casters. */
   private reserveRecords(): void {
-    const submeshes = (items: readonly DrawItem[]) => items.reduce((sum, item) => sum + item.mesh.meshes.reduce((s, mesh) => s + mesh.submeshes.length, 0), 0);
-    const needed = submeshes(this.drawItems) + 2 * submeshes(this.casterItems);
-    const capacity = this.records.length / RECORD_FLOATS;
-    if (needed <= capacity) return;
-    let records = capacity;
-    while (records < needed) records *= 2;
-    this.records = new Float32Array(records * RECORD_FLOATS);
-    this.retiredBuffers.push(this.recordBuffer);
-    this.recordBuffer = this.makeRecordBuffer(records);
-    this.recordGroup = this.makeRecordGroup();
+    const submeshes = (items: readonly DrawItem[], skinned: boolean) =>
+      items.reduce((sum, item) => sum + item.mesh.meshes.reduce((s, mesh) => s + (mesh.isSkinned === skinned ? mesh.submeshes.length : 0), 0), 0);
+
+    const rigidNeeded = submeshes(this.drawItems, false) + 2 * submeshes(this.casterItems, false);
+    const rigidCapacity = this.records.length / RECORD_FLOATS;
+    if (rigidNeeded > rigidCapacity) {
+      let records = rigidCapacity;
+      while (records < rigidNeeded) records *= 2;
+      this.records = new Float32Array(records * RECORD_FLOATS);
+      this.retiredBuffers.push(this.recordBuffer);
+      this.recordBuffer = this.makeRecordBuffer(records);
+      this.recordGroup = this.makeRecordGroup();
+    }
+
+    const skinnedNeeded = submeshes(this.drawItems, true) + 2 * submeshes(this.casterItems, true);
+    const skinnedCapacity = this.skinnedRecords.length / SKINNED_RECORD_FLOATS;
+    if (skinnedNeeded > skinnedCapacity) {
+      let records = skinnedCapacity;
+      while (records < skinnedNeeded) records *= 2;
+      this.skinnedRecordsData = new ArrayBuffer(records * SKINNED_SCENE_MODEL_DRAW_BYTES);
+      this.skinnedRecords = new Float32Array(this.skinnedRecordsData);
+      this.skinnedRecordsU32 = new Uint32Array(this.skinnedRecordsData);
+      this.retiredBuffers.push(this.skinnedRecordBuffer);
+      this.skinnedRecordBuffer = this.makeSkinnedRecordBuffer(records);
+      this.skinnedRecordGroup = this.makeSkinnedRecordGroup();
+    }
   }
 
   private makeRecordBuffer(records: number): GPUBuffer {
@@ -337,5 +453,28 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
 
   private makeRecordGroup(): GPUBindGroup {
     return this.device.createBindGroup({ label: "scene model draws", layout: this.pipelines.sceneModelDrawLayout, entries: [{ binding: 0, resource: { buffer: this.recordBuffer } }] });
+  }
+
+  private makeSkinnedRecordBuffer(records: number): GPUBuffer {
+    return this.device.createBuffer({ label: "skinned scene model draws", size: records * SKINNED_SCENE_MODEL_DRAW_BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  }
+
+  private makeJointMatricesBuffer(matrixCount: number): GPUBuffer {
+    return this.device.createBuffer({
+      label: "skinned scene model joint matrices",
+      size: Math.max(1, matrixCount) * JOINT_MATRIX_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+  }
+
+  private makeSkinnedRecordGroup(): GPUBindGroup {
+    return this.device.createBindGroup({
+      label: "skinned scene model draws",
+      layout: this.pipelines.skinnedSceneModelDrawLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.skinnedRecordBuffer } },
+        { binding: 1, resource: { buffer: this.jointMatricesBuffer } },
+      ],
+    });
   }
 }

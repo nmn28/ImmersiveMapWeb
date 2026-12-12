@@ -79,6 +79,8 @@ export class GroundReliefStore<R extends ResidentTile = ResidentTile> implements
 
   /** A frame to draw: set by the map to its render loop. */
   invalidate: GroundReliefInvalidate = () => undefined;
+  /** Called whenever a wanted terrain tile finishes loading into the store. */
+  onTileLoaded: (() => void) | undefined;
 
   private readonly minimumSourceZoom: number;
   private readonly terrains = new Map<string, { tile: Tile; terrain: GroundReliefTile }>();
@@ -112,12 +114,14 @@ export class GroundReliefStore<R extends ResidentTile = ResidentTile> implements
     private readonly textures: GroundReliefTextures,
     occlusionKey: GroundReliefOcclusionKey = GroundReliefOcclusionKey.make(3000, 8, 128),
     private readonly now: () => number = () => performance.now() / 1000,
+    options?: { readonly onTileLoaded?: () => void },
   ) {
     this.minimumSourceZoom = Math.max(0, settings.minimumSourceZoom);
     this.released = new GroundReliefReleasedCache(settings.releasedCacheBytes, (terrain) => this.releaseTextures(terrain));
     this.loads = new GroundReliefLoadStates(settings.maximumConcurrentLoads);
     this.currentZooms = new GroundReliefTerrainZooms(Math.max(0, settings.cameraTerrainZoom), Math.max(0, settings.displacementMaximumZoom));
     this.occlusionKeyValue = occlusionKey;
+    this.onTileLoaded = options?.onTileLoaded;
   }
 
   // MARK: What the terrain is
@@ -538,6 +542,7 @@ export class GroundReliefStore<R extends ResidentTile = ResidentTile> implements
     const key = tileKey(tile);
     this.loadAborts.delete(key);
     this.loads.finish(tile, terrain === undefined);
+    let tileLoaded = false;
     if (terrain !== undefined) {
       // A load the frame no longer wants lands into nothing.
       if (this.wantedKeys.has(key)) {
@@ -546,6 +551,7 @@ export class GroundReliefStore<R extends ResidentTile = ResidentTile> implements
         // Its edges to the neighbours in, and theirs to it: written with the
         // frame, never into a texture a frame may be reading.
         this.queueWelds(tile, terrain);
+        tileLoaded = true;
       } else {
         this.releaseTextures(terrain);
       }
@@ -557,6 +563,7 @@ export class GroundReliefStore<R extends ResidentTile = ResidentTile> implements
     // A missing tile changes no picture, but the next frame asks for its
     // ancestor, or places the tile flat.
     this.invalidate();
+    if (tileLoaded) this.onTileLoaded?.();
   }
 
   /** The network is back after being away: the terrain tiles waiting out a pause after a failure are asked again now. */

@@ -13,8 +13,10 @@ import { afterEach, describe, expect, test } from "vitest";
 import { type Tile, tileKey, tileParentAt } from "../../tile.ts";
 import { flatRingBand } from "../../visibility/flat-ring-rules.ts";
 import { GroundReliefTileLift } from "../lifts/ground-relief-tile-lift.ts";
+import { GroundReliefRuntime } from "../ground-relief-runtime.ts";
 import { GroundReliefUniform } from "../frame/ground-relief-uniform.ts";
-import { type FakeAnswer, FakeClock, FakeReliefTextures, flatAnswer, loadUntil, makeTestRelief, type TestRelief } from "../testing/ground-relief-fakes.ts";
+import { type FakeAnswer, FakeClock, FakeReliefTextures, FakeTerrainSource, flatAnswer, loadUntil, makeTestRelief, type TestRelief } from "../testing/ground-relief-fakes.ts";
+import { ImmersiveMapProjection } from "../../../geo/immersive-map-projection.ts";
 import { GroundReliefLoadStates } from "./ground-relief-load-states.ts";
 import { halfBitsToFloat } from "./half-float.ts";
 import { daySettings, groundReliefSettings } from "../../../testing/day-settings.ts";
@@ -381,5 +383,58 @@ describe("GroundReliefStore, the planner's demand", () => {
     ground.state.setActive(true);
     ground.store.request(request(17, false));
     expect(ground.store.statusSnapshot(true, 1, 0).wantedCount, "off the flat map").toBe(0);
+  });
+});
+
+describe("GroundReliefStore.onTileLoaded and GroundReliefRuntime.elevation", () => {
+  test("onTileLoaded fires only when a wanted terrain tile loads, not for missing or unwanted tiles", async () => {
+    const present: Tile = { x: 4823, y: 6160, z: 14 };
+    const missing: Tile = { x: 4824, y: 6160, z: 14 };
+    const unwanted: Tile = { x: 4825, y: 6160, z: 14 };
+    const ground = relief({ minimumSourceZoom: 14 }, (tile) => (tile.x === missing.x ? "missing" : flatAnswer(250)));
+    let loadedCalls = 0;
+    ground.store.onTileLoaded = () => {
+      loadedCalls += 1;
+    };
+
+    // Wanted present tile -> fires once.
+    expect(await loadUntil(ground, [present], () => ground.store.isResident(present))).toBe(true);
+    expect(loadedCalls).toBe(1);
+
+    // Missing tile -> does not fire.
+    expect(await loadUntil(ground, [present, missing], () => ground.store.pendingWantedCount === 0)).toBe(true);
+    expect(loadedCalls).toBe(1);
+
+    // Unwanted load finishing after demand moved away -> does not fire.
+    ground.store.requestTiles([unwanted]);
+    ground.store.requestTiles([]);
+    await ground.source.answerAll();
+    expect(loadedCalls).toBe(1);
+  });
+
+  test("GroundReliefRuntime.elevation returns undefined before load and metres from the finest loaded tile after load", async () => {
+    const latitude = 46.5197;
+    const longitude = 6.6323;
+    const point = ImmersiveMapProjection.worldMercator((latitude * Math.PI) / 180, (longitude * Math.PI) / 180);
+    const z10: Tile = { x: Math.floor(point[0] * 2 ** 10), y: Math.floor(point[1] * 2 ** 10), z: 10 };
+    const z12: Tile = { x: Math.floor(point[0] * 2 ** 12), y: Math.floor(point[1] * 2 ** 12), z: 12 };
+
+    const settings = daySettings.groundRelief({ isEnabled: true, cameraTerrainZoom: 10, displacementMaximumZoom: 12 });
+    const source = new FakeTerrainSource((tile) => (tile.z === 12 ? flatAnswer(842) : flatAnswer(500)));
+    const textures = new FakeReliefTextures();
+    const runtime = new GroundReliefRuntime(settings, source, textures);
+    try {
+      expect(runtime.elevation(longitude, latitude)).toBeUndefined();
+
+      runtime.store.requestTiles([z10]);
+      await source.answerAll();
+      expectClose(runtime.elevation(longitude, latitude), 500, 0.5);
+
+      runtime.store.requestTiles([z10, z12]);
+      await source.answerAll();
+      expectClose(runtime.elevation(longitude, latitude), 842, 0.5);
+    } finally {
+      runtime.destroy();
+    }
   });
 });

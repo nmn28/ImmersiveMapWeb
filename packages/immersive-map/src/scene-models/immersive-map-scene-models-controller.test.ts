@@ -252,4 +252,44 @@ describe("ImmersiveMapSceneModelsController", () => {
     await flushCompletions();
     expect(calls).toEqual([true]);
   });
+
+  test("setJointMatrices and clearJointMatrices store matrices, notify listeners, and clean up on removal", () => {
+    const controller = new ImmersiveMapSceneModelsController();
+    let notifications = 0;
+    controller.setChangeHandler(() => (notifications += 1), {});
+    controller.add(makeModel(42));
+    notifications = 0;
+
+    const m1 = new Float32Array(16).fill(1);
+    controller.setJointMatrices(42, m1);
+    expect(notifications).toBe(1);
+    expect(controller.jointMatrices(42)?.[0]).toBe(1);
+    // Mutating caller's buffer does not affect stored snapshot.
+    m1[0] = 99;
+    expect(controller.jointMatrices("42")?.[0]).toBe(1);
+
+    // String numeric id updates the same slot and triggers redraw.
+    const m2 = new Float32Array(32).fill(2);
+    controller.setJointMatrices("42", m2);
+    expect(notifications).toBe(2);
+    expect(controller.jointMatrices(42)?.length).toBe(32);
+    expect(controller.jointMatrices(42)?.[0]).toBe(2);
+
+    controller.clearJointMatrices("42");
+    expect(notifications).toBe(3);
+    expect(controller.jointMatrices(42)).toBeUndefined();
+
+    // Non-numeric string id also works and notifies.
+    controller.setJointMatrices("avatar-a", m1);
+    expect(notifications).toBe(4);
+    expect(controller.jointMatrices("avatar-a")?.length).toBe(16);
+    controller.clearJointMatrices("avatar-a");
+    expect(notifications).toBe(5);
+    expect(controller.jointMatrices("avatar-a")).toBeUndefined();
+
+    // Removing the model cleans up its stored joint matrices.
+    controller.setJointMatrices(42, m1);
+    controller.remove(42);
+    expect(controller.jointMatrices(42)).toBeUndefined();
+  });
 });

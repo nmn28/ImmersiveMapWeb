@@ -122,6 +122,7 @@ export class ImmersiveMap {
   private readonly surroundingsEvents = forwarded<(surroundings: ImmersiveMapTerrainSurroundings | null) => void>((renderer, listener) =>
     renderer.onTerrainSurroundingsChange(listener),
   );
+  private readonly reliefLoadedEvents = forwarded<() => void>((renderer, listener) => renderer.onReliefLoaded(listener));
   private readonly pinTapEvents = forwarded<(event: ImmersiveMapPinTapEvent) => void>((renderer, listener) => renderer.onPinTap(listener));
   private readonly layerTapEvents = forwarded<(event: ImmersiveMapLayerTapEvent) => void>((renderer, listener) => renderer.onLayerTap(listener));
   private readonly sceneModelTapEvents = forwarded<(event: ImmersiveMapSceneModelTapEvent) => void>((renderer, listener) => renderer.onSceneModelTap(listener));
@@ -247,7 +248,7 @@ export class ImmersiveMap {
   }
 
   private allEvents(): ForwardedListeners<unknown>[] {
-    return [this.frameEvents, this.tileEvents, this.surroundingsEvents, this.pinTapEvents, this.layerTapEvents, this.sceneModelTapEvents] as ForwardedListeners<unknown>[];
+    return [this.frameEvents, this.tileEvents, this.surroundingsEvents, this.reliefLoadedEvents, this.pinTapEvents, this.layerTapEvents, this.sceneModelTapEvents] as ForwardedListeners<unknown>[];
   }
 
   private listen<Listener>(events: ForwardedListeners<Listener>, listener: Listener): () => void {
@@ -454,6 +455,20 @@ export class ImmersiveMap {
   /** The reading of the last frame, `null` off the terrain. */
   get terrainSurroundings(): ImmersiveMapTerrainSurroundings | null {
     return this.renderer?.terrainSurroundings ?? null;
+  }
+
+  /**
+   * The terrain height in metres at `(longitude, latitude)` in degrees,
+   * bilinearly sampled from the finest loaded relief tile covering the point.
+   * Returns `undefined` if relief is disabled or no tile covers the coordinate yet.
+   */
+  elevation(longitude: number, latitude: number): number | undefined {
+    return this.renderer?.elevation(longitude, latitude);
+  }
+
+  /** Every terrain tile that lands in the relief store. Returns the function that stops the listening. */
+  onReliefLoaded(listener: () => void): () => void {
+    return this.listen(this.reliefLoadedEvents, listener);
   }
 
   /**
