@@ -38,6 +38,7 @@ import { ImmersiveMapSceneModelsController } from "../scene-models/immersive-map
 import type { ImmersiveMapSceneModelTapEvent } from "../scene-models/immersive-map-scene-model-tap-event.ts";
 import { ImmersiveMapEndureController } from "../endure/endure-controller.ts";
 import { applyEndureEnvironmentToSettings } from "../endure/endure-uniform.ts";
+import { endureStyleBytes } from "../style-file/presets/endure.ts";
 import type { ImmersiveMapSelectionController } from "../selection/immersive-map-selection.ts";
 import type { ImmersiveMapTileGridController } from "../tile-grid/immersive-map-tile-grid-controller.ts";
 import { TileArchiveDepths } from "../tile/loading/archive-depths.ts";
@@ -45,7 +46,7 @@ import { tileSourceDepth } from "../tile/loading/tile-source.ts";
 import type { ImmersiveMapTerrainSurroundings } from "../tile/relief/lifts/terrain-surroundings.ts";
 import { ImmersiveMapCameraController } from "./camera/immersive-map-camera-controller.ts";
 import { ImmersiveMapDebugRuntimeSlot, type ImmersiveMapDebugPanel } from "./immersive-map-debug-panel.ts";
-import { ImmersiveMapRenderer, type ImmersiveMapOptions as ImmersiveMapRendererAppOptions, type TileLoadedEvent } from "./immersive-map.ts";
+import { ImmersiveMapRenderer, type ImmersiveMapLongPressEvent, type ImmersiveMapOptions as ImmersiveMapRendererAppOptions, type TileLoadedEvent } from "./immersive-map.ts";
 import { stylesPrepareAlike } from "../tile/palette/tile-palette.ts";
 import { resolveSettingsRebuild } from "./immersive-map-settings-rebuild.ts";
 import { LoadingIndicator } from "./loading-indicator.ts";
@@ -130,6 +131,7 @@ export class ImmersiveMap {
   private readonly pinTapEvents = forwarded<(event: ImmersiveMapPinTapEvent) => void>((renderer, listener) => renderer.onPinTap(listener));
   private readonly layerTapEvents = forwarded<(event: ImmersiveMapLayerTapEvent) => void>((renderer, listener) => renderer.onLayerTap(listener));
   private readonly sceneModelTapEvents = forwarded<(event: ImmersiveMapSceneModelTapEvent) => void>((renderer, listener) => renderer.onSceneModelTap(listener));
+  private readonly longPressEvents = forwarded<(event: ImmersiveMapLongPressEvent) => void>((renderer, listener) => renderer.onLongPress(listener));
 
   /**
    * Builds the map in `options.container`: resolves once the map can draw,
@@ -225,6 +227,7 @@ export class ImmersiveMap {
       onEndureEnvironmentSync: (env) => {
         void this.applySettings(applyEndureEnvironmentToSettings(this.currentSettings, env));
       },
+      onEndureStylePreset: (preset) => this.setSettings(endureStyleBytes(preset)),
       debugHooks: this.debug.frameHooks,
       onDeviceLost: (info) => {
         if (built !== null) this.deviceLost(built, info);
@@ -257,7 +260,7 @@ export class ImmersiveMap {
   }
 
   private allEvents(): ForwardedListeners<unknown>[] {
-    return [this.frameEvents, this.tileEvents, this.surroundingsEvents, this.reliefLoadedEvents, this.pinTapEvents, this.layerTapEvents, this.sceneModelTapEvents] as ForwardedListeners<unknown>[];
+    return [this.frameEvents, this.tileEvents, this.surroundingsEvents, this.reliefLoadedEvents, this.pinTapEvents, this.layerTapEvents, this.sceneModelTapEvents, this.longPressEvents] as ForwardedListeners<unknown>[];
   }
 
   private listen<Listener>(events: ForwardedListeners<Listener>, listener: Listener): () => void {
@@ -553,6 +556,14 @@ export class ImmersiveMap {
   /** Every tap on a scene model, also on one already selected. Returns the function that stops the listening. */
   onSceneModelTap(listener: (event: ImmersiveMapSceneModelTapEvent) => void): () => void {
     return this.listen(this.sceneModelTapEvents, listener);
+  }
+
+  /**
+   * Fires on a 500ms touch long-press or unclaimed secondary mouse click with
+   * `{ coordinate: { lng, lat }, point: { x, y } }`. Returns the function that stops the listening.
+   */
+  onLongPress(listener: (event: ImmersiveMapLongPressEvent) => void): () => void {
+    return this.listen(this.longPressEvents, listener);
   }
 
   /**

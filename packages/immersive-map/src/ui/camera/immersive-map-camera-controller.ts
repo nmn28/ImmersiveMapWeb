@@ -1,11 +1,18 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
+import type { CameraBoundsInput, CameraFitBoundsOptions } from "../../camera/fit-bounds.ts";
 import { CameraFlightOptions, type ImmersiveMapCameraPosition } from "../../camera/immersive-map-camera-position.ts";
 import type { ImmersiveMapGeoPath } from "../../geo/immersive-map-geo-path.ts";
 import type { ImmersiveMapPathAnimationCurve } from "../../geo/immersive-map-path-animation-curve.ts";
 import { ImmersiveMapCameraFollowOptions } from "./immersive-map-camera-follow-options.ts";
 import type { ImmersiveMapCameraSnapshot } from "./immersive-map-camera-snapshot.ts";
+
+/** Live screen projection / unprojection bridge attached by `ImmersiveMapRenderer`. */
+export interface CameraProjectionHost {
+  readonly project: (coord: { readonly lng: number; readonly lat: number }) => { readonly x: number; readonly y: number } | null;
+  readonly unproject: (point: { readonly x: number; readonly y: number }) => { readonly lng: number; readonly lat: number } | null;
+}
 
 /** Called once when a flight or a follow ends: true when it ran out, false when it was cancelled or superseded. */
 export type CameraCompletion = (finished: boolean) => void;
@@ -59,7 +66,13 @@ export type ImmersiveMapCameraCommand =
       readonly completion: CameraCompletion | null;
     }
   | { readonly kind: "cancelFollow" }
-  | { readonly kind: "setAngleTarget"; readonly bearing: number; readonly pitch: number };
+  | { readonly kind: "setAngleTarget"; readonly bearing: number; readonly pitch: number }
+  | {
+      readonly kind: "fitBounds";
+      readonly bounds: CameraBoundsInput;
+      readonly options: CameraFitBoundsOptions;
+      readonly completion: CameraCompletion | null;
+    };
 
 /**
  * Public command and callback surface for app-driven camera control.
@@ -74,6 +87,7 @@ export class ImmersiveMapCameraController {
   private currentSnapshot: ImmersiveMapCameraSnapshot | null = null;
   private pendingCommands: ImmersiveMapCameraCommand[] = [];
   private commandHandler: ((command: ImmersiveMapCameraCommand) => void) | null = null;
+  private projectionHost: CameraProjectionHost | null = null;
   /** Owner of the current attachment (the camera runtime of a specific map). */
   private runtimeOwner: object | null = null;
   /** Internal subscribers to the start of a user gesture (the camera tour), apart from the public `onUserInteractionBegan`. */
@@ -145,6 +159,38 @@ export class ImmersiveMapCameraController {
     this.enqueue({ kind: "setAngleTarget", bearing: bearingRadians, pitch: pitchRadians });
   }
 
+  /**
+   * Fits the camera to geographic `bounds` (`{ south, west, north, east }`) with
+   * optional drawer-aware `padding`, `maxZoom`, `bearing`, `pitch`, and `duration`
+   * (`0` jumps immediately; default `0.75`s animated flight).
+   */
+  fitBounds(bounds: CameraBoundsInput, options: CameraFitBoundsOptions = {}, completion: CameraCompletion | null = null): void {
+    this.enqueue({ kind: "fitBounds", bounds, options, completion });
+  }
+
+  /**
+   * Projects a geographic coordinate `{ lng, lat }` (degrees) to canvas CSS pixels
+   * `{ x, y }` (top-left origin, `+x` right, `+y` down), or `null` if behind the
+   * camera / globe horizon or before the map is attached.
+   */
+  project(coord: { readonly lng: number; readonly lat: number }): { readonly x: number; readonly y: number } | null {
+    return this.projectionHost?.project(coord) ?? null;
+  }
+
+  /**
+   * Unprojects a canvas CSS pixel point `{ x, y }` (top-left origin) to geographic
+   * `{ lng, lat }` (degrees), or `null` when off the map surface or before attach.
+   */
+  unproject(point: { readonly x: number; readonly y: number }): { readonly lng: number; readonly lat: number } | null {
+    return this.projectionHost?.unproject(point) ?? null;
+  }
+
+  /** @internal Attaches live screen projection / unprojection backed by the renderer. */
+  attachProjectionHost(owner: object, host: CameraProjectionHost | null): void {
+    if (this.runtimeOwner !== owner) return;
+    this.projectionHost = host;
+  }
+
   currentCameraPosition(): ImmersiveMapCameraPosition | null {
     return this.currentPosition;
   }
@@ -178,6 +224,7 @@ export class ImmersiveMapCameraController {
     }
     this.runtimeOwner = null;
     this.commandHandler = null;
+    this.projectionHost = null;
     this.updateCurrentCameraPosition(null);
     this.updateCurrentCameraSnapshot(null);
   }

@@ -69,3 +69,17 @@ impl PinCollisionSolver {
         )
     }
 }
+
+/// Deterministic Mercator pixel-grid spatial clustering (`map_frame::cluster::cluster_points_flat`).
+///
+/// - `lngs_lats_ids`: flat `[lng, lat, id, ...]` (stride 3 per point).
+/// - Output: flat `[id, lng, lat, count, is_cluster(0/1), expansion_zoom, first_member_id, ...]` (stride 7 per item).
+#[wasm_bindgen(js_name = clusterPointsFlat)]
+pub fn cluster_points_flat(
+    lngs_lats_ids: &[f64],
+    zoom: f64,
+    radius_px: f64,
+    max_zoom: f64,
+) -> Vec<f64> {
+    map_frame::cluster::cluster_points_flat(lngs_lats_ids, zoom, radius_px, max_zoom)
+}

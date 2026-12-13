@@ -21,6 +21,8 @@ export { styleFileSchema } from "./schema.ts";
 export { styleFileApplyClass } from "./apply-class.ts";
 export { dayStyleFile } from "./presets/day.ts";
 export { nightStyleFile } from "./presets/night.ts";
+export { endureStyleBytes } from "./presets/endure.ts";
+export type { EndureStylePreset } from "./presets/endure.ts";
 export { ImmersiveMapStyleFileAssets } from "./assets.ts";
 // The comments of every setting, for an editor: a bundler leaves them out of a map that does not import them.
 export { styleFileSchemaDocs } from "./schema-docs.ts";

@@ -66,6 +66,11 @@ export class ImmersiveMapCameraRuntime {
     return this.settings;
   }
 
+  /** The map's current CSS viewport size `[width, height]`. */
+  currentViewportSize(): Vec2 {
+    return this.viewportSize();
+  }
+
   /** The frame camera, null until `makeRenderCamera`. */
   get renderCamera(): FrameCameraStateResolver | null {
     return this.renderCameraValue;

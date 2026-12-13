@@ -1,7 +1,8 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-import type { ImmersiveMapCameraPosition } from "../../camera/immersive-map-camera-position.ts";
+import { computeFitBoundsCameraPosition } from "../../camera/fit-bounds.ts";
+import { CameraFlightOptions, type ImmersiveMapCameraPosition } from "../../camera/immersive-map-camera-position.ts";
 import type { ImmersiveMapCameraAnimationRuntime } from "./immersive-map-camera-animation-runtime.ts";
 import type { ImmersiveMapCameraCommand } from "./immersive-map-camera-controller.ts";
 import type { ImmersiveMapCameraRuntime } from "./immersive-map-camera-runtime.ts";
@@ -80,6 +81,36 @@ export class ImmersiveMapCameraCommandHandler {
       case "setAngleTarget":
         this.cameraAnimationRuntime.setCameraAngleTarget(command.bearing, command.pitch);
         break;
+      case "fitBounds": {
+        const current = this.cameraRuntime.currentCameraPosition();
+        const bearing = command.options.bearing ?? current?.bearing ?? 0;
+        const pitch = command.options.pitch ?? current?.pitch ?? 0;
+        const target = computeFitBoundsCameraPosition(
+          command.bounds,
+          this.cameraRuntime.currentViewportSize(),
+          this.cameraRuntime.currentSettings.presentation.globeRadiusScale,
+          {
+            ...(command.options.padding === undefined ? {} : { padding: command.options.padding }),
+            ...(command.options.maxZoom === undefined ? {} : { maxZoom: command.options.maxZoom }),
+            bearing,
+            pitch,
+          },
+        );
+        if (target === null) {
+          command.completion?.(false);
+          break;
+        }
+        const duration = command.options.duration ?? 0.75;
+        if (!(duration > 0)) {
+          this.cameraAnimationRuntime.cancelAnimations();
+          this.cameraRuntime.setCameraPosition(target);
+          this.cameraRuntime.noteExternalCameraDrive();
+          command.completion?.(true);
+        } else {
+          this.cameraAnimationRuntime.startCameraFlight(target, CameraFlightOptions.make(duration), command.completion);
+        }
+        break;
+      }
     }
   }
 

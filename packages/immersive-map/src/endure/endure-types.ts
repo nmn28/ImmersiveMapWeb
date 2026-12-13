@@ -332,3 +332,73 @@ export type EndurePickResult =
       readonly elevation: number;
       readonly distanceMeters: number;
     };
+
+/**
+ * Configuration for an external `{z}/{x}/{y}` raster tile overlay (e.g.
+ * RainViewer / NOAA MRMS precipitation radar, CAMS AQI heatmap) rendered in
+ * `RenderLayer.appLayers` with zoom-interpolated opacity.
+ */
+export interface EndureRasterOverlayConfig {
+  readonly id: string;
+  /** URL template containing `{z}`, `{x}`, and `{y}` placeholders. */
+  readonly urlTemplate: string;
+  /** Minimum slippy zoom level to fetch/render (default `0`). */
+  readonly minZoom?: number;
+  /** Maximum native slippy zoom level to fetch (overzoomed above this; default `12`). */
+  readonly maxZoom?: number;
+  /** Base opacity multiplier in `[0, 1]` (default `0.75`). */
+  readonly opacity?: number;
+  /** Zoom at which opacity begins fading out toward `0` (default `0`; equal to `fadeEndZoom` disables fade). */
+  readonly fadeStartZoom?: number;
+  /** Zoom at which opacity finishes fading to `0` (default `0`). */
+  readonly fadeEndZoom?: number;
+  /** Visibility toggle (default `true`). */
+  readonly visible?: boolean;
+  /** Optional HTTP headers sent with each tile request. */
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+/**
+ * Configuration for a secondary MVT route vector tile overlay (e.g. `endure-martin` z10–16).
+ */
+export interface EndureMvtRouteOverlayConfig {
+  readonly id: string;
+  /** URL template containing `{z}`, `{x}`, and `{y}` placeholders. */
+  readonly urlTemplate: string;
+  /** Source layer name inside the MVT protobuf (default `"routes_mvt"`). */
+  readonly sourceLayer?: string;
+  /** Minimum slippy zoom level to fetch/render (default `10`). */
+  readonly minZoom?: number;
+  /** Maximum native slippy zoom level to fetch (default `16`). */
+  readonly maxZoom?: number;
+  /** Visibility toggle (default `true`). */
+  readonly visible?: boolean;
+  /** Optional case-insensitive `activity_type` filter list (empty/omitted shows all). */
+  readonly filterActivityTypes?: readonly string[];
+  /** Optional route IDs highlighted with the white `routes-selected` glow underlay. */
+  readonly selectedRouteIds?: readonly string[];
+  /** Optional HTTP headers sent with each tile request. */
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+/** Hit-test result returned by `map.endure.pickMvtRoutes(screenX, screenY, radiusPx)`. */
+export interface EndureMvtRouteHit {
+  readonly id: string;
+  readonly activityType: string;
+  readonly username: string;
+  readonly displayName: string;
+  readonly distanceM: number;
+  readonly createdAt: string;
+}
+
+/** Live GPS user location indicator rendered via `endure-pins-2d.wgsl` in `RenderLayer.pins`. */
+export interface EndureUserLocation {
+  readonly lng: number;
+  readonly lat: number;
+  /** Horizontal GPS accuracy radius in metres (`<= 0` hides accuracy ring). */
+  readonly accuracyM?: number;
+  /** Optional compass heading clockwise from geographic North in degrees (`null`/`undefined` hides cone). */
+  readonly headingDeg?: number | null;
+  /** Whether the user location indicator is shown. */
+  readonly visible: boolean;
+}

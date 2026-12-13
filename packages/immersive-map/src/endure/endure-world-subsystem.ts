@@ -4,11 +4,12 @@
 import { Frustum } from "../camera/frustum.ts";
 import { RenderCamera } from "../camera/render-camera.ts";
 import type { ViewMode } from "../camera/view-mode.ts";
+import { GeoScreenProjectionFrameConstants } from "../geo/geo-screen-projection-math.ts";
 import { ImmersiveMapProjection } from "../geo/immersive-map-projection.ts";
 import { mat4Invert } from "../math/mat4-invert.ts";
 import { mat4Multiply, mat4TransformInto, type Mat4 } from "../math/matrix.ts";
 import type { Vec2, Vec3 } from "../math/vec.ts";
-import type { FlatRenderState } from "../presentation/resolved-presentation-state.ts";
+import type { FlatRenderState, ResolvedPresentationState } from "../presentation/resolved-presentation-state.ts";
 import type { RenderLayer, RenderPassAvailability } from "../render/core/render-layer.ts";
 import type { FrameContext, FrameSetup, RenderSubsystem } from "../render/frame-engine.ts";
 import type { SceneModelSelectionSnapshot } from "../scene-models/selection/scene-model-selection-snapshot.ts";
@@ -25,6 +26,9 @@ import type {
   StoredInstancedAsset,
   StoredInstancedBatch,
 } from "./endure-controller.ts";
+import { EndureMvtRouteOverlayRenderer } from "./endure-mvt-routes.ts";
+import { EndureRasterOverlayRenderer, type EndureVisibleTileTarget } from "./endure-raster-overlay.ts";
+import { EndureUserLocationRenderer } from "./endure-user-location.ts";
 import {
   buildCloudDomeMesh,
   buildDrapedRouteMesh,
@@ -57,6 +61,7 @@ import {
 import type {
   EndureBuildingPickSpan,
   EndureInstanceInput,
+  EndureMvtRouteHit,
   EndurePickResult,
   EndureTextureSource,
   EndureWeatherSpecies,
@@ -67,14 +72,19 @@ import { ENDURE_ENVIRONMENT_UNIFORM_BYTES, writeEndureEnvironmentUniform } from 
 export interface EndureWorldFrameInput {
   readonly renderSurfaceMode: ViewMode;
   readonly flatRenderState: FlatRenderState;
+  readonly presentation: ResolvedPresentationState;
   readonly projectionView: Mat4;
   readonly view: Mat4;
   readonly cameraEye: Vec3;
+  readonly cameraBearing: number;
   readonly centerWorldMercator: Vec2;
   readonly drawWidth: number;
   readonly drawHeight: number;
   readonly cssWidth: number;
   readonly cssHeight: number;
+  readonly pixelsPerPoint: number;
+  readonly planningZoom: number;
+  readonly visibleTiles: readonly EndureVisibleTileTarget[];
   readonly timeSeconds: number;
   readonly tileZoomLevel: number;
   readonly relief: GroundReliefFrame | undefined;
@@ -191,10 +201,13 @@ const INSTANCE_FLOATS = ENDURE_KIT_INSTANCE_BYTES / 4;
  */
 export class EndureWorldSubsystem implements RenderSubsystem {
   readonly name = "EndureWorld";
-  readonly layers: readonly RenderLayer[] = ["buildingExtrusion", "sceneModels", "appLayers", "horizon", "shadowCasters", "farShadowCasters"];
+  readonly layers: readonly RenderLayer[] = ["buildingExtrusion", "sceneModels", "appLayers", "horizon", "pins", "shadowCasters", "farShadowCasters"];
 
   private readonly device: GPUDevice;
   private readonly pipelines: EndurePipelines;
+  private readonly rasterOverlays: EndureRasterOverlayRenderer;
+  private readonly mvtRouteOverlays: EndureMvtRouteOverlayRenderer;
+  private readonly userLocationOverlay: EndureUserLocationRenderer;
 
   // Shared GPU uniform buffers
   private readonly envUniformBuffer: GPUBuffer;
@@ -299,10 +312,14 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     context: TilePipelineContext,
     private readonly controller: ImmersiveMapEndureController,
     private readonly input: () => EndureWorldFrameInput | undefined,
+    onAsyncOverlayReady: () => void = () => undefined,
   ) {
     const { device } = context;
     this.device = device;
     this.pipelines = new EndurePipelines(context);
+    this.rasterOverlays = new EndureRasterOverlayRenderer(context, onAsyncOverlayReady);
+    this.mvtRouteOverlays = new EndureMvtRouteOverlayRenderer(context, onAsyncOverlayReady);
+    this.userLocationOverlay = new EndureUserLocationRenderer(context);
 
     this.envUniformBuffer = device.createBuffer({
       label: "endure environment",
@@ -385,7 +402,15 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
   /** Total GPU memory currently allocated by Endure world subsystems, in bytes. */
   getGpuBytes(): number {
-    let total = this.baseGpuBytes + this.buildingTexturesBytes + this.lightningGpuBytes + this.volumeGpuBytes + this.postGpuBytes;
+    let total =
+      this.baseGpuBytes +
+      this.buildingTexturesBytes +
+      this.lightningGpuBytes +
+      this.volumeGpuBytes +
+      this.postGpuBytes +
+      this.rasterOverlays.getGpuBytes() +
+      this.mvtRouteOverlays.getGpuBytes() +
+      this.userLocationOverlay.getGpuBytes();
     for (const tile of this.buildingTiles.values()) total += tile.gpuBytes;
     for (const tile of this.waterTiles.values()) total += tile.gpuBytes;
     for (const tile of this.dynamicWaterTiles.values()) total += tile.gpuBytes;
@@ -393,6 +418,11 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     for (const batch of this.instancedBatches.values()) total += batch.gpuBytes;
     for (const route of this.routeDraws) total += route.gpuBytes;
     return total;
+  }
+
+  /** Screen-space hit-test against visible filtered secondary MVT routes. */
+  pickMvtRoutes(screenX: number, screenY: number, radiusPx = 22): EndureMvtRouteHit[] {
+    return this.mvtRouteOverlays.pickRoutes(screenX, screenY, radiusPx);
   }
 
   /** Optional static shadow caster sentinel for `ShadowFrameRuntime.plan`. */
@@ -426,7 +456,40 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.activeHasShadowCasters = false;
     this.activeHasDynamicShadowCasters = false;
 
-    if (!this.isFlatThisFrame || frame === undefined) return;
+    if (frame === undefined) return;
+
+    // 2D Engine Overlays (Raster tiles, MVT routes, User location) run on BOTH flat and globe/unroll surfaces.
+    mat4Multiply(this.gpuPvScratch, RenderCamera.gpuClipDepthAdjustment, frame.projectionView);
+    const screenProj = new GeoScreenProjectionFrameConstants(
+      frame.drawWidth,
+      frame.drawHeight,
+      { matrix: frame.projectionView, eye: frame.cameraEye },
+      frame.presentation,
+    );
+    this.rasterOverlays.syncConfigs(this.controller.rasterOverlays);
+    this.rasterOverlays.update(this.gpuPvScratch, frame.planningZoom, frame.visibleTiles, screenProj);
+
+    this.mvtRouteOverlays.syncConfigs(this.controller.mvtRouteOverlays);
+    this.mvtRouteOverlays.update(
+      this.gpuPvScratch,
+      frame.planningZoom,
+      frame.centerWorldMercator[1],
+      frame.pixelsPerPoint,
+      frame.visibleTiles,
+      screenProj,
+    );
+
+    this.userLocationOverlay.update(
+      this.controller.userLocation,
+      frame.drawWidth,
+      frame.drawHeight,
+      frame.pixelsPerPoint,
+      frame.timeSeconds,
+      frame.cameraBearing,
+      screenProj,
+    );
+
+    if (!this.isFlatThisFrame) return;
 
     this.syncBuildingTextures();
     this.syncBuildingTiles();
@@ -562,6 +625,12 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   }
 
   contributeAvailability(availability: RenderPassAvailability): void {
+    if (this.rasterOverlays.hasContent || this.mvtRouteOverlays.hasContent) {
+      availability.appLayersEnabled = true;
+    }
+    if (this.userLocationOverlay.hasContent) {
+      availability.pinsEnabled = true;
+    }
     if (!this.isFlatThisFrame) return;
     const hasContact = this.hasAnyContactShadows();
     const hasWater = this.waterTiles.size > 0 || this.dynamicWaterTiles.size > 0;
@@ -575,6 +644,20 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   }
 
   encode(layer: RenderLayer, pass: GPURenderPassEncoder, _context: FrameContext): void {
+    if (layer === "appLayers") {
+      this.rasterOverlays.encode(pass);
+      this.mvtRouteOverlays.encode(pass);
+      if (this.isFlatThisFrame) {
+        this.encodeOverlays(pass);
+      }
+      return;
+    }
+
+    if (layer === "pins") {
+      this.userLocationOverlay.encode(pass);
+      return;
+    }
+
     if (!this.isFlatThisFrame) return;
 
     const shadowSlot = ShadowCascadeAtlas.slotOfCasterLayer(layer);
@@ -592,11 +675,6 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       this.encodeProceduralBuildingsContact(pass);
       this.encodeWater(pass);
       this.encodeInstancedKits(pass);
-      return;
-    }
-
-    if (layer === "appLayers") {
-      this.encodeOverlays(pass);
       return;
     }
 
@@ -872,6 +950,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   }
 
   destroy(): void {
+    this.rasterOverlays.destroy();
+    this.mvtRouteOverlays.destroy();
+    this.userLocationOverlay.destroy();
     this.envUniformBuffer.destroy();
     this.buildingWorldCameraBuffer.destroy();
     this.buildingNearShadowCameraBuffer.destroy();

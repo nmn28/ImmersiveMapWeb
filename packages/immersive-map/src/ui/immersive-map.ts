@@ -118,7 +118,10 @@ import type { ImmersiveMapSceneModelsController } from "../scene-models/immersiv
 import type { ImmersiveMapSceneModelTapEvent } from "../scene-models/immersive-map-scene-model-tap-event.ts";
 import type { SceneModelFrameInput } from "../scene-models/scene-model-render-subsystem.ts";
 import type { ModelTileFrameInput } from "../scene-models/model-tiles/model-tile-render-subsystem.ts";
-import { GeoScreenProjectionFrameConstants } from "../geo/geo-screen-projection-math.ts";
+import { GeoProjectionBasis } from "../geo/geo-projection-basis.ts";
+import { GeoScreenPlaceMath } from "../geo/geo-screen-place-math.ts";
+import { GeoScreenProjectionFrameConstants, GeoScreenProjectionMath, makeScreenPointOutput } from "../geo/geo-screen-projection-math.ts";
+import { LayerPickMath } from "../layers/selection/layer-pick-math.ts";
 import type { FrameCameraStateResolver } from "../camera/frame-camera-state-resolver.ts";
 import type { MapPresentationStateController } from "../presentation/map-presentation-state-controller.ts";
 import type { ImmersiveMapCameraRuntime } from "./camera/immersive-map-camera-runtime.ts";
@@ -133,6 +136,13 @@ import { TileTraceLoaderObserver, type TileTraceRecorder } from "../render/debug
 import { ImmersiveMapEndureController, type EndureControllerRuntimeHost } from "../endure/endure-controller.ts";
 import { applyEndureEnvironmentToSettings, type ResolvedEndureEnvironment } from "../endure/endure-uniform.ts";
 import { EndureWorldSubsystem, type EndureWorldFrameInput } from "../endure/endure-world-subsystem.ts";
+import { endureStyleBytes, type EndureStylePreset } from "../style-file/presets/endure.ts";
+
+/** Event fired by `map.onLongPress(cb)` on 500ms touch hold or unclaimed secondary press. */
+export interface ImmersiveMapLongPressEvent {
+  readonly coordinate: { readonly lng: number; readonly lat: number };
+  readonly point: { readonly x: number; readonly y: number };
+}
 
 export interface ImmersiveMapOptions {
   /** The element the map's canvas fills. */
@@ -238,6 +248,8 @@ export interface ImmersiveMapRendererOptions extends ImmersiveMapOptions {
   readonly onDeviceLost?: (info: { readonly reason: string; readonly message: string }) => void;
   /** Live sync hook for `map.endure.setEnvironment(...)` so the host keeps `map.settings` in step. */
   readonly onEndureEnvironmentSync?: (env: ResolvedEndureEnvironment) => void;
+  /** Style preset hot-swap hook for `map.endure.setStylePreset(preset)`. */
+  readonly onEndureStylePreset?: (preset: EndureStylePreset) => Promise<void>;
 }
 
 type ImmersiveMapBuildOptions = ImmersiveMapRendererOptions & { readonly offscreen?: OffscreenMapRendering };
@@ -418,6 +430,7 @@ export class ImmersiveMapRenderer {
   private readonly pinSelection: PinSelection;
   private readonly pinTapListeners = new Set<(event: ImmersiveMapPinTapEvent) => void>();
   private readonly sceneModelTapListeners = new Set<(event: ImmersiveMapSceneModelTapEvent) => void>();
+  private readonly longPressListeners = new Set<(event: ImmersiveMapLongPressEvent) => void>();
   /** What the pins read of the frame being drawn. */
   private pinFrame: PinFrameInput | undefined;
   /** The 3D models: the app's scene models and the model archive's (`ImmersiveMapModelRuntime`). */
@@ -729,10 +742,16 @@ export class ImmersiveMapRenderer {
     this.engine.register(this.globeCaps);
     this.engine.register(new HorizonRenderSubsystem(sceneGpu, sceneState));
     this.endure = options.endure ?? new ImmersiveMapEndureController();
-    this.endureWorld = new EndureWorldSubsystem(pipelineContextOf(gpu, sampleCount), this.endure, () =>
-      this.endureFrame === undefined
-        ? undefined
-        : { ...this.endureFrame, shadowFrameState: this.shadows.frameState, resolvedShadowFrameState: this.shadows.resolvedFrameState },
+    this.endureWorld = new EndureWorldSubsystem(
+      pipelineContextOf(gpu, sampleCount),
+      this.endure,
+      () =>
+        this.endureFrame === undefined
+          ? undefined
+          : { ...this.endureFrame, shadowFrameState: this.shadows.frameState, resolvedShadowFrameState: this.shadows.resolvedFrameState },
+      () => {
+        if (!this.destroyed) this.loop.requestFrame("tileAvailable");
+      },
     );
     this.engine.register(this.endureWorld);
     // The labels: the names painted on the map in the world pass, and the
@@ -805,6 +824,10 @@ export class ImmersiveMapRenderer {
       viewportSize: () => (offscreen === undefined ? [canvas.clientWidth, canvas.clientHeight] : [offscreen.width / offscreen.pixelsPerPoint, offscreen.height / offscreen.pixelsPerPoint]),
       ...(offscreen === undefined ? {} : { now: offscreen.now }),
     });
+    this.camera.attachProjectionHost(this.cameraRuntimes.cameraRuntime, {
+      project: (coord) => this.projectCoordinate(coord),
+      unproject: (point) => this.unprojectPoint(point),
+    });
     this.controlZones.attach(this.cameraRuntimes);
     const cameraControls = options.cameraControls === true ? {} : options.cameraControls === false ? undefined : options.cameraControls;
     if (cameraControls !== undefined && cameraControls.isEnabled !== false && offscreen === undefined) {
@@ -824,6 +847,8 @@ export class ImmersiveMapRenderer {
       onTap: (point) => this.handleMapTap({ x: point[0], y: point[1] }),
       isTapClaimed: (kind) => this.selectionHandler.isClaimed(kind),
       onClaimedTap: (kind, point) => this.handleClaimedTap(kind, { x: point[0], y: point[1] }),
+      hasLongPressListeners: () => this.longPressListeners.size > 0,
+      onLongPress: (point) => this.handleLongPress({ x: point[0], y: point[1] }),
     });
     this.selectionHandler = new ImmersiveMapSelectionHandler(
       {
@@ -913,6 +938,15 @@ export class ImmersiveMapRenderer {
         if (!this.destroyed) this.loop.setContinuousRendering(active);
       },
       pick: (screenX, screenY) => this.endureWorld.pick(screenX, screenY),
+      pickMvtRoutes: (screenX, screenY, radiusPx) => this.endureWorld.pickMvtRoutes(screenX, screenY, radiusPx),
+      setStylePreset: async (preset) => {
+        if (this.destroyed) return;
+        if (options.onEndureStylePreset !== undefined) {
+          await options.onEndureStylePreset(preset);
+        } else {
+          this.applyLiveSettings(ImmersiveMapSettings.of(endureStyleBytes(preset)));
+        }
+      },
       getGpuBytes: () => this.endureWorld.getGpuBytes(),
       onBeforeFrame: (cb) => this.loop.onBeforeFrame(cb),
     };
@@ -1278,6 +1312,80 @@ export class ImmersiveMapRenderer {
     return () => this.sceneModelTapListeners.delete(listener);
   }
 
+  /**
+   * Fires on a 500ms touch long-press (or unclaimed secondary mouse click) with
+   * both the geographic `{ lng, lat }` and CSS pixel `{ x, y }`. Returns the
+   * unsubscribe function.
+   */
+  onLongPress(listener: (event: ImmersiveMapLongPressEvent) => void): () => void {
+    this.longPressListeners.add(listener);
+    return () => this.longPressListeners.delete(listener);
+  }
+
+  /** Projects geographic `{ lng, lat }` (degrees) to CSS pixels `{ x, y }` (top-left origin). */
+  projectCoordinate(coord: { readonly lng: number; readonly lat: number }): { readonly x: number; readonly y: number } | null {
+    const resolved = this.currentProjectionConstants();
+    if (resolved === null) return null;
+    const out = makeScreenPointOutput();
+    GeoScreenProjectionMath.project(
+      GeoProjectionBasis.fromCoordinate({ latitude: coord.lat, longitude: coord.lng }),
+      resolved.constants,
+      out,
+    );
+    if (out.visible === 0 || !(out.visibilityAlpha > 0) || !Number.isFinite(out.positionX) || !Number.isFinite(out.positionY)) {
+      return null;
+    }
+    const drawHeight = resolved.constants.viewport[1];
+    return {
+      x: out.positionX / resolved.scale,
+      y: (drawHeight - out.positionY) / resolved.scale,
+    };
+  }
+
+  /** Unprojects CSS pixels `{ x, y }` (top-left origin) to geographic `{ lng, lat }` (degrees). */
+  unprojectPoint(point: { readonly x: number; readonly y: number }): { readonly lng: number; readonly lat: number } | null {
+    const resolved = this.currentProjectionConstants();
+    if (resolved === null) return null;
+    const drawHeight = resolved.constants.viewport[1];
+    const pixel: [number, number] = [point.x * resolved.scale, drawHeight - point.y * resolved.scale];
+    const placed = GeoScreenPlaceMath.place(pixel, resolved.constants);
+    if (placed === undefined) return null;
+    const coord = LayerPickMath.coordinateOfWorld(placed.world);
+    if (!Number.isFinite(coord.longitude) || !Number.isFinite(coord.latitude)) return null;
+    return { lng: coord.longitude, lat: coord.latitude };
+  }
+
+  private currentProjectionConstants(): { readonly constants: GeoScreenProjectionFrameConstants; readonly scale: number } | null {
+    const { width, height } = this.canvas;
+    if (!(width > 0) || !(height > 0)) return null;
+    const { cameraRuntime } = this.cameraRuntimes;
+    const renderCamera = cameraRuntime.renderCamera;
+    if (renderCamera === null) return null;
+    const presentation = cameraRuntime.presentationStateResolver.resolve(renderCamera.currentCameraState());
+    const cameraFrame = renderCamera.makeFrameState(width, height, presentation.presentationState.transition);
+    if (cameraFrame === null) return null;
+    const scale = this.offscreen !== undefined
+      ? this.offscreen.pixelsPerPoint
+      : this.canvas.clientWidth > 0
+        ? width / this.canvas.clientWidth
+        : devicePixelRatio;
+    const constants = new GeoScreenProjectionFrameConstants(
+      width,
+      height,
+      { matrix: cameraFrame.cameraMatrices.projectionView, eye: cameraFrame.cameraEye },
+      presentation,
+    );
+    return { constants, scale: Math.max(scale, 0.5) };
+  }
+
+  private handleLongPress(point: ImmersiveMapScreenPoint): void {
+    if (this.longPressListeners.size === 0) return;
+    const coordinate = this.unprojectPoint(point);
+    if (coordinate === null) return;
+    const event: ImmersiveMapLongPressEvent = { coordinate, point: { x: point.x, y: point.y } };
+    for (const listener of [...this.longPressListeners]) listener(event);
+  }
+
   private handleMapTap(point: ImmersiveMapScreenPoint): void {
     if (this.selectionHandler.handleMapTap(point) === "background") this.cameraRuntimes.cameraRuntime.notifyMapBackgroundTap();
   }
@@ -1427,6 +1535,7 @@ export class ImmersiveMapRenderer {
     this.endureWorld.destroy();
     this.models.destroy();
     this.sceneModelTapListeners.clear();
+    this.longPressListeners.clear();
     this.engine.destroy();
     // A canvas the map keeps is handed to the next renderer's device.
     if (!this.ownsCanvas) this.engine.unconfigure();
@@ -1610,14 +1719,19 @@ export class ImmersiveMapRenderer {
     this.endureFrame = {
       renderSurfaceMode: presentation.renderSurfaceMode,
       flatRenderState: presentation.flatRenderState,
+      presentation,
       projectionView: cameraFrame.cameraMatrices.projectionView,
       view: cameraFrame.cameraMatrices.view,
       cameraEye: cameraFrame.cameraEye,
+      cameraBearing: cameraFrame.mapCameraState.bearing,
       centerWorldMercator: visibleContent.centerWorldMercator,
       drawWidth: width,
       drawHeight: height,
       cssWidth: this.offscreen === undefined ? (this.canvas.clientWidth || width / pixelsPerPoint) : this.offscreen.width / pixelsPerPoint,
       cssHeight: this.offscreen === undefined ? (this.canvas.clientHeight || height / pixelsPerPoint) : this.offscreen.height / pixelsPerPoint,
+      pixelsPerPoint,
+      planningZoom: cameraFrame.planningZoom,
+      visibleTiles: visibleContent.visibleTiles,
       timeSeconds: now,
       tileZoomLevel: visibleContent.tileZoomLevel,
       relief: reliefFrame,

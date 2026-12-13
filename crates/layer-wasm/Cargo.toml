@@ -6,8 +6,9 @@ version.workspace = true
 description = "The Wasm entry of the layers' worker: GeoJSON parse and mesh build (crates/layer-mesh)."
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wasm-bindgen.workspace = true
 layer-mesh.workspace = true
+mvt.workspace = true

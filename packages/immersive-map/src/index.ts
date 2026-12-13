@@ -6,11 +6,14 @@
 export { ImmersiveMap } from "./ui/immersive-map-host.ts";
 export type { ImmersiveMapDeviceLostEvent } from "./ui/device-recovery.ts";
 export type { ImmersiveMapOptions } from "./ui/immersive-map-host.ts";
-export type { TileLoadedEvent } from "./ui/immersive-map.ts";
+export type { ImmersiveMapLongPressEvent, TileLoadedEvent } from "./ui/immersive-map.ts";
 export type { ImmersiveMapDebugPanel } from "./ui/immersive-map-debug-panel.ts";
 export type { FrameEvent, ImmersiveMapCameraOption, MapView } from "./ui/immersive-map-view.ts";
 export { ImmersiveMapCameraController, ImmersiveMapCameraJumpOptions } from "./ui/camera/immersive-map-camera-controller.ts";
-export type { CameraCompletion } from "./ui/camera/immersive-map-camera-controller.ts";
+export type { CameraCompletion, CameraProjectionHost } from "./ui/camera/immersive-map-camera-controller.ts";
+export { CameraGroundScale } from "./camera/camera-ground-scale.ts";
+export { computeFitBoundsCameraPosition } from "./camera/fit-bounds.ts";
+export type { CameraBoundsInput, CameraFitBoundsOptions, CameraFitBoundsPadding } from "./camera/fit-bounds.ts";
 export { ImmersiveMapCameraControlPanel } from "./ui/camera/immersive-map-camera-control-panel.ts";
 export type { ImmersiveMapCameraControlPanelOptions } from "./ui/camera/immersive-map-camera-control-panel.ts";
 export type { ImmersiveMapCameraSnapshot } from "./ui/camera/immersive-map-camera-snapshot.ts";
@@ -78,10 +81,26 @@ export { ImmersiveMapSceneModelsController } from "./scene-models/immersive-map-
 export type { SceneModelOrientation, SceneModelPose, SceneModelPathAnimationCompletion, SceneModelPathAnimationOptions } from "./scene-models/immersive-map-scene-models-controller.ts";
 export type { ImmersiveMapSceneModelTapEvent } from "./scene-models/immersive-map-scene-model-tap-event.ts";
 export { SceneModelAssetLoadError } from "./scene-models/asset/scene-model-asset-data.ts";
-export { ImmersiveMapEndureController, ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_DEFAULT_CULL_DISTANCE_METERS } from "./endure/index.ts";
+export {
+  ImmersiveMapEndureController,
+  ENDURE_ENVIRONMENT_UNIFORM_BYTES,
+  ENDURE_DEFAULT_CULL_DISTANCE_METERS,
+  ENDURE_DEFAULT_CLUSTER_RADIUS_PX,
+  ENDURE_DEFAULT_CLUSTER_MAX_ZOOM,
+  ENDURE_MAX_RASTER_LRU_TILES,
+  ENDURE_MAX_MVT_LRU_TILES,
+  clusterPoints,
+  clusterPointsFlat,
+  computeRasterZoomOpacity,
+  routeActivityColor,
+  decodeMvtRouteTile,
+  decodeMvtRouteTileSync,
+} from "./endure/index.ts";
 export type {
   EndureAvatarCutout,
   EndureBuildingPickSpan,
+  EndureClusterInputPoint,
+  EndureClusterItem,
   EndureDrapedRoute,
   EndureDrapedRoutePoint,
   EndureEnvironmentConfig,
@@ -90,11 +109,15 @@ export type {
   EndureInstanceInput,
   EndureInstancedAssetMesh,
   EndureLightningBolt,
+  EndureMvtRouteHit,
+  EndureMvtRouteOverlayConfig,
   EndureOverlayVolume,
   EndureOverlayVolumeKind,
   EndurePickResult,
   EndureProceduralBuildingTileInput,
+  EndureRasterOverlayConfig,
   EndureTextureSource,
+  EndureUserLocation,
   EndureWeatherConfig,
   EndureWeatherSpecies,
 } from "./endure/index.ts";

@@ -80,12 +80,16 @@ fn counted() -> String {
     format!("{} shaders, {assets} {} and the .imstyle schema", map_shaders::SHADERS.len(), if assets == 1 { "asset" } else { "assets" })
 }
 
-/// The two style files the engines ship (`map_style_file::presets`), the
-/// day and the night, each a TypeScript module of the file's bytes in
-/// base64, so a map reads one without a request and a bundler leaves out
-/// the one a map does not import.
-fn style_file_preset_modules() -> [(&'static str, String); 2] {
-    let header = "// Written by crates/core-sync from ImmersiveMapCore's crates/map-style-file/presets. Change\n// the file there, never here.\n";
+/// The style files the engines ship (`map_style_file::presets` + Endure
+/// presets from `map_style_file::endure_style_bytes`), each a TypeScript
+/// module of the file's bytes in base64, so a map reads one without a request
+/// and a bundler leaves out the ones a map does not import.
+fn style_file_preset_modules() -> [(&'static str, String); 6] {
+    let header = "// Written by crates/core-sync from ImmersiveMapCore's crates/map-style-file. Change\n// the file there, never here.\n";
+    let endure_light = map_style_file::endure_style_bytes(map_style_file::EndureStylePreset::Light);
+    let endure_dark = map_style_file::endure_style_bytes(map_style_file::EndureStylePreset::Dark);
+    let endure_ancient_light = map_style_file::endure_style_bytes(map_style_file::EndureStylePreset::AncientLight);
+    let endure_ancient_dark = map_style_file::endure_style_bytes(map_style_file::EndureStylePreset::AncientDark);
     [
         (
             "src/style-file/presets/day-bytes.ts",
@@ -94,6 +98,22 @@ fn style_file_preset_modules() -> [(&'static str, String); 2] {
         (
             "src/style-file/presets/night-bytes.ts",
             format!("{header}\n/** The night, `presets/night.imstyle`, in base64. */\nexport const nightStyleFileBase64 = \"{}\";\n", base64(map_style_file::presets::NIGHT_FILE)),
+        ),
+        (
+            "src/style-file/presets/endure-light-bytes.ts",
+            format!("{header}\n/** Endure Light preset `.imstyle`, in base64. */\nexport const endureLightStyleFileBase64 = \"{}\";\n", base64(&endure_light)),
+        ),
+        (
+            "src/style-file/presets/endure-dark-bytes.ts",
+            format!("{header}\n/** Endure Dark preset `.imstyle`, in base64. */\nexport const endureDarkStyleFileBase64 = \"{}\";\n", base64(&endure_dark)),
+        ),
+        (
+            "src/style-file/presets/endure-ancient-light-bytes.ts",
+            format!("{header}\n/** Endure Ancient Light preset `.imstyle`, in base64. */\nexport const endureAncientLightStyleFileBase64 = \"{}\";\n", base64(&endure_ancient_light)),
+        ),
+        (
+            "src/style-file/presets/endure-ancient-dark-bytes.ts",
+            format!("{header}\n/** Endure Ancient Dark preset `.imstyle`, in base64. */\nexport const endureAncientDarkStyleFileBase64 = \"{}\";\n", base64(&endure_ancient_dark)),
         ),
     ]
 }

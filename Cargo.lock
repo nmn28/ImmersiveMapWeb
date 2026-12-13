@@ -174,7 +174,7 @@ dependencies = [
 [[package]]
 name = "ground-relief"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "image-webp",
  "png",
@@ -219,7 +219,7 @@ dependencies = [
 [[package]]
 name = "layer-mesh"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "earcut",
  "serde",
@@ -231,6 +231,7 @@ name = "layer-wasm"
 version = "0.1.0"
 dependencies = [
  "layer-mesh",
+ "mvt",
  "wasm-bindgen",
 ]
 
@@ -269,12 +270,12 @@ dependencies = [
 [[package]]
 name = "map-assets"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 
 [[package]]
 name = "map-camera"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "map-geo",
 ]
@@ -282,7 +283,7 @@ dependencies = [
 [[package]]
 name = "map-frame"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "js-sys",
  "map-camera",
@@ -293,17 +294,17 @@ dependencies = [
 [[package]]
 name = "map-geo"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 
 [[package]]
 name = "map-shaders"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 
 [[package]]
 name = "map-style"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "mvt",
  "serde",
@@ -312,7 +313,7 @@ dependencies = [
 [[package]]
 name = "map-style-file"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "prost",
  "prost-reflect",
@@ -323,7 +324,7 @@ dependencies = [
 [[package]]
 name = "map-visibility"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "map-geo",
 ]
@@ -331,7 +332,7 @@ dependencies = [
 [[package]]
 name = "map-worker"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "map-style",
  "model-tile",
@@ -392,7 +393,7 @@ dependencies = [
 [[package]]
 name = "model-tile"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "astc-decode",
 ]
@@ -410,7 +411,7 @@ dependencies = [
 [[package]]
 name = "mvt"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 
 [[package]]
 name = "num-traits"
@@ -430,7 +431,7 @@ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 [[package]]
 name = "pmtiles"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 
 [[package]]
 name = "png"
@@ -643,7 +644,7 @@ dependencies = [
 [[package]]
 name = "system-glyphs"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "map-style",
  "text-layout",
@@ -654,7 +655,7 @@ dependencies = [
 [[package]]
 name = "text-layout"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "map-style",
  "serde",
@@ -684,17 +685,17 @@ dependencies = [
 [[package]]
 name = "tile-flattening"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 
 [[package]]
 name = "tile-loading"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 
 [[package]]
 name = "tile-parse"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "earcut",
  "map-style",
@@ -707,7 +708,7 @@ dependencies = [
 [[package]]
 name = "tile-prep"
 version = "0.1.0"
-source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=e839b1d0c193fffcd47c99bb550518014bb49294#e839b1d0c193fffcd47c99bb550518014bb49294"
+source = "git+https://github.com/nmn28/ImmersiveMapCore?rev=3102050dae4ae5881361d274e7d310af752ea83d#3102050dae4ae5881361d274e7d310af752ea83d"
 dependencies = [
  "earcut",
  "mvt",

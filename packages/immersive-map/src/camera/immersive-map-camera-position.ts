@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 import { ImmersiveMapCity } from "../geo/immersive-map-city.ts";
+import type { Vec2 } from "../math/vec.ts";
+import { computeFitBoundsCameraPosition, type CameraBoundsInput, type CameraFitBoundsPadding } from "./fit-bounds.ts";
 
 const cityZoom = 11;
 
@@ -35,6 +37,25 @@ export const ImmersiveMapCameraPosition = {
   city(city: ImmersiveMapCity, zoom: number = cityZoom, bearing = 0, pitch = 0): ImmersiveMapCameraPosition {
     const coordinate = ImmersiveMapCity.coordinate(city);
     return { latitudeDegrees: coordinate.latitude, longitudeDegrees: coordinate.longitude, zoom, bearing, pitch };
+  },
+
+  /**
+   * Computes a camera position fitting geographic `bounds` into `viewportSize`
+   * (CSS pixels) with optional drawer-aware `padding`, `maxZoom`, `bearing`,
+   * and `pitch` (ported from Swift's `ImmersiveMapCameraPosition.fitting`).
+   */
+  fitting(
+    bounds: CameraBoundsInput,
+    viewportSize: Vec2,
+    globeRadiusScale: number,
+    options: {
+      readonly padding?: number | CameraFitBoundsPadding;
+      readonly maxZoom?: number;
+      readonly bearing?: number;
+      readonly pitch?: number;
+    } = {},
+  ): ImmersiveMapCameraPosition | null {
+    return computeFitBoundsCameraPosition(bounds, viewportSize, globeRadiusScale, options);
   },
 } as const;
 

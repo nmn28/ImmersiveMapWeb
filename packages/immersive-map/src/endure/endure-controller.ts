@@ -1,6 +1,14 @@
 // Copyright (c) 2025-2026 Endure / ImmersiveMapWeb.
 // SPDX-License-Identifier: MIT
 
+import type { EndureStylePreset } from "../style-file/presets/endure.ts";
+import {
+  clusterPoints as runClusterPoints,
+  ENDURE_DEFAULT_CLUSTER_MAX_ZOOM,
+  ENDURE_DEFAULT_CLUSTER_RADIUS_PX,
+  type EndureClusterInputPoint,
+  type EndureClusterItem,
+} from "./endure-cluster.ts";
 import {
   defaultEndureEnvironment,
   mergeEndureEnvironment,
@@ -12,10 +20,14 @@ import type {
   EndureGroundWaterTileInput,
   EndureInstancedAssetMesh,
   EndureInstanceInput,
+  EndureMvtRouteHit,
+  EndureMvtRouteOverlayConfig,
   EndureOverlayVolume,
   EndurePickResult,
   EndureProceduralBuildingTileInput,
+  EndureRasterOverlayConfig,
   EndureTextureSource,
+  EndureUserLocation,
   EndureWeatherConfig,
 } from "./endure-types.ts";
 
@@ -57,6 +69,12 @@ export interface StoredInstancedAsset {
   readonly revision: number;
 }
 
+/** Internal stored MVT route overlay record with refresh revision counter. */
+export interface StoredMvtRouteOverlay {
+  readonly config: EndureMvtRouteOverlayConfig;
+  readonly refreshRevision: number;
+}
+
 /**
  * Host hooks attached by `ImmersiveMap` / `ImmersiveMapRenderer` so the controller
  * stays valid across renderer recreations and GPU device recoveries.
@@ -67,6 +85,8 @@ export interface EndureControllerRuntimeHost {
   readonly syncHiddenBuildings: (hiddenIds: ReadonlySet<bigint | number>, coveredTiles: ReadonlySet<string>) => void;
   readonly syncContinuousRendering: (active: boolean) => void;
   readonly pick: (screenX: number, screenY: number) => EndurePickResult | null;
+  readonly pickMvtRoutes?: (screenX: number, screenY: number, radiusPx: number) => EndureMvtRouteHit[];
+  readonly setStylePreset?: (preset: EndureStylePreset) => Promise<void>;
   readonly getGpuBytes: () => number;
   readonly onBeforeFrame: (cb: (dtSec: number, nowSec: number) => void) => () => void;
 }
@@ -94,6 +114,9 @@ export class ImmersiveMapEndureController {
   private weatherConfig: EndureWeatherConfig = {};
   private drapedRoutesList: readonly EndureDrapedRoute[] = [];
   private overlayVolumesList: readonly EndureOverlayVolume[] = [];
+  private readonly rasterOverlaysMap = new Map<string, EndureRasterOverlayConfig>();
+  private readonly mvtRouteOverlaysMap = new Map<string, StoredMvtRouteOverlay>();
+  private userLocationState: EndureUserLocation | null = null;
   private highlightSeedValue = 0;
   private hiddenBuildingIdsSet: ReadonlySet<bigint | number> = new Set();
   private proceduralCoveredTilesSet: ReadonlySet<string> = new Set();
@@ -172,6 +195,21 @@ export class ImmersiveMapEndureController {
     return { volumes: this.overlayVolumesList, revision: this.volumesRevisionCounter };
   }
 
+  /** @internal Active external raster tile overlays. */
+  get rasterOverlays(): ReadonlyMap<string, EndureRasterOverlayConfig> {
+    return this.rasterOverlaysMap;
+  }
+
+  /** @internal Active secondary MVT route overlays. */
+  get mvtRouteOverlays(): ReadonlyMap<string, StoredMvtRouteOverlay> {
+    return this.mvtRouteOverlaysMap;
+  }
+
+  /** @internal Current user location state (`null` when unset). */
+  get userLocation(): EndureUserLocation | null {
+    return this.userLocationState;
+  }
+
   /** @internal Currently highlighted building seed (`0` = none). */
   get highlightedBuildingSeed(): number {
     return this.highlightSeedValue;
@@ -204,6 +242,9 @@ export class ImmersiveMapEndureController {
     }
     for (const route of this.drapedRoutesList) {
       if ((route.pulseSpeed ?? 1) > 0 && route.points.length >= 2) return true;
+    }
+    if (this.userLocationState !== null && this.userLocationState.visible && (this.userLocationState.accuracyM ?? 0) > 0.5) {
+      return true;
     }
     return false;
   }
@@ -409,6 +450,96 @@ export class ImmersiveMapEndureController {
     this.overlayVolumesList = [...volumes];
     this.volumesRevisionCounter += 1;
     this.host?.requestFrame();
+  }
+
+  // MARK: 2D Engine Overlays, User Location, Clustering & Presets
+
+  /**
+   * Registers or updates an external `{z}/{x}/{y}` raster tile overlay
+   * (e.g. RainViewer / NOAA MRMS radar, CAMS AQI heatmap) rendered in `appLayers`.
+   */
+  setRasterOverlay(config: EndureRasterOverlayConfig): void {
+    this.rasterOverlaysMap.set(config.id, { ...config });
+    this.host?.requestFrame();
+  }
+
+  /** Removes a raster tile overlay and releases its cached GPU tile textures. */
+  removeRasterOverlay(id: string): boolean {
+    if (!this.rasterOverlaysMap.delete(id)) return false;
+    this.host?.requestFrame();
+    return true;
+  }
+
+  /**
+   * Registers or updates a secondary MVT route vector tile overlay
+   * (e.g. `endure-martin` z10–16) with activity filtering and selection glow.
+   */
+  setMvtRouteOverlay(config: EndureMvtRouteOverlayConfig): void {
+    const existing = this.mvtRouteOverlaysMap.get(config.id);
+    this.mvtRouteOverlaysMap.set(config.id, {
+      config: { ...config },
+      refreshRevision: existing?.refreshRevision ?? 0,
+    });
+    this.host?.requestFrame();
+  }
+
+  /** Clears cached MVT tiles for `id` and forces a fresh network fetch of visible tiles. */
+  refreshMvtRouteOverlay(id: string): boolean {
+    const existing = this.mvtRouteOverlaysMap.get(id);
+    if (existing === undefined) return false;
+    this.mvtRouteOverlaysMap.set(id, {
+      config: existing.config,
+      refreshRevision: existing.refreshRevision + 1,
+    });
+    this.host?.requestFrame();
+    return true;
+  }
+
+  /** Removes a secondary MVT route overlay and clears its cached tiles. */
+  removeMvtRouteOverlay(id: string): boolean {
+    if (!this.mvtRouteOverlaysMap.delete(id)) return false;
+    this.host?.requestFrame();
+    return true;
+  }
+
+  /**
+   * Screen-space hit-testing (CSS pixels, top-left origin) across visible filtered
+   * MVT routes within `radiusPx` (default `22`, i.e. 44×44px target). Deduplicated
+   * by route ID and sorted nearest-first; suitable for both click and desktop hover.
+   */
+  pickMvtRoutes(screenX: number, screenY: number, radiusPx = 22): EndureMvtRouteHit[] {
+    return this.host?.pickMvtRoutes?.(screenX, screenY, radiusPx) ?? [];
+  }
+
+  /**
+   * Updates the engine-native GPS user location indicator (crisp blue dot + white
+   * stroke + translucent pulsing accuracy circle + optional compass heading cone).
+   */
+  setUserLocation(location: EndureUserLocation): void {
+    this.userLocationState = { ...location };
+    this.syncContinuousState();
+    this.host?.requestFrame();
+  }
+
+  /**
+   * Hot-swaps the map's basemap style to one of Endure's built-in `.imstyle` presets
+   * (`"light"`, `"dark"`, `"ancient-light"`, `"ancient-dark"`).
+   */
+  setStylePreset(preset: EndureStylePreset): Promise<void> {
+    return this.host?.setStylePreset?.(preset) ?? Promise.resolve();
+  }
+
+  /**
+   * Deterministic Mercator pixel-grid spatial clustering powered by Rust/WASM
+   * (`map_frame::cluster::cluster_points_flat`), matching MapLibre & native Android/iOS.
+   */
+  clusterPoints<TId extends number | string = number>(
+    points: readonly EndureClusterInputPoint<TId>[],
+    zoom: number,
+    radiusPx: number = ENDURE_DEFAULT_CLUSTER_RADIUS_PX,
+    maxZoom: number = ENDURE_DEFAULT_CLUSTER_MAX_ZOOM,
+  ): EndureClusterItem<TId>[] {
+    return runClusterPoints(points, zoom, radiusPx, maxZoom);
   }
 
   // MARK: Picking, Render Loop & Telemetry

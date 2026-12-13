@@ -51,6 +51,10 @@ export interface MapGestureControllerOptions {
   readonly isTapClaimed?: (kind: "double" | "secondary") => boolean;
   /** A double tap or a secondary tap a feature has claimed, in CSS pixels from the surface's top-left corner. */
   readonly onClaimedTap?: (kind: "double" | "secondary", point: Vec2) => void;
+  /** Whether app-level long-press listeners are registered (`map.onLongPress`). */
+  readonly hasLongPressListeners?: () => boolean;
+  /** Fired after a 500ms touch hold or unclaimed secondary click, in CSS pixels from top-left. */
+  readonly onLongPress?: (point: Vec2) => void;
   /** Seconds on the render loop's clock, `performance.now() / 1000` by default. */
   readonly now?: () => number;
   readonly timers?: GestureTimers;
@@ -169,6 +173,8 @@ export class MapGestureController {
   private readonly onTap: ((point: Vec2, pointerType: string) => void) | null;
   private readonly isTapClaimed: (kind: "double" | "secondary") => boolean;
   private readonly onClaimedTap: ((kind: "double" | "secondary", point: Vec2) => void) | null;
+  private readonly hasLongPressListeners: () => boolean;
+  private readonly onLongPress: ((point: Vec2) => void) | null;
   private readonly now: () => number;
   private readonly timers: GestureTimers;
   private readonly abort = new AbortController();
@@ -194,6 +200,8 @@ export class MapGestureController {
     this.onTap = options.onTap ?? null;
     this.isTapClaimed = options.isTapClaimed ?? ((): boolean => false);
     this.onClaimedTap = options.onClaimedTap ?? null;
+    this.hasLongPressListeners = options.hasLongPressListeners ?? ((): boolean => false);
+    this.onLongPress = options.onLongPress ?? null;
     this.now = options.now ?? ((): number => performance.now() / 1000);
     this.timers = options.timers ?? {
       setTimeout: (callback, milliseconds) => globalThis.setTimeout(callback, milliseconds),
@@ -392,6 +400,8 @@ export class MapGestureController {
         } else if (this.isTapClaimed("secondary")) {
           // The right button pressed and released on one place: a drag of it tilts, a click picks.
           this.onClaimedTap?.("secondary", pointer.position);
+        } else if (this.hasLongPressListeners()) {
+          this.onLongPress?.(pointer.position);
         }
       }
       return;
@@ -681,17 +691,22 @@ export class MapGestureController {
    */
   private armLongPress(pointer: TrackedPointer): void {
     this.cancelLongPress();
-    if (pointer.type === "mouse" || !this.isTapClaimed("secondary")) {
+    if (pointer.type === "mouse" || (!this.isTapClaimed("secondary") && !this.hasLongPressListeners())) {
       return;
     }
     const handle = this.timers.setTimeout(() => {
       this.longPress = null;
       const held = this.pointers.get(pointer.id);
-      if (held === undefined || held.recognized || this.singlePointer !== held.id || !this.isTapClaimed("secondary")) {
+      if (held === undefined || held.recognized || this.singlePointer !== held.id) {
         return;
       }
-      held.spent = true;
-      this.onClaimedTap?.("secondary", held.position);
+      if (this.isTapClaimed("secondary")) {
+        held.spent = true;
+        this.onClaimedTap?.("secondary", held.position);
+      } else if (this.hasLongPressListeners()) {
+        held.spent = true;
+        this.onLongPress?.(held.position);
+      }
     }, tapMaximumDuration * 1000);
     this.longPress = { pointer: pointer.id, handle };
   }

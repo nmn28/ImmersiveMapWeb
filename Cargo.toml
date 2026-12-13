@@ -11,24 +11,25 @@ version = "0.1.0"
 # The shared engine code (github.com/nmn28/ImmersiveMapCore), pinned to a
 # commit. To build against a local checkout of it, add a `[patch]` section
 # naming its crates by path while you work, without committing it.
-pmtiles = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-tile-prep = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-ground-relief = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-layer-mesh = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-model-tile = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-map-frame = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-tile-loading = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-map-worker = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-map-visibility = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-system-glyphs = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-text-layout = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-map-style = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
+pmtiles = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+tile-prep = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+ground-relief = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+layer-mesh = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+mvt = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+model-tile = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+map-frame = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+tile-loading = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+map-worker = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+map-visibility = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+system-glyphs = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+text-layout = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+map-style = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
 # The map's shaders and the assets the ports share: crates/core-sync writes
 # them into the package's src and assets.
-map-shaders = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
-map-assets = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
+map-shaders = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
+map-assets = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
 # The .imstyle schema: crates/core-sync writes its table into the package's src/style-file.
-map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "e839b1d0c193fffcd47c99bb550518014bb49294" }
+map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "3102050dae4ae5881361d274e7d310af752ea83d" }
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
