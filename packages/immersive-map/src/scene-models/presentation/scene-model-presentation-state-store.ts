@@ -205,6 +205,7 @@ class PresentationEntry {
     pathAnimationRequest: SceneModelPathAnimationRequest | undefined,
     cancelsPathAnimation: boolean,
     time: number,
+    snapPosition = false,
   ): void {
     // Which fields the path owns on this frame. A cancellation keeps that
     // ownership for the frame it lands on: the descriptor in the same
@@ -270,7 +271,7 @@ class PresentationEntry {
     // The path drives the position itself, so an installed path suppresses
     // the glide toward the destination the descriptor now names.
     if (coordinateChanged && this.pathAnimation === null) {
-      const duration = SceneModelAnimationMath.positionAnimationDuration(this.displayedCoordinate, model.coordinate);
+      const duration = snapPosition ? 0 : SceneModelAnimationMath.positionAnimationDuration(this.displayedCoordinate, model.coordinate);
       this.positionAnimation = duration > 0 ? new PositionAnimation(this.displayedCoordinate, model.coordinate, time, duration) : null;
       if (duration === 0) this.moveDisplayedCoordinate(model.coordinate);
     }
@@ -385,6 +386,7 @@ export class SceneModelPresentationStateStore {
           snapshot.pathAnimationsById.get(model.id),
           cancelledPathAnimationIds.has(model.id),
           time,
+          snapshot.instantPositionIds?.has(model.id) ?? false,
         );
         return existing;
       }

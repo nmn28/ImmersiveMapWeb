@@ -59,6 +59,8 @@ export interface SceneModelsSnapshot {
    * touching the model's displayed transform.
    */
   readonly cancelledPathAnimationIds: readonly number[];
+  /** Model ids whose coordinate change in this snapshot should snap immediately without glide. */
+  readonly instantPositionIds?: ReadonlySet<number>;
   readonly removedIds: readonly number[];
   readonly version: number;
 }
@@ -69,6 +71,7 @@ export function makeSceneModelsSnapshot(fields: {
   readonly transformAnimationDurationsById?: ReadonlyMap<number, number>;
   readonly pathAnimationsById?: ReadonlyMap<number, SceneModelPathAnimationRequest>;
   readonly cancelledPathAnimationIds?: readonly number[];
+  readonly instantPositionIds?: ReadonlySet<number>;
   readonly removedIds?: readonly number[];
   readonly version?: number;
 }): SceneModelsSnapshot {
@@ -77,6 +80,7 @@ export function makeSceneModelsSnapshot(fields: {
     transformAnimationDurationsById: fields.transformAnimationDurationsById ?? new Map(),
     pathAnimationsById: fields.pathAnimationsById ?? new Map(),
     cancelledPathAnimationIds: fields.cancelledPathAnimationIds ?? [],
+    ...(fields.instantPositionIds === undefined ? {} : { instantPositionIds: fields.instantPositionIds }),
     removedIds: fields.removedIds ?? [],
     version: fields.version ?? 0,
   };

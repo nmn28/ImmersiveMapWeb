@@ -114,6 +114,8 @@ export interface ImmersiveMapSceneModelOptions {
   readonly coordinate: GeoCoordinate;
   readonly altitudeMeters?: number;
   readonly headingDegrees?: number;
+  /** Alias for `headingDegrees` (clockwise from north, in degrees). */
+  readonly bearingDegrees?: number;
   readonly pitchDegrees?: number;
   readonly rollDegrees?: number;
   readonly scale?: number;
@@ -129,7 +131,7 @@ function make(options: ImmersiveMapSceneModelOptions): ImmersiveMapSceneModel {
     source,
     coordinate: Object.freeze({ latitude: options.coordinate.latitude, longitude: options.coordinate.longitude }),
     altitudeMeters: options.altitudeMeters ?? 0,
-    headingDegrees: options.headingDegrees ?? 0,
+    headingDegrees: options.headingDegrees ?? options.bearingDegrees ?? 0,
     pitchDegrees: options.pitchDegrees ?? 0,
     rollDegrees: options.rollDegrees ?? 0,
     scale: options.scale ?? 1,

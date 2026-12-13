@@ -36,6 +36,8 @@ import { ImmersiveMapPinsController } from "../pins/immersive-map-pins-controlle
 import type { ImmersiveMapPinTapEvent } from "../pins/selection/pin-selection.ts";
 import { ImmersiveMapSceneModelsController } from "../scene-models/immersive-map-scene-models-controller.ts";
 import type { ImmersiveMapSceneModelTapEvent } from "../scene-models/immersive-map-scene-model-tap-event.ts";
+import { ImmersiveMapEndureController } from "../endure/endure-controller.ts";
+import { applyEndureEnvironmentToSettings } from "../endure/endure-uniform.ts";
 import type { ImmersiveMapSelectionController } from "../selection/immersive-map-selection.ts";
 import type { ImmersiveMapTileGridController } from "../tile-grid/immersive-map-tile-grid-controller.ts";
 import { TileArchiveDepths } from "../tile/loading/archive-depths.ts";
@@ -85,6 +87,8 @@ export class ImmersiveMap {
   readonly annotations: ImmersiveMapAnnotations;
   /** Places something was seen from, each with the view it had, such as photos (`ImmersiveMapViewpointsController`): `map.viewpoints.set([...])`. */
   readonly viewpoints: ImmersiveMapViewpointsController;
+  /** Endure 3D world controller (`ImmersiveMapEndureController`): procedural buildings, water, instanced kits/props, weather, draped routes, volumes, picking, and GPU telemetry. */
+  readonly endure: ImmersiveMapEndureController;
   /** The canvas the map draws into, kept across every renderer. */
   readonly canvas: HTMLCanvasElement;
   /**
@@ -166,6 +170,7 @@ export class ImmersiveMap {
     this.pins = options.pins ?? new ImmersiveMapPinsController();
     this.layers = options.layers ?? new ImmersiveMapLayersController();
     this.viewpoints = new ImmersiveMapViewpointsController(this.layers, (listener) => this.onLayerTap(listener));
+    this.endure = options.endure ?? new ImmersiveMapEndureController();
     this.sceneModelsController = options.sceneModels ?? new ImmersiveMapSceneModelsController();
     this.selectionController = options.selection ?? null;
     this.tileGridController = options.tileGrid ?? null;
@@ -209,6 +214,7 @@ export class ImmersiveMap {
       pins: this.pins,
       layers: this.layers,
       sceneModels: this.sceneModelsController,
+      endure: this.endure,
       selection: this.selectionController,
       tileGrid: this.tileGridController,
       tourVideoRecorder: null,
@@ -216,6 +222,9 @@ export class ImmersiveMap {
       annotationsController: this.annotations,
       isRecreation,
       onArchiveDepthChange: (next) => this.applySettings(next),
+      onEndureEnvironmentSync: (env) => {
+        void this.applySettings(applyEndureEnvironmentToSettings(this.currentSettings, env));
+      },
       debugHooks: this.debug.frameHooks,
       onDeviceLost: (info) => {
         if (built !== null) this.deviceLost(built, info);
@@ -602,6 +611,7 @@ export class ImmersiveMap {
     this.debug.destroy();
     this.annotations.destroy();
     this.viewpoints.destroy();
+    this.endure.destroy();
     this.loadingIndicator?.destroy();
     this.canvas.remove();
   }

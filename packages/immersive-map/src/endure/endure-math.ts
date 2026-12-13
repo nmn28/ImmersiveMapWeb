@@ -1,0 +1,712 @@
+// Copyright (c) 2025-2026 Endure / ImmersiveMapWeb.
+// SPDX-License-Identifier: MIT
+
+import { ImmersiveMapProjection } from "../geo/immersive-map-projection.ts";
+import { mat4Invert } from "../math/mat4-invert.ts";
+import type { Mat4 } from "../math/matrix.ts";
+import type { Vec2, Vec3 } from "../math/vec.ts";
+import type {
+  EndureDrapedRoute,
+  EndureInstanceCategory,
+  EndureInstanceInput,
+  EndureLightningBolt,
+  EndureOverlayVolume,
+} from "./endure-types.ts";
+
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+
+/** Default distance culling limits in metres per instance category. */
+export const ENDURE_DEFAULT_CULL_DISTANCE_METERS: Readonly<Record<EndureInstanceCategory, number>> = Object.freeze({
+  prop: 450,
+  tree: 600,
+  kit: 600,
+  landmark: 4500,
+});
+
+/** Axis-aligned bounding box in local metres. */
+export interface LocalAabb {
+  readonly minX: number;
+  readonly minY: number;
+  readonly minZ: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly maxZ: number;
+  readonly radius: number;
+}
+
+/** Computes a local AABB and bounding sphere radius from an interleaved float32 vertex buffer (position at offset 0). */
+export function computeVertexAabb(vertices: Float32Array, strideFloats: number): LocalAabb {
+  if (vertices.length < 3 || strideFloats < 3) {
+    return { minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0, radius: 0 };
+  }
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i + 2 < vertices.length; i += strideFloats) {
+    const x = vertices[i]!;
+    const y = vertices[i + 1]!;
+    const z = vertices[i + 2]!;
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+    if (z > maxZ) maxZ = z;
+  }
+  if (!Number.isFinite(minX)) {
+    return { minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0, radius: 0 };
+  }
+  const rx = Math.max(Math.abs(minX), Math.abs(maxX));
+  const ry = Math.max(Math.abs(minY), Math.abs(maxY));
+  const rz = Math.max(Math.abs(minZ), Math.abs(maxZ));
+  return { minX, minY, minZ, maxX, maxY, maxZ, radius: Math.hypot(rx, ry, rz) };
+}
+
+/** Converts geographic `(lngDeg, latDeg)` into flat render-world `(x, y)` and local `worldUnitsPerMeter`. */
+export function geoToFlatWorld(
+  lngDeg: number,
+  latDeg: number,
+  flatRenderPan: Vec2,
+  renderMapSize: number,
+): { readonly x: number; readonly y: number; readonly unitsPerMeter: number } {
+  const latRad = latDeg * DEG2RAD;
+  const lngRad = lngDeg * DEG2RAD;
+  const [x, y] = ImmersiveMapProjection.flatWorldPosition(latRad, lngRad, flatRenderPan, renderMapSize);
+  const unitsPerMeter = ImmersiveMapProjection.worldUnitsPerMeter(latRad, renderMapSize);
+  return { x, y, unitsPerMeter };
+}
+
+/** Inverse of `geoToFlatWorld`: converts flat render-world `(xWorld, yWorld)` back to `{ lng, lat }` in degrees. */
+export function flatWorldToGeo(xWorld: number, yWorld: number, flatRenderPan: Vec2, renderMapSize: number): { readonly lng: number; readonly lat: number } {
+  const half = renderMapSize * 0.5;
+  const xNorm = ImmersiveMapProjection.wrapNormalizedWorldX((xWorld + half - flatRenderPan[0] * half) / renderMapSize);
+  const lng = xNorm * 360 - 180;
+  const yMercNorm = Math.max(-1, Math.min(1, yWorld / half + flatRenderPan[1]));
+  const latRad = 2 * Math.atan(Math.exp(yMercNorm * Math.PI)) - Math.PI * 0.5;
+  return { lng, lat: latRad * RAD2DEG };
+}
+
+/**
+ * Writes a column-major 4x4 tile model matrix (local Z-up metres -> render world)
+ * plus `originAndScale` (`vec4f`) into `out` (20 floats = 80 bytes).
+ */
+export function writeTileModelUniform(
+  out: Float32Array,
+  originX: number,
+  originY: number,
+  originZ: number,
+  unitsPerMeter: number,
+  extraX = originX,
+  extraY = originY,
+  extraZ = originZ,
+  extraW = unitsPerMeter,
+): void {
+  out[0] = unitsPerMeter;
+  out[1] = 0;
+  out[2] = 0;
+  out[3] = 0;
+
+  out[4] = 0;
+  out[5] = unitsPerMeter;
+  out[6] = 0;
+  out[7] = 0;
+
+  out[8] = 0;
+  out[9] = 0;
+  out[10] = unitsPerMeter;
+  out[11] = 0;
+
+  out[12] = originX;
+  out[13] = originY;
+  out[14] = originZ;
+  out[15] = 1;
+
+  out[16] = extraX;
+  out[17] = extraY;
+  out[18] = extraZ;
+  out[19] = extraW;
+}
+
+/** Resolves the max culling distance in metres for an instance. */
+export function resolveInstanceMaxDistance(inst: EndureInstanceInput, assetDefaultMaxDist?: number): number {
+  if (inst.maxDistanceMeters !== undefined) return inst.maxDistanceMeters;
+  if (inst.landmark === true) return ENDURE_DEFAULT_CULL_DISTANCE_METERS.landmark;
+  if (inst.category !== undefined) return ENDURE_DEFAULT_CULL_DISTANCE_METERS[inst.category];
+  if (assetDefaultMaxDist !== undefined) return assetDefaultMaxDist;
+  return ENDURE_DEFAULT_CULL_DISTANCE_METERS.prop;
+}
+
+/** Packs bitflags matching `EndureInstance.tint_and_flags.w` in `endure-kits.wgsl`. */
+export function packInstanceFlags(inst: EndureInstanceInput, mirroredByScale: boolean): number {
+  let flags = 0;
+  if (inst.nightLit) flags |= 1;
+  if (inst.landmark) flags |= 2;
+  if (inst.mirrored || mirroredByScale) flags |= 4;
+  if (inst.highlighted) flags |= 8;
+  if (inst.windEnabled) flags |= 16;
+  return flags;
+}
+
+/**
+ * Computes a float64 instance model matrix (`T * Rz(-yaw) * Rx(pitch) * Ry(roll) * S`)
+ * and writes the 80-byte `EndureInstance` (16 floats column-major + `tint_and_flags`)
+ * into `out` at `floatOffset`.
+ */
+export function writeEndureInstanceRecord(
+  out: Float32Array,
+  floatOffset: number,
+  worldX: number,
+  worldY: number,
+  worldZ: number,
+  unitsPerMeter: number,
+  inst: EndureInstanceInput,
+): void {
+  const yaw = -(inst.yawDeg ?? 0) * DEG2RAD;
+  const pitch = (inst.pitchDeg ?? 0) * DEG2RAD;
+  const roll = (inst.rollDeg ?? 0) * DEG2RAD;
+
+  const cz = Math.cos(yaw);
+  const sz = Math.sin(yaw);
+  const cx = Math.cos(pitch);
+  const sx = Math.sin(pitch);
+  const cy = Math.cos(roll);
+  const sy = Math.sin(roll);
+
+  // R = Rz(yaw) * Rx(pitch) * Ry(roll)
+  const r00 = cz * cy - sz * sx * sy;
+  const r01 = -sz * cx;
+  const r02 = cz * sy + sz * sx * cy;
+
+  const r10 = sz * cy + cz * sx * sy;
+  const r11 = cz * cx;
+  const r12 = sz * sy - cz * sx * cy;
+
+  const r20 = -cx * sy;
+  const r21 = sx;
+  const r22 = cx * cy;
+
+  let scX: number;
+  let scY: number;
+  let scZ: number;
+  if (typeof inst.scale === "number") {
+    scX = scY = scZ = inst.scale;
+  } else if (inst.scale !== undefined) {
+    scX = inst.scale[0];
+    scY = inst.scale[1];
+    scZ = inst.scale[2];
+  } else {
+    scX = scY = scZ = 1;
+  }
+  const detSign = scX * scY * scZ;
+  const sxU = scX * unitsPerMeter;
+  const syU = scY * unitsPerMeter;
+  const szU = scZ * unitsPerMeter;
+
+  // Column 0
+  out[floatOffset + 0] = r00 * sxU;
+  out[floatOffset + 1] = r10 * sxU;
+  out[floatOffset + 2] = r20 * sxU;
+  out[floatOffset + 3] = 0;
+
+  // Column 1
+  out[floatOffset + 4] = r01 * syU;
+  out[floatOffset + 5] = r11 * syU;
+  out[floatOffset + 6] = r21 * syU;
+  out[floatOffset + 7] = 0;
+
+  // Column 2
+  out[floatOffset + 8] = r02 * szU;
+  out[floatOffset + 9] = r12 * szU;
+  out[floatOffset + 10] = r22 * szU;
+  out[floatOffset + 11] = 0;
+
+  // Column 3 (translation)
+  out[floatOffset + 12] = worldX;
+  out[floatOffset + 13] = worldY;
+  out[floatOffset + 14] = worldZ;
+  out[floatOffset + 15] = 1;
+
+  // tint_and_flags
+  const tint = inst.tint;
+  out[floatOffset + 16] = tint ? tint[0] : 1;
+  out[floatOffset + 17] = tint ? tint[1] : 1;
+  out[floatOffset + 18] = tint ? tint[2] : 1;
+  out[floatOffset + 19] = packInstanceFlags(inst, detSign < 0);
+}
+
+/** Builds a unit hemisphere dome mesh (stride = 3 floats: `domePos`) for `vs_clouds` in `endure-weather.wgsl`. */
+export function buildCloudDomeMesh(rings = 16, segments = 32): { readonly vertices: Float32Array; readonly indices: Uint32Array } {
+  const verts: number[] = [];
+  const indices: number[] = [];
+  for (let r = 0; r <= rings; r++) {
+    // Slightly below horizon (-0.04) to zenith (PI/2) so edge never clips early.
+    const phi = -0.04 + (r / rings) * (Math.PI * 0.5 + 0.04);
+    const cosPhi = Math.cos(phi);
+    const sinPhi = Math.sin(phi);
+    for (let s = 0; s <= segments; s++) {
+      const theta = (s / segments) * Math.PI * 2;
+      verts.push(cosPhi * Math.cos(theta), cosPhi * Math.sin(theta), sinPhi);
+    }
+  }
+  const stride = segments + 1;
+  for (let r = 0; r < rings; r++) {
+    for (let s = 0; s < segments; s++) {
+      const a = r * stride + s;
+      const b = a + 1;
+      const c = (r + 1) * stride + s;
+      const d = c + 1;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+  return { vertices: new Float32Array(verts), indices: new Uint32Array(indices) };
+}
+
+/**
+ * Builds camera-facing ribbon triangles (stride = 4 floats: `boltPos.xyz`, `intensity`)
+ * for branching lightning bolts (`vs_lightning` in `endure-weather.wgsl`).
+ */
+export function buildLightningBoltVertices(
+  bolts: readonly EndureLightningBolt[],
+  cameraRight: Vec3,
+  projectPoint: (lng: number, lat: number, altMeters: number) => readonly [number, number, number, number],
+): Float32Array {
+  if (bolts.length === 0) return new Float32Array(0);
+  let totalSegs = 0;
+  for (const bolt of bolts) totalSegs += bolt.segments.length;
+  if (totalSegs === 0) return new Float32Array(0);
+  // 2 triangles = 6 vertices per segment, 4 floats per vertex.
+  const out = new Float32Array(totalSegs * 6 * 4);
+  let cursor = 0;
+  const rx = cameraRight[0];
+  const ry = cameraRight[1];
+  const rz = cameraRight[2];
+  for (const bolt of bolts) {
+    for (const seg of bolt.segments) {
+      const [x0, y0, z0, u0] = projectPoint(seg.from[0], seg.from[1], seg.from[2]);
+      const [x1, y1, z1, u1] = projectPoint(seg.to[0], seg.to[1], seg.to[2]);
+      const intensity = seg.intensity ?? 1.0;
+      const halfW0 = 1.8 * u0 * (0.5 + 0.5 * intensity);
+      const halfW1 = 1.4 * u1 * (0.5 + 0.5 * intensity);
+      const ox0 = rx * halfW0;
+      const oy0 = ry * halfW0;
+      const oz0 = rz * halfW0;
+      const ox1 = rx * halfW1;
+      const oy1 = ry * halfW1;
+      const oz1 = rz * halfW1;
+
+      // Tri 1: (0L, 0R, 1R)
+      out[cursor++] = x0 - ox0;
+      out[cursor++] = y0 - oy0;
+      out[cursor++] = z0 - oz0;
+      out[cursor++] = intensity;
+
+      out[cursor++] = x0 + ox0;
+      out[cursor++] = y0 + oy0;
+      out[cursor++] = z0 + oz0;
+      out[cursor++] = intensity;
+
+      out[cursor++] = x1 + ox1;
+      out[cursor++] = y1 + oy1;
+      out[cursor++] = z1 + oz1;
+      out[cursor++] = intensity;
+
+      // Tri 2: (0L, 1R, 1L)
+      out[cursor++] = x0 - ox0;
+      out[cursor++] = y0 - oy0;
+      out[cursor++] = z0 - oz0;
+      out[cursor++] = intensity;
+
+      out[cursor++] = x1 + ox1;
+      out[cursor++] = y1 + oy1;
+      out[cursor++] = z1 + oz1;
+      out[cursor++] = intensity;
+
+      out[cursor++] = x1 - ox1;
+      out[cursor++] = y1 - oy1;
+      out[cursor++] = z1 - oz1;
+      out[cursor++] = intensity;
+    }
+  }
+  return out;
+}
+
+/**
+ * Builds a terrain-draped 3D mitered route ribbon mesh matching `RouteVertexIn`
+ * in `endure-overlays.wgsl` (stride = 9 floats: `pos.xyz`, `uv.xy`, `color.rgba`).
+ */
+export function buildDrapedRouteMesh(
+  route: EndureDrapedRoute,
+  projectPoint: (lng: number, lat: number, altOffsetMeters: number) => readonly [number, number, number, number],
+): { readonly vertices: Float32Array; readonly indices: Uint32Array } {
+  const pts = route.points;
+  const n = pts.length;
+  if (n < 2) return { vertices: new Float32Array(0), indices: new Uint32Array(0) };
+
+  const baseAlt = route.altitudeOffsetMeters ?? 0.4;
+  const halfWidthMeters = Math.max(0.25, (route.widthMeters ?? 4.5) * 0.5);
+  const defColor = route.color ?? ([0.18, 0.72, 1.0, 0.95] as const);
+
+  // Project all points and compute cumulative length for progress UV in [0, 1].
+  const px = new Float64Array(n);
+  const py = new Float64Array(n);
+  const pz = new Float64Array(n);
+  const pu = new Float64Array(n);
+  const cumLen = new Float64Array(n);
+  let totalLen = 0;
+
+  for (let i = 0; i < n; i++) {
+    const pt = pts[i]!;
+    const [x, y, z, unitsPerMeter] = projectPoint(pt.lng, pt.lat, baseAlt + (pt.altitudeOffsetMeters ?? 0));
+    px[i] = x;
+    py[i] = y;
+    pz[i] = z;
+    pu[i] = unitsPerMeter;
+    if (i > 0) {
+      totalLen += Math.hypot(x - px[i - 1]!, y - py[i - 1]!);
+    }
+    cumLen[i] = totalLen;
+  }
+
+  const vertices = new Float32Array(n * 2 * 9);
+  const indices = new Uint32Array((n - 1) * 6);
+  const invTotal = totalLen > 1e-12 ? 1 / totalLen : 0;
+
+  for (let i = 0; i < n; i++) {
+    let tx = 0;
+    let ty = 0;
+    if (i > 0) {
+      const dx = px[i]! - px[i - 1]!;
+      const dy = py[i]! - py[i - 1]!;
+      const d = Math.hypot(dx, dy);
+      if (d > 1e-12) {
+        tx += dx / d;
+        ty += dy / d;
+      }
+    }
+    if (i + 1 < n) {
+      const dx = px[i + 1]! - px[i]!;
+      const dy = py[i + 1]! - py[i]!;
+      const d = Math.hypot(dx, dy);
+      if (d > 1e-12) {
+        tx += dx / d;
+        ty += dy / d;
+      }
+    }
+    const tLen = Math.hypot(tx, ty);
+    let nx = 0;
+    let ny = 1;
+    let miterScale = 1;
+    if (tLen > 1e-12) {
+      tx /= tLen;
+      ty /= tLen;
+      nx = -ty;
+      ny = tx;
+      // Miter length clamping so hairpin bends stay smooth.
+      if (i > 0 && i + 1 < n) {
+        const dx1 = px[i]! - px[i - 1]!;
+        const dy1 = py[i]! - py[i - 1]!;
+        const d1 = Math.hypot(dx1, dy1) || 1;
+        const segNx = -dy1 / d1;
+        const segNy = dx1 / d1;
+        const dot = Math.max(0.35, nx * segNx + ny * segNy);
+        miterScale = Math.min(2.2, 1 / dot);
+      }
+    }
+
+    const hw = halfWidthMeters * pu[i]! * miterScale;
+    const progress = totalLen > 1e-12 ? cumLen[i]! * invTotal : i / (n - 1);
+    const col = pts[i]!.color ?? defColor;
+    const x = px[i]!;
+    const y = py[i]!;
+    const z = pz[i]!;
+
+    // Left edge (u = -1)
+    const vLeft = i * 2 * 9;
+    vertices[vLeft + 0] = x - nx * hw;
+    vertices[vLeft + 1] = y - ny * hw;
+    vertices[vLeft + 2] = z;
+    vertices[vLeft + 3] = -1;
+    vertices[vLeft + 4] = progress;
+    vertices[vLeft + 5] = col[0];
+    vertices[vLeft + 6] = col[1];
+    vertices[vLeft + 7] = col[2];
+    vertices[vLeft + 8] = col[3];
+
+    // Right edge (u = +1)
+    const vRight = (i * 2 + 1) * 9;
+    vertices[vRight + 0] = x + nx * hw;
+    vertices[vRight + 1] = y + ny * hw;
+    vertices[vRight + 2] = z;
+    vertices[vRight + 3] = 1;
+    vertices[vRight + 4] = progress;
+    vertices[vRight + 5] = col[0];
+    vertices[vRight + 6] = col[1];
+    vertices[vRight + 7] = col[2];
+    vertices[vRight + 8] = col[3];
+  }
+
+  for (let i = 0; i < n - 1; i++) {
+    const base = i * 2;
+    const idx = i * 6;
+    indices[idx + 0] = base;
+    indices[idx + 1] = base + 1;
+    indices[idx + 2] = base + 2;
+    indices[idx + 3] = base + 1;
+    indices[idx + 4] = base + 3;
+    indices[idx + 5] = base + 2;
+  }
+
+  return { vertices, indices };
+}
+
+/**
+ * Builds combined extruded 3D volume geometry (wildfire hotspots, fire perimeters,
+ * AQI columns, smoke plumes) matching `VolumeVertexIn` in `endure-overlays.wgsl`
+ * (stride = 11 floats: `pos.xyz`, `normal.xyz`, `color.rgba`, `height_frac`).
+ */
+export function buildOverlayVolumesMesh(
+  volumes: readonly EndureOverlayVolume[],
+  projectPoint: (lng: number, lat: number, altOffsetMeters: number) => readonly [number, number, number, number],
+): { readonly vertices: Float32Array; readonly indices: Uint32Array } {
+  if (volumes.length === 0) return { vertices: new Float32Array(0), indices: new Uint32Array(0) };
+
+  const verts: number[] = [];
+  const indices: number[] = [];
+
+  for (const vol of volumes) {
+    const baseAlt = vol.baseAltitudeMeters ?? 0;
+    const heightM = Math.max(0.5, vol.heightMeters);
+    const [r, g, b, a] = vol.color;
+
+    if (vol.ring !== undefined && vol.ring.length >= 2) {
+      // Extruded perimeter wall along geographic ring.
+      const ring = vol.ring;
+      const isClosed = ring.length >= 3 && ring[0]![0] === ring[ring.length - 1]![0] && ring[0]![1] === ring[ring.length - 1]![1];
+      const segCount = isClosed ? ring.length - 1 : ring.length;
+      for (let i = 0; i < segCount; i++) {
+        const p0 = ring[i]!;
+        const p1 = ring[(i + 1) % ring.length]!;
+        const [x0, y0, z0, u0] = projectPoint(p0[0], p0[1], baseAlt);
+        const [x1, y1, z1, u1] = projectPoint(p1[0], p1[1], baseAlt);
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        const d = Math.hypot(dx, dy);
+        if (d < 1e-12) continue;
+        const nx = dy / d;
+        const ny = -dx / d;
+        const z0Top = z0 + heightM * u0;
+        const z1Top = z1 + heightM * u1;
+
+        const baseVertex = verts.length / 11;
+        verts.push(x0, y0, z0, nx, ny, 0, r, g, b, a, 0);
+        verts.push(x1, y1, z1, nx, ny, 0, r, g, b, a, 0);
+        verts.push(x1, y1, z1Top, nx, ny, 0, r, g, b, a, 1);
+        verts.push(x0, y0, z0Top, nx, ny, 0, r, g, b, a, 1);
+        indices.push(baseVertex, baseVertex + 1, baseVertex + 2, baseVertex, baseVertex + 2, baseVertex + 3);
+      }
+      continue;
+    }
+
+    if (vol.lng === undefined || vol.lat === undefined) continue;
+    const segments = Math.max(6, Math.min(48, Math.round(vol.segments ?? 16)));
+    const radiusM = Math.max(1, vol.radiusMeters ?? 40);
+    const [cx, cy, cz, unitsPerMeter] = projectPoint(vol.lng, vol.lat, baseAlt);
+    const radW = radiusM * unitsPerMeter;
+    const topZ = cz + heightM * unitsPerMeter;
+
+    // Taper slightly at top for smoke plumes; crisp cylinder for AQI/hotspots.
+    const topRadiusScale = vol.kind === "smokePlume" ? 1.45 : vol.kind === "wildfireHotspot" ? 0.85 : 1.0;
+    const baseVertex = verts.length / 11;
+
+    for (let s = 0; s <= segments; s++) {
+      const angle = (s / segments) * Math.PI * 2;
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      // Bottom ring vertex
+      verts.push(cx + cosA * radW, cy + sinA * radW, cz, cosA, sinA, 0, r, g, b, a, 0);
+      // Top ring vertex
+      verts.push(cx + cosA * radW * topRadiusScale, cy + sinA * radW * topRadiusScale, topZ, cosA, sinA, 0.2, r, g, b, a, 1);
+    }
+
+    for (let s = 0; s < segments; s++) {
+      const i0 = baseVertex + s * 2;
+      const i1 = i0 + 1;
+      const i2 = i0 + 2;
+      const i3 = i0 + 3;
+      indices.push(i0, i2, i3, i0, i3, i1);
+    }
+
+    // Top cap fan
+    const capCenter = verts.length / 11;
+    verts.push(cx, cy, topZ, 0, 0, 1, r, g, b, a, 1);
+    for (let s = 0; s < segments; s++) {
+      const t0 = baseVertex + s * 2 + 1;
+      const t1 = baseVertex + (s + 1) * 2 + 1;
+      indices.push(capCenter, t0, t1);
+    }
+  }
+
+  return { vertices: new Float32Array(verts), indices: new Uint32Array(indices) };
+}
+
+/** World-space picking ray. */
+export interface WorldRay {
+  readonly origin: Vec3;
+  readonly dir: Vec3;
+}
+
+const invPvScratch = new Float64Array(16);
+
+/** Unprojects a screen pixel `(screenX, screenY)` (in CSS pixels) through the CPU `projectionView` into a unit world-space ray. */
+export function screenPointToWorldRay(
+  screenX: number,
+  screenY: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  projectionView: Mat4,
+): WorldRay | null {
+  if (!(viewportWidth > 0) || !(viewportHeight > 0)) return null;
+  if (!mat4Invert(invPvScratch, projectionView)) return null;
+  const ndcX = (screenX / viewportWidth) * 2 - 1;
+  const ndcY = 1 - (screenY / viewportHeight) * 2;
+
+  const near = unprojectPoint(invPvScratch, ndcX, ndcY, 0);
+  const far = unprojectPoint(invPvScratch, ndcX, ndcY, 1);
+  if (near === null || far === null) return null;
+
+  const dx = far[0] - near[0];
+  const dy = far[1] - near[1];
+  const dz = far[2] - near[2];
+  const len = Math.hypot(dx, dy, dz);
+  if (!(len > 1e-12)) return null;
+  return { origin: near, dir: [dx / len, dy / len, dz / len] };
+}
+
+function unprojectPoint(inv: Mat4, x: number, y: number, z: number): Vec3 | null {
+  const w = inv[3]! * x + inv[7]! * y + inv[11]! * z + inv[15]!;
+  if (Math.abs(w) < 1e-12) return null;
+  const invW = 1 / w;
+  return [
+    (inv[0]! * x + inv[4]! * y + inv[8]! * z + inv[12]!) * invW,
+    (inv[1]! * x + inv[5]! * y + inv[9]! * z + inv[13]!) * invW,
+    (inv[2]! * x + inv[6]! * y + inv[10]! * z + inv[14]!) * invW,
+  ];
+}
+
+/** Slab ray-AABB intersection. Returns nearest positive `t` along ray, or `null` if missed. */
+export function rayIntersectAabb(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+): number | null {
+  let tMin = 0;
+  let tMax = Number.POSITIVE_INFINITY;
+
+  const axes: readonly [number, number, number, number][] = [
+    [ox, dx, minX, maxX],
+    [oy, dy, minY, maxY],
+    [oz, dz, minZ, maxZ],
+  ];
+  for (const [o, d, lo, hi] of axes) {
+    if (Math.abs(d) < 1e-12) {
+      if (o < lo || o > hi) return null;
+    } else {
+      const invD = 1 / d;
+      let t0 = (lo - o) * invD;
+      let t1 = (hi - o) * invD;
+      if (t0 > t1) {
+        const tmp = t0;
+        t0 = t1;
+        t1 = tmp;
+      }
+      if (t0 > tMin) tMin = t0;
+      if (t1 < tMax) tMax = t1;
+      if (tMax < tMin) return null;
+    }
+  }
+  return tMin >= 0 ? tMin : tMax >= 0 ? tMax : null;
+}
+
+/** Ray-sphere intersection. Returns nearest positive `t`, or `null` if missed. */
+export function rayIntersectSphere(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  cx: number,
+  cy: number,
+  cz: number,
+  radius: number,
+): number | null {
+  const vx = ox - cx;
+  const vy = oy - cy;
+  const vz = oz - cz;
+  const b = vx * dx + vy * dy + vz * dz;
+  const c = vx * vx + vy * vy + vz * vz - radius * radius;
+  const disc = b * b - c;
+  if (disc < 0) return null;
+  const sqrtD = Math.sqrt(disc);
+  const t0 = -b - sqrtD;
+  if (t0 >= 0) return t0;
+  const t1 = -b + sqrtD;
+  return t1 >= 0 ? t1 : null;
+}
+
+/** Möller–Trumbore ray-triangle intersection (double-sided). Returns positive `t` or `null`. */
+export function rayIntersectTriangle(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  by: number,
+  bz: number,
+  cx: number,
+  cy: number,
+  cz: number,
+): number | null {
+  const e1x = bx - ax;
+  const e1y = by - ay;
+  const e1z = bz - az;
+  const e2x = cx - ax;
+  const e2y = cy - ay;
+  const e2z = cz - az;
+  const hx = dy * e2z - dz * e2y;
+  const hy = dz * e2x - dx * e2z;
+  const hz = dx * e2y - dy * e2x;
+  const a = e1x * hx + e1y * hy + e1z * hz;
+  if (Math.abs(a) < 1e-10) return null;
+  const f = 1 / a;
+  const sx = ox - ax;
+  const sy = oy - ay;
+  const sz = oz - az;
+  const u = f * (sx * hx + sy * hy + sz * hz);
+  if (u < 0 || u > 1) return null;
+  const qx = sy * e1z - sz * e1y;
+  const qy = sz * e1x - sx * e1z;
+  const qz = sx * e1y - sy * e1x;
+  const v = f * (dx * qx + dy * qy + dz * qz);
+  if (v < 0 || u + v > 1) return null;
+  const t = f * (e2x * qx + e2y * qy + e2z * qz);
+  return t > 1e-6 ? t : null;
+}

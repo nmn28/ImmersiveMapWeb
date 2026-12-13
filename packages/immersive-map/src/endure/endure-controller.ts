@@ -1,0 +1,461 @@
+// Copyright (c) 2025-2026 Endure / ImmersiveMapWeb.
+// SPDX-License-Identifier: MIT
+
+import {
+  defaultEndureEnvironment,
+  mergeEndureEnvironment,
+  type ResolvedEndureEnvironment,
+} from "./endure-uniform.ts";
+import type {
+  EndureDrapedRoute,
+  EndureEnvironmentConfig,
+  EndureGroundWaterTileInput,
+  EndureInstancedAssetMesh,
+  EndureInstanceInput,
+  EndureOverlayVolume,
+  EndurePickResult,
+  EndureProceduralBuildingTileInput,
+  EndureTextureSource,
+  EndureWeatherConfig,
+} from "./endure-types.ts";
+
+/** Internal dynamic water mesh record held by the controller across renderer recreations. */
+export interface StoredDynamicWaterMesh {
+  readonly key: string;
+  readonly originLat: number;
+  readonly originLng: number;
+  readonly vertices: Float32Array;
+  readonly indices: Uint32Array;
+  readonly revision: number;
+}
+
+/** Internal stored instanced batch record. */
+export interface StoredInstancedBatch {
+  readonly batchKey: string;
+  readonly assetId: string;
+  readonly instances: readonly EndureInstanceInput[];
+  readonly hasWindEnabled: boolean;
+  readonly revision: number;
+}
+
+/** Internal stored building tile record with revision counter. */
+export interface StoredBuildingTile {
+  readonly input: EndureProceduralBuildingTileInput;
+  readonly revision: number;
+}
+
+/** Internal stored water tile record with revision counter. */
+export interface StoredWaterTile {
+  readonly input: EndureGroundWaterTileInput;
+  readonly revision: number;
+}
+
+/** Internal stored instanced asset record with revision counter. */
+export interface StoredInstancedAsset {
+  readonly assetId: string;
+  readonly mesh: EndureInstancedAssetMesh;
+  readonly revision: number;
+}
+
+/**
+ * Host hooks attached by `ImmersiveMap` / `ImmersiveMapRenderer` so the controller
+ * stays valid across renderer recreations and GPU device recoveries.
+ */
+export interface EndureControllerRuntimeHost {
+  readonly requestFrame: () => void;
+  readonly syncEngineEnvironment: (env: ResolvedEndureEnvironment) => void;
+  readonly syncHiddenBuildings: (hiddenIds: ReadonlySet<bigint | number>, coveredTiles: ReadonlySet<string>) => void;
+  readonly syncContinuousRendering: (active: boolean) => void;
+  readonly pick: (screenX: number, screenY: number) => EndurePickResult | null;
+  readonly getGpuBytes: () => number;
+  readonly onBeforeFrame: (cb: (dtSec: number, nowSec: number) => void) => () => void;
+}
+
+/**
+ * Public controller exposed as `map.endure`: manages Endure procedural buildings,
+ * ground & dynamic water, instanced kits/props/trees/landmarks, volumetric weather,
+ * terrain-draped routes, 3D overlay volumes, environment lighting, no-double-building
+ * coordination, ray picking, continuous rAF pacing, and GPU memory telemetry.
+ *
+ * State lives here across renderer recreations and device loss recoveries.
+ */
+export class ImmersiveMapEndureController {
+  private env: ResolvedEndureEnvironment = defaultEndureEnvironment;
+  private buildingTextures: {
+    readonly palette: EndureTextureSource;
+    readonly facadeAtlas: EndureTextureSource;
+    readonly revision: number;
+  } | null = null;
+  private readonly buildingTilesMap = new Map<string, StoredBuildingTile>();
+  private readonly waterTilesMap = new Map<string, StoredWaterTile>();
+  private readonly dynamicWaterMap = new Map<string, StoredDynamicWaterMesh>();
+  private readonly instancedAssetsMap = new Map<string, StoredInstancedAsset>();
+  private readonly instancedBatchesMap = new Map<string, StoredInstancedBatch>();
+  private weatherConfig: EndureWeatherConfig = {};
+  private drapedRoutesList: readonly EndureDrapedRoute[] = [];
+  private overlayVolumesList: readonly EndureOverlayVolume[] = [];
+  private highlightSeedValue = 0;
+  private hiddenBuildingIdsSet: ReadonlySet<bigint | number> = new Set();
+  private proceduralCoveredTilesSet: ReadonlySet<string> = new Set();
+  private modelArchiveReplacedIds: number[] = [];
+  private readonly replacedListeners = new Set<(ids: readonly number[]) => void>();
+  private readonly beforeFrameListeners = new Set<(dtSec: number, nowSec: number) => void>();
+  private beforeFrameHostUnsubs = new Map<(dtSec: number, nowSec: number) => void, () => void>();
+  private explicitContinuousRendering = false;
+  private revisionCounter = 0;
+  private routesRevisionCounter = 0;
+  private volumesRevisionCounter = 0;
+  private weatherRevisionCounter = 0;
+  private host: EndureControllerRuntimeHost | null = null;
+
+  /** @internal Attaches a live renderer host (replays persistent state onto it). */
+  attachHost(host: EndureControllerRuntimeHost | null): void {
+    for (const unsub of this.beforeFrameHostUnsubs.values()) unsub();
+    this.beforeFrameHostUnsubs.clear();
+    this.host = host;
+    if (host === null) return;
+    for (const listener of this.beforeFrameListeners) {
+      this.beforeFrameHostUnsubs.set(listener, host.onBeforeFrame(listener));
+    }
+    host.syncHiddenBuildings(this.hiddenBuildingIdsSet, this.proceduralCoveredTilesSet);
+    host.syncContinuousRendering(this.needsContinuousRendering);
+    host.requestFrame();
+  }
+
+  /** @internal Current resolved environment state. */
+  get environment(): ResolvedEndureEnvironment {
+    return this.env;
+  }
+
+  /** @internal Current procedural building palette & facade atlas textures. */
+  get proceduralBuildingTextures(): { readonly palette: EndureTextureSource; readonly facadeAtlas: EndureTextureSource; readonly revision: number } | null {
+    return this.buildingTextures;
+  }
+
+  /** @internal Stored procedural building tiles. */
+  get proceduralBuildingTiles(): ReadonlyMap<string, StoredBuildingTile> {
+    return this.buildingTilesMap;
+  }
+
+  /** @internal Stored ground water tiles. */
+  get groundWaterTiles(): ReadonlyMap<string, StoredWaterTile> {
+    return this.waterTilesMap;
+  }
+
+  /** @internal Stored dynamic water meshes (T7 spectral ocean, barrel, pool, seabed). */
+  get dynamicWaterMeshes(): ReadonlyMap<string, StoredDynamicWaterMesh> {
+    return this.dynamicWaterMap;
+  }
+
+  /** @internal Registered instanced assets. */
+  get instancedAssets(): ReadonlyMap<string, StoredInstancedAsset> {
+    return this.instancedAssetsMap;
+  }
+
+  /** @internal Active instanced batches. */
+  get instancedBatches(): ReadonlyMap<string, StoredInstancedBatch> {
+    return this.instancedBatchesMap;
+  }
+
+  /** @internal Active weather configuration and revision. */
+  get weather(): { readonly config: EndureWeatherConfig; readonly revision: number } {
+    return { config: this.weatherConfig, revision: this.weatherRevisionCounter };
+  }
+
+  /** @internal Active draped routes and revision. */
+  get drapedRoutes(): { readonly routes: readonly EndureDrapedRoute[]; readonly revision: number } {
+    return { routes: this.drapedRoutesList, revision: this.routesRevisionCounter };
+  }
+
+  /** @internal Active overlay volumes and revision. */
+  get overlayVolumes(): { readonly volumes: readonly EndureOverlayVolume[]; readonly revision: number } {
+    return { volumes: this.overlayVolumesList, revision: this.volumesRevisionCounter };
+  }
+
+  /** @internal Currently highlighted building seed (`0` = none). */
+  get highlightedBuildingSeed(): number {
+    return this.highlightSeedValue;
+  }
+
+  /** @internal App-level hidden OSM building IDs. */
+  get hiddenBuildingIds(): ReadonlySet<bigint | number> {
+    return this.hiddenBuildingIdsSet;
+  }
+
+  /** @internal Procedural-covered tile keys (`"z/x/y"`). */
+  get proceduralCoveredTiles(): ReadonlySet<string> {
+    return this.proceduralCoveredTilesSet;
+  }
+
+  /**
+   * True when weather, animated water, wind-swaying props, animated routes, or
+   * explicit continuous rendering requires continuous rAF; false drops the map to 0 FPS.
+   */
+  get needsContinuousRendering(): boolean {
+    if (this.explicitContinuousRendering) return true;
+    const w = this.weatherConfig;
+    const hasPrecip = w.species !== undefined && w.species !== "none" && (w.intensity ?? 0) > 0.001;
+    const hasClouds = (w.cloudCover ?? this.env.cloudCover) > 0.01;
+    const hasLightning = (w.lightningFlash ?? this.env.lightningFlash) > 0.001 || (w.lightningBolts?.length ?? 0) > 0;
+    if (hasPrecip || hasClouds || hasLightning) return true;
+    if (this.waterTilesMap.size > 0 || this.dynamicWaterMap.size > 0) return true;
+    for (const batch of this.instancedBatchesMap.values()) {
+      if (batch.hasWindEnabled) return true;
+    }
+    for (const route of this.drapedRoutesList) {
+      if ((route.pulseSpeed ?? 1) > 0 && route.points.length >= 2) return true;
+    }
+    return false;
+  }
+
+  // MARK: No Double Buildings
+
+  /** Hides individual engine extruded buildings by OSM / feature ID across all zooms. */
+  setHiddenBuildingIds(ids: Iterable<bigint | number>): void {
+    this.hiddenBuildingIdsSet = new Set(ids);
+    this.host?.syncHiddenBuildings(this.hiddenBuildingIdsSet, this.proceduralCoveredTilesSet);
+    this.host?.requestFrame();
+  }
+
+  /**
+   * Declares tile keys (`"z/x/y"`, e.g. z14/z15) covered by Endure procedural
+   * buildings so engine building extrusions on those tiles/quarters are hidden
+   * atomically.
+   */
+  setProceduralCoveredTiles(tiles: Iterable<string>): void {
+    this.proceduralCoveredTilesSet = new Set(tiles);
+    this.host?.syncHiddenBuildings(this.hiddenBuildingIdsSet, this.proceduralCoveredTilesSet);
+    this.host?.requestFrame();
+  }
+
+  /** Returns the sorted list of OSM/feature building IDs currently replaced by `ModelArchive`. */
+  getModelArchiveReplacedOsmIds(): number[] {
+    return [...this.modelArchiveReplacedIds];
+  }
+
+  /**
+   * Subscribes to changes in the set of building IDs replaced by `ModelArchive`,
+   * so the app can hide duplicate procedural buildings & props there.
+   */
+  onReplacedBuildingIdsChanged(cb: (ids: readonly number[]) => void): () => void {
+    this.replacedListeners.add(cb);
+    return () => {
+      this.replacedListeners.delete(cb);
+    };
+  }
+
+  /** @internal Called by the renderer each frame after `ModelTileRenderSubsystem.update()`. */
+  publishModelArchiveReplacedOsmIds(ids: readonly number[]): void {
+    const prev = this.modelArchiveReplacedIds;
+    if (prev.length === ids.length && prev.every((v, i) => v === ids[i])) return;
+    this.modelArchiveReplacedIds = [...ids];
+    for (const listener of [...this.replacedListeners]) {
+      listener(this.modelArchiveReplacedIds);
+    }
+  }
+
+  // MARK: Environment & Lighting
+
+  /**
+   * Updates the shared 160-byte `EndureEnvironmentUniform` and (unless
+   * `syncEngineLighting === false`) syncs engine `SceneSettings` sun direction,
+   * fog/haze, sky/horizon, and stars live.
+   */
+  setEnvironment(env: EndureEnvironmentConfig): void {
+    this.env = mergeEndureEnvironment(this.env, env);
+    if (this.env.syncEngineLighting) {
+      this.host?.syncEngineEnvironment(this.env);
+    }
+    this.syncContinuousState();
+    this.host?.requestFrame();
+  }
+
+  // MARK: Procedural Buildings
+
+  /** Uploads the shared building palette texture and facade atlas v2 texture. */
+  setProceduralBuildingTextures(palette: EndureTextureSource, facadeAtlas: EndureTextureSource): void {
+    this.buildingTextures = { palette, facadeAtlas, revision: ++this.revisionCounter };
+    this.host?.requestFrame();
+  }
+
+  /** Inserts or replaces a procedural building tile mesh and optional pick spans. */
+  upsertProceduralBuildingTile(tile: EndureProceduralBuildingTileInput): void {
+    this.buildingTilesMap.set(tile.key, { input: tile, revision: ++this.revisionCounter });
+    this.host?.requestFrame();
+  }
+
+  /** Removes a procedural building tile and frees its GPU buffers. */
+  removeProceduralBuildingTile(key: string): void {
+    if (!this.buildingTilesMap.delete(key)) return;
+    this.host?.requestFrame();
+  }
+
+  /** Highlights the procedural building matching `seed` (`0` clears highlight). */
+  setHighlightedBuildingSeed(seed: number): void {
+    const next = Number.isFinite(seed) ? seed : 0;
+    if (next === this.highlightSeedValue) return;
+    this.highlightSeedValue = next;
+    this.host?.requestFrame();
+  }
+
+  // MARK: Water
+
+  /** Inserts or replaces a static procedural ground water tile (lakes, rivers, pools, oceans). */
+  upsertGroundWaterTile(tile: EndureGroundWaterTileInput): void {
+    this.waterTilesMap.set(tile.key, { input: tile, revision: ++this.revisionCounter });
+    this.syncContinuousState();
+    this.host?.requestFrame();
+  }
+
+  /** Removes a ground water tile and frees its GPU buffers. */
+  removeGroundWaterTile(key: string): void {
+    if (!this.waterTilesMap.delete(key)) return;
+    this.syncContinuousState();
+    this.host?.requestFrame();
+  }
+
+  /**
+   * Inserts, updates, or clears (when `indices.length === 0`) a dynamic water
+   * mesh (T7 spectral ocean, wave barrel, pool, seabed).
+   */
+  setDynamicWaterMesh(key: string, originLat: number, originLng: number, vertices: Float32Array, indices: Uint32Array): void {
+    if (vertices.length === 0 || indices.length === 0) {
+      if (this.dynamicWaterMap.delete(key)) {
+        this.syncContinuousState();
+        this.host?.requestFrame();
+      }
+      return;
+    }
+    this.dynamicWaterMap.set(key, { key, originLat, originLng, vertices, indices, revision: ++this.revisionCounter });
+    this.syncContinuousState();
+    this.host?.requestFrame();
+  }
+
+  // MARK: Instanced Kits & Props
+
+  /** Registers or replaces an instanced mesh asset (T1 kit modules, T3 Koppen trees, props, landmarks). */
+  registerInstancedAsset(assetId: string, mesh: EndureInstancedAssetMesh): void {
+    this.instancedAssetsMap.set(assetId, { assetId, mesh, revision: ++this.revisionCounter });
+    this.host?.requestFrame();
+  }
+
+  /** Sets or replaces an instanced placement batch for `assetId`. */
+  setInstancedBatch(batchKey: string, assetId: string, instances: readonly EndureInstanceInput[]): void {
+    const hasWindEnabled = instances.some((inst) => inst.windEnabled === true);
+    this.instancedBatchesMap.set(batchKey, {
+      batchKey,
+      assetId,
+      instances: [...instances],
+      hasWindEnabled,
+      revision: ++this.revisionCounter,
+    });
+    this.syncContinuousState();
+    this.host?.requestFrame();
+  }
+
+  /** Removes an instanced batch and frees its GPU instance buffer. */
+  removeInstancedBatch(batchKey: string): void {
+    if (!this.instancedBatchesMap.delete(batchKey)) return;
+    this.syncContinuousState();
+    this.host?.requestFrame();
+  }
+
+  // MARK: Weather
+
+  /**
+   * Configures volumetric weather (up to 3600 GPU precipitation particles, cloud
+   * strata dome, and additive branching lightning bolts). Automatically drives
+   * continuous rAF only while weather is active and drops to 0 FPS when idle.
+   */
+  setWeather(weather: EndureWeatherConfig): void {
+    this.weatherConfig = { ...weather };
+    this.weatherRevisionCounter += 1;
+    // Sync overlapping weather scalars into the shared EndureEnvironmentUniform.
+    const envPatch: {
+      cloudCover?: number;
+      windSpeed?: number;
+      windDirectionDeg?: number;
+      rainIntensity?: number;
+      lightningFlash?: number;
+    } = {};
+    if (weather.cloudCover !== undefined) envPatch.cloudCover = weather.cloudCover;
+    if (weather.windSpeed !== undefined) envPatch.windSpeed = weather.windSpeed;
+    if (weather.windDirectionDeg !== undefined) envPatch.windDirectionDeg = weather.windDirectionDeg;
+    if (weather.species === "rain" || weather.species === "hail" || weather.species === "sleet") {
+      envPatch.rainIntensity = weather.intensity ?? 0;
+    } else if (weather.species === "none") {
+      envPatch.rainIntensity = 0;
+    }
+    if (weather.lightningFlash !== undefined) envPatch.lightningFlash = weather.lightningFlash;
+    if (Object.keys(envPatch).length > 0) {
+      this.env = mergeEndureEnvironment(this.env, envPatch);
+    }
+    this.syncContinuousState();
+    this.host?.requestFrame();
+  }
+
+  // MARK: Draped Routes & 3D Volumes
+
+  /** Replaces all terrain-draped 3D mitered route ribbons. */
+  setDrapedRoutes(routes: readonly EndureDrapedRoute[]): void {
+    this.drapedRoutesList = [...routes];
+    this.routesRevisionCounter += 1;
+    this.syncContinuousState();
+    this.host?.requestFrame();
+  }
+
+  /** Replaces all extruded 3D overlay volumes (wildfire hotspots, fire perimeters, AQI columns, smoke plumes). */
+  setOverlayVolumes(volumes: readonly EndureOverlayVolume[]): void {
+    this.overlayVolumesList = [...volumes];
+    this.volumesRevisionCounter += 1;
+    this.host?.requestFrame();
+  }
+
+  // MARK: Picking, Render Loop & Telemetry
+
+  /**
+   * Priority ray-pick at canvas CSS pixel `(screenX, screenY)`:
+   * props → procedural buildings → water → scene models → ground `{ lng, lat, elevation }`.
+   */
+  pick(screenX: number, screenY: number): EndurePickResult | null {
+    return this.host?.pick(screenX, screenY) ?? null;
+  }
+
+  /** Forces continuous rAF rendering on or off (idle maps still drop to 0 FPS when `false` and no weather/water is active). */
+  setContinuousRendering(enabled: boolean): void {
+    this.explicitContinuousRendering = enabled;
+    this.syncContinuousState();
+  }
+
+  /**
+   * Registers a callback invoked inside `RenderLoopDriver` right before each frame
+   * renders with `(dtSec, nowSec)`. Returns an unsubscribe function.
+   */
+  onBeforeFrame(cb: (dtSec: number, nowSec: number) => void): () => void {
+    this.beforeFrameListeners.add(cb);
+    if (this.host !== null) {
+      this.beforeFrameHostUnsubs.set(cb, this.host.onBeforeFrame(cb));
+    }
+    return () => {
+      this.beforeFrameListeners.delete(cb);
+      this.beforeFrameHostUnsubs.get(cb)?.();
+      this.beforeFrameHostUnsubs.delete(cb);
+    };
+  }
+
+  /** Total GPU memory (buffers + textures) currently allocated by Endure world subsystems, in bytes. */
+  getGpuBytes(): number {
+    return this.host?.getGpuBytes() ?? 0;
+  }
+
+  /** Tears down listeners when the map is destroyed. */
+  destroy(): void {
+    this.attachHost(null);
+    this.replacedListeners.clear();
+    this.beforeFrameListeners.clear();
+  }
+
+  private syncContinuousState(): void {
+    this.host?.syncContinuousRendering(this.needsContinuousRendering);
+  }
+}

@@ -86,6 +86,15 @@ export interface FrameSetup {
   /** FXAA over the world pass (`planRenderFrameOutput`): the world draws into the post-processing input. */
   fxaa?: boolean;
   /**
+   * Optional Endure post-processing (SSAO / emissive bloom) running over the
+   * resolved world colour (and optional resolved scene depth) before FXAA or
+   * straight into the drawable.
+   */
+  endurePost?: {
+    readonly needsSceneDepth: boolean;
+    readonly encode: (encoder: GPUCommandEncoder, sceneColor: GPUTexture, sceneDepth: GPUTextureView | undefined, target: GPUTextureView) => void;
+  };
+  /**
    * Keep the world pass's depth for the overlay pass (`sceneDepth`): the road
    * names hidden behind the buildings (`LabelRoadSettings.hidesBehindBuildingsFromZoom`).
    * Off, the depth is dropped when the world pass ends, as always.
@@ -127,8 +136,11 @@ export class FrameEngine {
   private sceneDepthViewOfFrame: GPUTextureView | undefined;
   private sceneDepthResolve: { pipeline: GPURenderPipeline; layout: GPUBindGroupLayout; group: GPUBindGroup | undefined; source: GPUTexture | undefined } | undefined;
   private overlayDepthTexture: GPUTexture | undefined;
-  /** What the world pass draws into when FXAA follows it (the Swift post-processing input). */
+  /** What the world pass draws into when FXAA or Endure post-processing follows it. */
   private postProcessingTexture: GPUTexture | undefined;
+  /** Intermediate colour texture when both Endure post-processing and FXAA run on the same frame. */
+  private endurePostOutputTexture: GPUTexture | undefined;
+  private fxaaInputTexture: GPUTexture | undefined;
   readonly drawParameters: DrawParameters;
   private frameNumber = 0;
   private cachedPlan: { availability: RenderPassAvailability; world: RenderLayer[]; overlay: RenderLayer[] } | undefined;
@@ -190,9 +202,13 @@ export class FrameEngine {
     const { device } = this.gpu;
     this.frameNumber++;
     const fxaa = setup.fxaa === true;
-    this.ensureAttachments(drawWidth, drawHeight, setup.sampleCount, fxaa);
-    const keepsSceneDepth = setup.keepsSceneDepth === true;
+    const endurePost = setup.endurePost;
+    const hasEndurePost = endurePost !== undefined;
+    const usesPostInput = fxaa || hasEndurePost;
+    this.ensureAttachments(drawWidth, drawHeight, setup.sampleCount, usesPostInput, fxaa && hasEndurePost);
+    const keepsSceneDepth = setup.keepsSceneDepth === true || endurePost?.needsSceneDepth === true;
     this.sceneDepthViewOfFrame = keepsSceneDepth ? this.ensureSceneDepth(drawWidth, drawHeight, setup.sampleCount) : undefined;
+    this.fxaaInputTexture = fxaa ? (hasEndurePost ? this.endurePostOutputTexture : this.postProcessingTexture) : undefined;
     this.drawParameters.reset();
     const context = makeContext(this.frameNumber);
     for (const s of this.subsystems) s.update?.(context);
@@ -271,7 +287,7 @@ export class FrameEngine {
       pass.end();
     }
 
-    const worldTarget = fxaa ? this.postProcessingTexture!.createView() : drawable.createView();
+    const worldTarget = usesPostInput ? this.postProcessingTexture!.createView() : drawable.createView();
     // One world pass, or one a layer while profiling: the first clears, the
     // last resolves and drops what the frame does not keep, the ones between
     // load and store everything.
@@ -321,6 +337,11 @@ export class FrameEngine {
       pass.setBindGroup(0, resolve.group!);
       pass.draw(3);
       pass.end();
+    }
+
+    if (endurePost !== undefined) {
+      const targetView = fxaa ? this.endurePostOutputTexture!.createView() : drawable.createView();
+      endurePost.encode(encoder, this.postProcessingTexture!, this.sceneDepthViewOfFrame, targetView);
     }
 
     if (fxaa) {
@@ -433,6 +454,7 @@ export class FrameEngine {
     this.sceneDepthTexture?.destroy();
     this.overlayDepthTexture?.destroy();
     this.postProcessingTexture?.destroy();
+    this.endurePostOutputTexture?.destroy();
     this.drawParameters.destroy();
     this.profiling?.querySet.destroy();
     this.profiling?.resolve.destroy();
@@ -495,12 +517,12 @@ export class FrameEngine {
     return this.sceneDepthTexture.createView();
   }
 
-  /** What FXAA reads this frame: the world pass's colour, `undefined` without FXAA. */
+  /** What FXAA reads this frame: the world pass's (or Endure post's) colour, `undefined` without FXAA. */
   get postProcessingInput(): GPUTexture | undefined {
-    return this.postProcessingTexture;
+    return this.fxaaInputTexture ?? this.postProcessingTexture;
   }
 
-  private ensureAttachments(width: number, height: number, sampleCount: number, fxaa: boolean): void {
+  private ensureAttachments(width: number, height: number, sampleCount: number, usesPostInput: boolean, usesEndurePostOutput: boolean): void {
     const { device, colorFormat, depthStencilFormat } = this.gpu;
     const fits = (t: GPUTexture | undefined, samples: number) => t !== undefined && t.width === width && t.height === height && t.sampleCount === samples;
     if (sampleCount > 1 && !fits(this.colorTexture, sampleCount)) {
@@ -517,7 +539,7 @@ export class FrameEngine {
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       });
     }
-    if (fxaa && !fits(this.postProcessingTexture, 1)) {
+    if (usesPostInput && !fits(this.postProcessingTexture, 1)) {
       this.postProcessingTexture?.destroy();
       this.postProcessingTexture = device.createTexture({
         label: "post-processing input",
@@ -525,9 +547,21 @@ export class FrameEngine {
         format: colorFormat,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       });
-    } else if (!fxaa && this.postProcessingTexture) {
+    } else if (!usesPostInput && this.postProcessingTexture) {
       this.postProcessingTexture.destroy();
       this.postProcessingTexture = undefined;
+    }
+    if (usesEndurePostOutput && !fits(this.endurePostOutputTexture, 1)) {
+      this.endurePostOutputTexture?.destroy();
+      this.endurePostOutputTexture = device.createTexture({
+        label: "endure post output",
+        size: [width, height],
+        format: colorFormat,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      });
+    } else if (!usesEndurePostOutput && this.endurePostOutputTexture) {
+      this.endurePostOutputTexture.destroy();
+      this.endurePostOutputTexture = undefined;
     }
     if (!fits(this.overlayDepthTexture, 1)) {
       this.overlayDepthTexture?.destroy();

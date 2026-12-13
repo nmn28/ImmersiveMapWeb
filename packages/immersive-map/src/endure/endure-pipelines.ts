@@ -1,0 +1,463 @@
+// Copyright (c) 2025-2026 Endure / ImmersiveMapWeb.
+// SPDX-License-Identifier: MIT
+
+import { ShadowCascadeAtlas } from "../shadows/shadow-cascade-atlas.ts";
+import { TileSourceStencilPriority } from "../tile/drawers/depth-rank.ts";
+import type { TilePipelineContext } from "../tile/pipelines/tile-pipeline.ts";
+import commonSource from "./endure-common.wgsl?raw";
+import buildingsSource from "./endure-buildings.wgsl?raw";
+import kitsSource from "./endure-kits.wgsl?raw";
+import waterSource from "./endure-water.wgsl?raw";
+import weatherSource from "./endure-weather.wgsl?raw";
+import overlaysSource from "./endure-overlays.wgsl?raw";
+import postSource from "./endure-post.wgsl?raw";
+import { ENDURE_ENVIRONMENT_UNIFORM_BYTES } from "./endure-uniform.ts";
+
+/** Byte lengths of uniform & storage structures matching the synced Core WGSL shaders. */
+export const ENDURE_BUILDING_CAMERA_BYTES = 144;
+export const ENDURE_BUILDING_TILE_BYTES = 80;
+export const ENDURE_BUILDING_VERTEX_STRIDE = 56;
+
+export const ENDURE_KIT_CAMERA_BYTES = 144;
+export const ENDURE_KIT_INSTANCE_BYTES = 80;
+export const ENDURE_KIT_VERTEX_STRIDE = 36;
+
+export const ENDURE_WATER_CAMERA_BYTES = 80;
+export const ENDURE_WATER_TILE_BYTES = 80;
+export const ENDURE_WATER_VERTEX_STRIDE = 40;
+
+export const ENDURE_WEATHER_CAMERA_BYTES = 128;
+export const ENDURE_OVERLAY_CAMERA_BYTES = 96;
+export const ENDURE_ROUTE_VERTEX_STRIDE = 36;
+export const ENDURE_VOLUME_VERTEX_STRIDE = 44;
+export const ENDURE_POST_UNIFORM_BYTES = 48;
+
+const alphaBlend: GPUBlendState = {
+  color: { operation: "add", srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" },
+  alpha: { operation: "add", srcFactor: "one", dstFactor: "one-minus-src-alpha" },
+};
+
+const additiveBlend: GPUBlendState = {
+  color: { operation: "add", srcFactor: "one", dstFactor: "one" },
+  alpha: { operation: "add", srcFactor: "one", dstFactor: "one" },
+};
+
+const multiplyBlend: GPUBlendState = {
+  color: { operation: "add", srcFactor: "dst", dstFactor: "zero" },
+  alpha: { operation: "add", srcFactor: "zero", dstFactor: "one" },
+};
+
+function surfaceMaskDepthStencil(format: GPUTextureFormat): GPUDepthStencilState {
+  const face: GPUStencilFaceState = { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "replace" };
+  return {
+    format,
+    depthWriteEnabled: true,
+    depthCompare: "less-equal",
+    stencilFront: face,
+    stencilBack: face,
+    stencilReadMask: TileSourceStencilPriority.priorityMask,
+    stencilWriteMask: TileSourceStencilPriority.surfaceMaskBit,
+  };
+}
+
+function depthReadOnly(format: GPUTextureFormat): GPUDepthStencilState {
+  return {
+    format,
+    depthWriteEnabled: false,
+    depthCompare: "less-equal",
+    stencilWriteMask: 0,
+  };
+}
+
+const shadowDepthStencil: GPUDepthStencilState = {
+  format: ShadowCascadeAtlas.depthFormat,
+  depthWriteEnabled: true,
+  depthCompare: "less-equal",
+};
+
+const buildingVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: ENDURE_BUILDING_VERTEX_STRIDE,
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 1, offset: 12, format: "float32x3" },
+    { shaderLocation: 2, offset: 24, format: "float32x2" },
+    { shaderLocation: 3, offset: 32, format: "float32x2" },
+    { shaderLocation: 4, offset: 40, format: "float32x4" },
+  ],
+};
+
+const buildingShadowVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: ENDURE_BUILDING_VERTEX_STRIDE,
+  attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }],
+};
+
+const kitVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: ENDURE_KIT_VERTEX_STRIDE,
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 1, offset: 12, format: "float32x3" },
+    { shaderLocation: 2, offset: 24, format: "float32x2" },
+    { shaderLocation: 3, offset: 32, format: "float32" },
+  ],
+};
+
+const kitShadowVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: ENDURE_KIT_VERTEX_STRIDE,
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 3, offset: 32, format: "float32" },
+  ],
+};
+
+const waterVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: ENDURE_WATER_VERTEX_STRIDE,
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 1, offset: 12, format: "float32x3" },
+    { shaderLocation: 2, offset: 24, format: "float32x3" },
+    { shaderLocation: 3, offset: 36, format: "float32" },
+  ],
+};
+
+const cloudVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: 12,
+  attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }],
+};
+
+const lightningVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: 16,
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 1, offset: 12, format: "float32" },
+  ],
+};
+
+const routeVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: ENDURE_ROUTE_VERTEX_STRIDE,
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 1, offset: 12, format: "float32x2" },
+    { shaderLocation: 2, offset: 20, format: "float32x4" },
+  ],
+};
+
+const volumeVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: ENDURE_VOLUME_VERTEX_STRIDE,
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 1, offset: 12, format: "float32x3" },
+    { shaderLocation: 2, offset: 24, format: "float32x4" },
+    { shaderLocation: 3, offset: 40, format: "float32" },
+  ],
+};
+
+export interface EndureBuiltPipelines {
+  readonly buildingOpaque: GPURenderPipeline;
+  readonly buildingContact: GPURenderPipeline;
+  readonly buildingShadow: GPURenderPipeline;
+  readonly kitOpaque: GPURenderPipeline;
+  readonly kitShadow: GPURenderPipeline;
+  readonly water: GPURenderPipeline;
+  readonly weatherPrecip: GPURenderPipeline;
+  readonly weatherClouds: GPURenderPipeline;
+  readonly weatherLightning: GPURenderPipeline;
+  readonly overlayRoute: GPURenderPipeline;
+  readonly overlayVolume: GPURenderPipeline;
+  readonly postSsao: GPURenderPipeline;
+  readonly postBloomBlur: GPURenderPipeline;
+  readonly postBloomComposite: GPURenderPipeline;
+}
+
+/**
+ * Owns all bind group layouts, samplers, and lazily built WebGPU render
+ * pipelines for the 6 Endure world shaders.
+ */
+export class EndurePipelines {
+  readonly buildingFrameLayout: GPUBindGroupLayout;
+  readonly buildingTileLayout: GPUBindGroupLayout;
+  readonly kitFrameLayout: GPUBindGroupLayout;
+  readonly kitInstanceLayout: GPUBindGroupLayout;
+  readonly kitTextureLayout: GPUBindGroupLayout;
+  readonly waterFrameLayout: GPUBindGroupLayout;
+  readonly waterTileLayout: GPUBindGroupLayout;
+  readonly weatherFrameLayout: GPUBindGroupLayout;
+  readonly overlayFrameLayout: GPUBindGroupLayout;
+  readonly postSsaoLayout: GPUBindGroupLayout;
+  readonly postBloomLayout: GPUBindGroupLayout;
+  readonly linearSampler: GPUSampler;
+  readonly repeatSampler: GPUSampler;
+  private built: EndureBuiltPipelines | undefined;
+
+  constructor(private readonly context: TilePipelineContext) {
+    const { device } = context;
+    const both = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    const vert = GPUShaderStage.VERTEX;
+    const frag = GPUShaderStage.FRAGMENT;
+
+    this.buildingFrameLayout = device.createBindGroupLayout({
+      label: "endure building frame",
+      entries: [
+        { binding: 0, visibility: both, buffer: { minBindingSize: ENDURE_BUILDING_CAMERA_BYTES } },
+        { binding: 1, visibility: both, buffer: { minBindingSize: ENDURE_ENVIRONMENT_UNIFORM_BYTES } },
+        { binding: 2, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 3, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 4, visibility: frag, sampler: { type: "filtering" } },
+      ],
+    });
+    this.buildingTileLayout = device.createBindGroupLayout({
+      label: "endure building tile",
+      entries: [{ binding: 0, visibility: vert, buffer: { minBindingSize: ENDURE_BUILDING_TILE_BYTES } }],
+    });
+
+    this.kitFrameLayout = device.createBindGroupLayout({
+      label: "endure kit frame",
+      entries: [
+        { binding: 0, visibility: both, buffer: { minBindingSize: ENDURE_KIT_CAMERA_BYTES } },
+        { binding: 1, visibility: both, buffer: { minBindingSize: ENDURE_ENVIRONMENT_UNIFORM_BYTES } },
+      ],
+    });
+    this.kitInstanceLayout = device.createBindGroupLayout({
+      label: "endure kit instances",
+      entries: [{ binding: 0, visibility: vert, buffer: { type: "read-only-storage", minBindingSize: ENDURE_KIT_INSTANCE_BYTES } }],
+    });
+    this.kitTextureLayout = device.createBindGroupLayout({
+      label: "endure kit texture",
+      entries: [
+        { binding: 0, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 1, visibility: frag, sampler: { type: "filtering" } },
+      ],
+    });
+
+    this.waterFrameLayout = device.createBindGroupLayout({
+      label: "endure water frame",
+      entries: [
+        { binding: 0, visibility: both, buffer: { minBindingSize: ENDURE_WATER_CAMERA_BYTES } },
+        { binding: 1, visibility: both, buffer: { minBindingSize: ENDURE_ENVIRONMENT_UNIFORM_BYTES } },
+      ],
+    });
+    this.waterTileLayout = device.createBindGroupLayout({
+      label: "endure water tile",
+      entries: [{ binding: 0, visibility: vert, buffer: { minBindingSize: ENDURE_WATER_TILE_BYTES } }],
+    });
+
+    this.weatherFrameLayout = device.createBindGroupLayout({
+      label: "endure weather frame",
+      entries: [
+        { binding: 0, visibility: both, buffer: { minBindingSize: ENDURE_WEATHER_CAMERA_BYTES } },
+        { binding: 1, visibility: both, buffer: { minBindingSize: ENDURE_ENVIRONMENT_UNIFORM_BYTES } },
+      ],
+    });
+
+    this.overlayFrameLayout = device.createBindGroupLayout({
+      label: "endure overlay frame",
+      entries: [
+        { binding: 0, visibility: both, buffer: { minBindingSize: ENDURE_OVERLAY_CAMERA_BYTES } },
+        { binding: 1, visibility: both, buffer: { minBindingSize: ENDURE_ENVIRONMENT_UNIFORM_BYTES } },
+      ],
+    });
+
+    this.postSsaoLayout = device.createBindGroupLayout({
+      label: "endure post ssao",
+      entries: [
+        { binding: 0, visibility: frag, buffer: { minBindingSize: ENDURE_POST_UNIFORM_BYTES } },
+        { binding: 1, visibility: frag, buffer: { minBindingSize: ENDURE_ENVIRONMENT_UNIFORM_BYTES } },
+        { binding: 2, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 3, visibility: frag, texture: { sampleType: "unfilterable-float", viewDimension: "2d" } },
+        { binding: 4, visibility: frag, sampler: { type: "filtering" } },
+      ],
+    });
+
+    this.postBloomLayout = device.createBindGroupLayout({
+      label: "endure post bloom",
+      entries: [
+        { binding: 0, visibility: frag, buffer: { minBindingSize: ENDURE_POST_UNIFORM_BYTES } },
+        { binding: 1, visibility: frag, buffer: { minBindingSize: ENDURE_ENVIRONMENT_UNIFORM_BYTES } },
+        { binding: 2, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 3, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 4, visibility: frag, sampler: { type: "filtering" } },
+      ],
+    });
+
+    this.linearSampler = device.createSampler({
+      label: "endure linear clamp",
+      minFilter: "linear",
+      magFilter: "linear",
+      mipmapFilter: "linear",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge",
+    });
+
+    this.repeatSampler = device.createSampler({
+      label: "endure linear repeat",
+      minFilter: "linear",
+      magFilter: "linear",
+      mipmapFilter: "linear",
+      addressModeU: "repeat",
+      addressModeV: "repeat",
+    });
+  }
+
+  get pipelines(): EndureBuiltPipelines {
+    if (this.built !== undefined) return this.built;
+    const { device } = this.context;
+    const d = this.descriptors();
+    this.built = {
+      buildingOpaque: device.createRenderPipeline(d.buildingOpaque),
+      buildingContact: device.createRenderPipeline(d.buildingContact),
+      buildingShadow: device.createRenderPipeline(d.buildingShadow),
+      kitOpaque: device.createRenderPipeline(d.kitOpaque),
+      kitShadow: device.createRenderPipeline(d.kitShadow),
+      water: device.createRenderPipeline(d.water),
+      weatherPrecip: device.createRenderPipeline(d.weatherPrecip),
+      weatherClouds: device.createRenderPipeline(d.weatherClouds),
+      weatherLightning: device.createRenderPipeline(d.weatherLightning),
+      overlayRoute: device.createRenderPipeline(d.overlayRoute),
+      overlayVolume: device.createRenderPipeline(d.overlayVolume),
+      postSsao: device.createRenderPipeline(d.postSsao),
+      postBloomBlur: device.createRenderPipeline(d.postBloomBlur),
+      postBloomComposite: device.createRenderPipeline(d.postBloomComposite),
+    };
+    return this.built;
+  }
+
+  private descriptors(): Record<keyof EndureBuiltPipelines, GPURenderPipelineDescriptor> {
+    const { device, colorFormat, depthStencilFormat, sampleCount } = this.context;
+    const multisample: GPUMultisampleState = { count: sampleCount };
+    const noCull: GPUPrimitiveState = { topology: "triangle-list", cullMode: "none" };
+
+    const buildingsMod = device.createShaderModule({ label: "endure buildings", code: `${commonSource}\n${buildingsSource}` });
+    const kitsMod = device.createShaderModule({ label: "endure kits", code: `${commonSource}\n${kitsSource}` });
+    const waterMod = device.createShaderModule({ label: "endure water", code: `${commonSource}\n${waterSource}` });
+    const weatherMod = device.createShaderModule({ label: "endure weather", code: `${commonSource}\n${weatherSource}` });
+    const overlaysMod = device.createShaderModule({ label: "endure overlays", code: `${commonSource}\n${overlaysSource}` });
+    const postMod = device.createShaderModule({ label: "endure post", code: `${commonSource}\n${postSource}` });
+
+    const buildingLayout = device.createPipelineLayout({ bindGroupLayouts: [this.buildingFrameLayout, this.buildingTileLayout] });
+    const kitLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitInstanceLayout, this.kitTextureLayout] });
+    const kitShadowLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitInstanceLayout] });
+    const waterLayout = device.createPipelineLayout({ bindGroupLayouts: [this.waterFrameLayout, this.waterTileLayout] });
+    const weatherLayout = device.createPipelineLayout({ bindGroupLayouts: [this.weatherFrameLayout] });
+    const overlayLayout = device.createPipelineLayout({ bindGroupLayouts: [this.overlayFrameLayout] });
+    const postSsaoPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [this.postSsaoLayout] });
+    const postBloomPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [this.postBloomLayout] });
+
+    return {
+      buildingOpaque: {
+        label: "endure building opaque",
+        layout: buildingLayout,
+        vertex: { module: buildingsMod, entryPoint: "vs_main", buffers: [buildingVertexLayout] },
+        fragment: { module: buildingsMod, entryPoint: "fs_main", targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: surfaceMaskDepthStencil(depthStencilFormat),
+        multisample,
+      },
+      buildingContact: {
+        label: "endure building contact AO",
+        layout: buildingLayout,
+        vertex: { module: buildingsMod, entryPoint: "vs_contact", buffers: [buildingVertexLayout] },
+        fragment: { module: buildingsMod, entryPoint: "fs_contact", targets: [{ format: colorFormat, blend: alphaBlend }] },
+        primitive: noCull,
+        depthStencil: depthReadOnly(depthStencilFormat),
+        multisample,
+      },
+      buildingShadow: {
+        label: "endure building shadow",
+        layout: buildingLayout,
+        vertex: { module: buildingsMod, entryPoint: "vs_shadow", buffers: [buildingShadowVertexLayout] },
+        primitive: noCull,
+        depthStencil: shadowDepthStencil,
+      },
+      kitOpaque: {
+        label: "endure kit opaque",
+        layout: kitLayout,
+        vertex: { module: kitsMod, entryPoint: "vs_main", buffers: [kitVertexLayout] },
+        fragment: { module: kitsMod, entryPoint: "fs_main", targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: surfaceMaskDepthStencil(depthStencilFormat),
+        multisample,
+      },
+      kitShadow: {
+        label: "endure kit shadow",
+        layout: kitShadowLayout,
+        vertex: { module: kitsMod, entryPoint: "vs_shadow", buffers: [kitShadowVertexLayout] },
+        primitive: noCull,
+        depthStencil: shadowDepthStencil,
+      },
+      water: {
+        label: "endure water",
+        layout: waterLayout,
+        vertex: { module: waterMod, entryPoint: "vs_main", buffers: [waterVertexLayout] },
+        fragment: { module: waterMod, entryPoint: "fs_main", targets: [{ format: colorFormat, blend: alphaBlend }] },
+        primitive: noCull,
+        depthStencil: depthReadOnly(depthStencilFormat),
+        multisample,
+      },
+      weatherPrecip: {
+        label: "endure weather precip",
+        layout: weatherLayout,
+        vertex: { module: weatherMod, entryPoint: "vs_precip" },
+        fragment: { module: weatherMod, entryPoint: "fs_precip", targets: [{ format: colorFormat, blend: alphaBlend }] },
+        primitive: noCull,
+        depthStencil: depthReadOnly(depthStencilFormat),
+        multisample,
+      },
+      weatherClouds: {
+        label: "endure weather clouds",
+        layout: weatherLayout,
+        vertex: { module: weatherMod, entryPoint: "vs_clouds", buffers: [cloudVertexLayout] },
+        fragment: { module: weatherMod, entryPoint: "fs_clouds", targets: [{ format: colorFormat, blend: alphaBlend }] },
+        primitive: noCull,
+        depthStencil: depthReadOnly(depthStencilFormat),
+        multisample,
+      },
+      weatherLightning: {
+        label: "endure weather lightning",
+        layout: weatherLayout,
+        vertex: { module: weatherMod, entryPoint: "vs_lightning", buffers: [lightningVertexLayout] },
+        fragment: { module: weatherMod, entryPoint: "fs_lightning", targets: [{ format: colorFormat, blend: additiveBlend }] },
+        primitive: noCull,
+        depthStencil: depthReadOnly(depthStencilFormat),
+        multisample,
+      },
+      overlayRoute: {
+        label: "endure overlay route",
+        layout: overlayLayout,
+        vertex: { module: overlaysMod, entryPoint: "vs_route", buffers: [routeVertexLayout] },
+        fragment: { module: overlaysMod, entryPoint: "fs_route", targets: [{ format: colorFormat, blend: alphaBlend }] },
+        primitive: noCull,
+        depthStencil: depthReadOnly(depthStencilFormat),
+        multisample,
+      },
+      overlayVolume: {
+        label: "endure overlay volume",
+        layout: overlayLayout,
+        vertex: { module: overlaysMod, entryPoint: "vs_volume", buffers: [volumeVertexLayout] },
+        fragment: { module: overlaysMod, entryPoint: "fs_volume", targets: [{ format: colorFormat, blend: alphaBlend }] },
+        primitive: noCull,
+        depthStencil: depthReadOnly(depthStencilFormat),
+        multisample,
+      },
+      postSsao: {
+        label: "endure post ssao",
+        layout: postSsaoPipeLayout,
+        vertex: { module: postMod, entryPoint: "vs_fullscreen" },
+        fragment: { module: postMod, entryPoint: "fs_ssao", targets: [{ format: colorFormat, blend: multiplyBlend }] },
+        primitive: { topology: "triangle-list" },
+      },
+      postBloomBlur: {
+        label: "endure post bloom blur",
+        layout: postBloomPipeLayout,
+        vertex: { module: postMod, entryPoint: "vs_fullscreen" },
+        fragment: { module: postMod, entryPoint: "fs_bloom_blur", targets: [{ format: "rgba8unorm" }] },
+        primitive: { topology: "triangle-list" },
+      },
+      postBloomComposite: {
+        label: "endure post bloom composite",
+        layout: postBloomPipeLayout,
+        vertex: { module: postMod, entryPoint: "vs_fullscreen" },
+        fragment: { module: postMod, entryPoint: "fs_bloom_composite", targets: [{ format: colorFormat }] },
+        primitive: { topology: "triangle-list" },
+      },
+    };
+  }
+}

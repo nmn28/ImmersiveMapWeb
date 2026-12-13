@@ -24,8 +24,17 @@ export interface SceneModelPathAnimationOptions {
 /** The orientation values to change. The ones left out keep their current value. */
 export interface SceneModelOrientation {
   readonly headingDegrees?: number;
+  /** Alias for `headingDegrees` (clockwise from north, in degrees). */
+  readonly bearingDegrees?: number;
   readonly pitchDegrees?: number;
   readonly rollDegrees?: number;
+}
+
+/** Full pose update (position + orientation + scale) for real-time props and avatars. */
+export interface SceneModelPose extends SceneModelOrientation {
+  readonly coordinate?: GeoCoordinate;
+  readonly altitudeMeters?: number;
+  readonly scale?: number;
 }
 
 /** The default seconds of an orientation, scale or altitude change. */
@@ -55,6 +64,7 @@ export class ImmersiveMapSceneModelsController {
   private readonly transformAnimationDurationsById = new Map<number, number>();
   private pathAnimationsById = new Map<number, SceneModelPathAnimationRequest>();
   private readonly cancelledPathAnimationIds = new Set<number>();
+  private readonly instantPositionIds = new Set<number>();
   private readonly pathAnimationCompletionsById = new Map<number, { generation: number; completion: SceneModelPathAnimationCompletion }>();
   /**
    * The descriptor a model had before `animate` moved it to the path's end,
@@ -92,6 +102,7 @@ export class ImmersiveMapSceneModelsController {
     }
     for (const id of [...this.pathAnimationsById.keys()]) if (!newIds.has(id)) this.pathAnimationsById.delete(id);
     for (const id of [...this.cancelledPathAnimationIds]) if (!newIds.has(id)) this.cancelledPathAnimationIds.delete(id);
+    for (const id of [...this.instantPositionIds]) if (!newIds.has(id)) this.instantPositionIds.delete(id);
     for (const id of [...this.descriptorsBeforePathAnimationById.keys()]) if (!newIds.has(id)) this.descriptorsBeforePathAnimationById.delete(id);
     for (const key of [...this.jointMatricesById.keys()]) {
       if (typeof key === "number" && !newIds.has(key)) this.jointMatricesById.delete(key);
@@ -127,13 +138,44 @@ export class ImmersiveMapSceneModelsController {
    * seconds.
    */
   setOrientation(id: number, orientation: SceneModelOrientation, duration = defaultTransformDuration): void {
+    const heading = orientation.headingDegrees ?? orientation.bearingDegrees;
     this.mutateTransform(id, duration, (model) =>
       ImmersiveMapSceneModel.with(model, {
-        headingDegrees: orientation.headingDegrees ?? model.headingDegrees,
+        headingDegrees: heading ?? model.headingDegrees,
         pitchDegrees: orientation.pitchDegrees ?? model.pitchDegrees,
         rollDegrees: orientation.rollDegrees ?? model.rollDegrees,
       }),
     );
+  }
+
+  /**
+   * Atomically updates a model's position, altitude, heading/bearing, pitch,
+   * roll, and/or scale (static or skinned GLB). Defaults to `duration = 0`
+   * (instant snap without glide) for per-frame props such as bikes, surfboards,
+   * kayaks, and avatars.
+   */
+  setPose(id: number, pose: SceneModelPose, duration = 0): void {
+    const model = this.modelsById.get(id);
+    if (model === undefined) return;
+    const heading = pose.headingDegrees ?? pose.bearingDegrees;
+    const clampedDuration = Math.max(0, duration);
+    this.modelsById.set(
+      id,
+      ImmersiveMapSceneModel.with(model, {
+        coordinate: pose.coordinate === undefined ? model.coordinate : { latitude: pose.coordinate.latitude, longitude: pose.coordinate.longitude },
+        altitudeMeters: pose.altitudeMeters ?? model.altitudeMeters,
+        headingDegrees: heading ?? model.headingDegrees,
+        pitchDegrees: pose.pitchDegrees ?? model.pitchDegrees,
+        rollDegrees: pose.rollDegrees ?? model.rollDegrees,
+        scale: pose.scale ?? model.scale,
+      }),
+    );
+    this.transformAnimationDurationsById.set(id, clampedDuration);
+    if (clampedDuration === 0 && pose.coordinate !== undefined) {
+      this.instantPositionIds.add(id);
+    }
+    this.markChanged();
+    this.notifyChanged();
   }
 
   setScale(id: number, scale: number, duration = defaultTransformDuration): void {
@@ -259,6 +301,7 @@ export class ImmersiveMapSceneModelsController {
       this.transformAnimationDurationsById.delete(id);
       this.pathAnimationsById.delete(id);
       this.cancelledPathAnimationIds.delete(id);
+      this.instantPositionIds.delete(id);
       this.descriptorsBeforePathAnimationById.delete(id);
       this.jointMatricesById.delete(id);
       const completion = this.takeCompletion(id);
@@ -276,6 +319,7 @@ export class ImmersiveMapSceneModelsController {
     this.transformAnimationDurationsById.clear();
     this.pathAnimationsById.clear();
     this.cancelledPathAnimationIds.clear();
+    this.instantPositionIds.clear();
     this.descriptorsBeforePathAnimationById.clear();
     this.jointMatricesById.clear();
     const droppedCompletions = [...this.pathAnimationCompletionsById.values()].map((entry) => entry.completion);
@@ -305,6 +349,7 @@ export class ImmersiveMapSceneModelsController {
       transformAnimationDurationsById: new Map(this.transformAnimationDurationsById),
       pathAnimationsById: this.pathAnimationsById,
       cancelledPathAnimationIds: [...this.cancelledPathAnimationIds],
+      ...(this.instantPositionIds.size > 0 ? { instantPositionIds: new Set(this.instantPositionIds) } : {}),
       removedIds: [...this.removedIds],
       version: this.version,
     };
@@ -312,6 +357,7 @@ export class ImmersiveMapSceneModelsController {
     this.transformAnimationDurationsById.clear();
     this.pathAnimationsById = new Map();
     this.cancelledPathAnimationIds.clear();
+    this.instantPositionIds.clear();
     // Handed to the renderer: from here a cancellation has to be answered
     // with where the flight actually stopped, not with the old descriptor.
     this.descriptorsBeforePathAnimationById.clear();

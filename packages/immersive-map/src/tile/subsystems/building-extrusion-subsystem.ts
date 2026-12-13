@@ -98,6 +98,8 @@ export class BuildingExtrusionSubsystem implements RenderSubsystem {
     heightScale: number;
     lifts: GPUBindGroup | undefined;
     liftsKey: BuildingLifts | undefined;
+    /** The quarters drawn after stripping tiles/quarters covered by procedural buildings. */
+    quarters: number;
     /** What it casts as: the placement and its rise step (`riseShadowSteps`). */
     caster: ShadowCasterKeyPlacement;
     /** What its buildings draw from, the ones the models stand in for left out. */
@@ -193,8 +195,8 @@ export class BuildingExtrusionSubsystem implements RenderSubsystem {
       return;
     }
     const withBuildings = (placements as readonly PlaceTile<FlatResidentTile & BuildingAnchorTile>[]).filter((p) => standingGeometry(p.resident.gpu).extruded !== undefined && !waits(p));
-    // The buildings the frame's models stand in for, left out of the tiles that hold them.
-    this.hidden.update(this.models?.state.replacedBuildings ?? noneReplaced);
+    // The buildings the frame's models stand in for (plus app-hidden OSM ids), left out of the tiles that hold them.
+    this.hidden.update(models?.replacedBuildingsWithAppHidden() ?? noneReplaced);
     // Each placement's lifts over the relief, made once a terrain.
     const lifts = this.reliefLifts.update(withBuildings, relief);
     if (relief?.isActive === true) {
@@ -205,6 +207,8 @@ export class BuildingExtrusionSubsystem implements RenderSubsystem {
       this.liftSignature = relief.version * 1e-3 + relief.datumMetres * 1e-6 + relief.strength * 1e-2;
     }
     withBuildings.forEach((placement, index) => {
+      const effectiveQuarters = models === undefined ? placement.quarters : models.uncoveredBuildingQuarters(placement.resident.tile, placement.quarters);
+      if (effectiveQuarters === 0) return;
       const geometry = standingGeometry(placement.resident.gpu).extruded!;
       const scale = this.rise.heightScale(placement.placeIn, timeSeconds);
       // Kept off zero while the tile draws: the roofs' normals come out of
@@ -217,9 +221,9 @@ export class BuildingExtrusionSubsystem implements RenderSubsystem {
       const indices = this.hidden.indices(placement.resident, this.hiddenTile(placement.resident, geometry));
       // A tile with buildings left out casts as another caster: its shadows change with them.
       const resident = indices.kind === "whole" ? placement.resident : indices.kind === "working" ? indices.buffer : hiddenWhole;
-      const caster = { resident, placeIn: placement.placeIn, quarters: placement.quarters, riseStep };
-      this.drawn.push({ placement, geometry, heightScale, lifts: tileLifts === undefined ? undefined : this.liftsOnGpu(tileLifts), liftsKey: tileLifts, caster, indices });
-      this.coverage.add(placement.placeIn.tile, placement.quarters, scale);
+      const caster = { resident, placeIn: placement.placeIn, quarters: effectiveQuarters, riseStep };
+      this.drawn.push({ placement, geometry, heightScale, lifts: tileLifts === undefined ? undefined : this.liftsOnGpu(tileLifts), liftsKey: tileLifts, quarters: effectiveQuarters, caster, indices });
+      this.coverage.add(placement.placeIn.tile, effectiveQuarters, scale);
       this.signature += heightScale;
     });
   }
@@ -317,12 +321,12 @@ export class BuildingExtrusionSubsystem implements RenderSubsystem {
     const { projectionView } = this.state();
     const ceiling = standingCeiling(flatRenderState.renderMapSize);
     let selectedRelief: boolean | undefined;
-    this.drawn.forEach(({ placement, geometry, lifts, indices }, i) => {
+    this.drawn.forEach(({ placement, geometry, lifts, quarters: effectiveQuarters, indices }, i) => {
       if (indices.kind === "none") return;
       const tile = placement.resident.tile;
       const [ox, oy, size] = ImmersiveMapProjection.flatTileOriginAndSize(tile.x, tile.y, tile.z, placement.placeIn.worldWrap, flatRenderState.pan, flatRenderState.renderMapSize);
       // On the relief the buildings stand on the terrain, so their ceiling is the frame's highest ground too.
-      const quarters = lifts === undefined ? visibleQuarters(projectionView, ox, oy, size, ceiling, placement.quarters, geometry.quarterIndexStarts.length === 5) : placement.quarters;
+      const quarters = lifts === undefined ? visibleQuarters(projectionView, ox, oy, size, ceiling, effectiveQuarters, geometry.quarterIndexStarts.length === 5) : effectiveQuarters;
       if (quarters === 0) return;
       // The relief variant with the tile's lifts for a tile whose terrain is in, the plain one for the rest.
       if ((lifts !== undefined) !== selectedRelief) {
@@ -357,7 +361,7 @@ export class BuildingExtrusionSubsystem implements RenderSubsystem {
     const added = region === undefined ? plan?.added : undefined;
     const cullingProjectionView = region?.cullingProjectionView ?? lightProjectionView;
     const hole = plan?.hole;
-    for (const { placement, geometry, heightScale, lifts, caster, indices } of this.drawn) {
+    for (const { placement, geometry, heightScale, lifts, quarters: effectiveQuarters, caster, indices } of this.drawn) {
       if (indices.kind === "none") continue;
       if (added !== undefined && !added.has(ShadowMapReuseController.casterKey(caster))) continue;
       // A caster whose box lies outside the window's square in the light's
@@ -365,7 +369,7 @@ export class BuildingExtrusionSubsystem implements RenderSubsystem {
       const tile = placement.resident.tile;
       const [ox, oy, size] = ImmersiveMapProjection.flatTileOriginAndSize(tile.x, tile.y, tile.z, placement.placeIn.worldWrap, flatRenderState.pan, flatRenderState.renderMapSize);
       const byQuarters = geometry.quarterIndexStarts.length === 5;
-      let quarters = lifts === undefined ? visibleQuarters(cullingProjectionView, ox, oy, size, ceiling, placement.quarters, byQuarters) : placement.quarters;
+      let quarters = lifts === undefined ? visibleQuarters(cullingProjectionView, ox, oy, size, ceiling, effectiveQuarters, byQuarters) : effectiveQuarters;
       // The hole holds the longest shadow on the plane: a building lifted
       // by the relief may throw farther, down a slope, and always casts.
       if (hole !== undefined && lifts === undefined) quarters = quartersOutsideDisc(ox, oy, size, quarters, byQuarters, hole.x, hole.y, hole.radius);

@@ -1,0 +1,354 @@
+// Copyright (c) 2025-2026 Endure / ImmersiveMapWeb.
+// SPDX-License-Identifier: MIT
+
+import { describe, expect, test } from "vitest";
+import { planSettingsApplication } from "../configuration/settings-application-planner.ts";
+import { ReplacedBuildings, SceneModelFrameState } from "../render/core/scene-model-frame-state.ts";
+import { ImmersiveMapSceneModel } from "../scene-models/immersive-map-scene-model.ts";
+import { ImmersiveMapSceneModelsController } from "../scene-models/immersive-map-scene-models-controller.ts";
+import { SceneModelPresentationStateStore } from "../scene-models/presentation/scene-model-presentation-state-store.ts";
+import { daySettings } from "../testing/day-settings.ts";
+import { RenderLoopDriver } from "../ui/render-loop-pacing.ts";
+import { ImmersiveMapEndureController } from "./endure-controller.ts";
+import {
+  buildCloudDomeMesh,
+  buildDrapedRouteMesh,
+  buildLightningBoltVertices,
+  buildOverlayVolumesMesh,
+  computeVertexAabb,
+  ENDURE_DEFAULT_CULL_DISTANCE_METERS,
+  flatWorldToGeo,
+  geoToFlatWorld,
+  rayIntersectAabb,
+  rayIntersectSphere,
+  rayIntersectTriangle,
+  resolveInstanceMaxDistance,
+  writeEndureInstanceRecord,
+} from "./endure-math.ts";
+import {
+  applyEndureEnvironmentToSettings,
+  defaultEndureEnvironment,
+  ENDURE_ENVIRONMENT_UNIFORM_BYTES,
+  mergeEndureEnvironment,
+  sunDirectionFromAngles,
+  writeEndureEnvironmentUniform,
+} from "./endure-uniform.ts";
+
+describe("EndureEnvironmentUniform", () => {
+  test("packs 160 bytes matching endure-common.wgsl layout", () => {
+    expect(ENDURE_ENVIRONMENT_UNIFORM_BYTES).toBe(160);
+    const buf = new Float32Array(ENDURE_ENVIRONMENT_UNIFORM_BYTES / 4);
+    const env = mergeEndureEnvironment(defaultEndureEnvironment, {
+      sunAzimuthDeg: 180,
+      sunAltitudeDeg: 45,
+      sunColor: [1, 0.8, 0.6],
+      sunIntensity: 1.5,
+      ambientColor: [0.2, 0.3, 0.4],
+      ambientIntensity: 0.5,
+      night: 0.25,
+      dusk: 0.5,
+      localHour: 19.5,
+      fogColor: [0.5, 0.6, 0.7],
+      fogNearMeters: 250,
+      fogFarMeters: 2400,
+      snowDepth: 0.4,
+      wetness: 0.75,
+      bloomStrength: 0.35,
+      ssaoStrength: 0.6,
+      lightningFlash: 0.2,
+      avatarCutout: { screenX: 400, screenY: 300, ndcDepth: 0.5, radiusPx: 48 },
+      iceCover: 0.8,
+      riverIceCover: 0.4,
+      seaIceCover: 0.1,
+      iceThickness: 0.35,
+      windSpeed: 10,
+      windDirectionDeg: 90,
+      swellHeight: 1.8,
+      rainIntensity: 0.65,
+      cloudCover: 0.7,
+    });
+    writeEndureEnvironmentUniform(buf, env, {
+      timeSec: 42.5,
+      highlightSeed: 1234,
+      lightningFlashOverride: 0.9,
+      cameraDistScale: 12.5,
+      viewportAspect: 16 / 9,
+    });
+
+    const expectedSun = sunDirectionFromAngles(180, 45);
+    expect(buf[0]).toBeCloseTo(expectedSun[0], 5);
+    expect(buf[1]).toBeCloseTo(expectedSun[1], 5);
+    expect(buf[2]).toBeCloseTo(expectedSun[2], 5);
+    expect(buf[3]).toBeCloseTo(0.25, 5);
+    expect(buf[4]).toBeCloseTo(1.5, 5);
+    expect(buf[5]).toBeCloseTo(1.2, 5);
+    expect(buf[6]).toBeCloseTo(0.9, 5);
+    expect(buf[7]).toBeCloseTo(0.5, 5);
+    expect(buf[8]).toBeCloseTo(0.1, 5);
+    expect(buf[11]).toBeCloseTo(19.5, 5);
+    expect(buf[15]).toBeCloseTo(250, 5);
+    expect(buf[16]).toBeCloseTo(2400, 5);
+    expect(buf[17]).toBeCloseTo(0.4, 5);
+    expect(buf[18]).toBeCloseTo(0.75, 5);
+    expect(buf[19]).toBeCloseTo(42.5, 5);
+    expect(buf[20]).toBeCloseTo(0.35, 5);
+    expect(buf[21]).toBeCloseTo(0.6, 5);
+    expect(buf[22]).toBeCloseTo(0.9, 5);
+    expect(buf[23]).toBeCloseTo(1234, 5);
+    expect(buf[24]).toBeCloseTo(400, 5);
+    expect(buf[27]).toBeCloseTo(48, 5);
+    expect(buf[28]).toBeCloseTo(0.8, 5);
+    expect(buf[32]).toBeCloseTo(10, 5);
+    expect(buf[35]).toBeCloseTo(0.7, 5);
+    expect(buf[36]).toBeCloseTo(10, 4);
+    expect(buf[37]).toBeCloseTo(0, 4);
+    expect(buf[38]).toBeCloseTo(12.5, 5);
+    expect(buf[39]).toBeCloseTo(16 / 9, 5);
+  });
+
+  test("syncing Endure environment into ImmersiveMapSettings is strictly liveApply", () => {
+    const env = mergeEndureEnvironment(defaultEndureEnvironment, {
+      sunAzimuthDeg: 240,
+      sunAltitudeDeg: 20,
+      dusk: 0.8,
+      night: 0.2,
+      fogColor: [0.85, 0.55, 0.35],
+    });
+    const updated = applyEndureEnvironmentToSettings(daySettings, env);
+    const plan = planSettingsApplication(daySettings, updated);
+    expect(plan.requiresRendererRecreation).toBe(false);
+    expect([...plan.actions]).toEqual(["liveApply"]);
+  });
+});
+
+describe("No Double Buildings", () => {
+  test("ReplacedBuildings merges global appHiddenOsmIds across all zooms", () => {
+    const base = new ReplacedBuildings({ 15: [10, 20] });
+    const withApp = base.withGlobalHiddenIds(new Set<bigint | number>([99n, 100]));
+    expect(withApp.isEmpty).toBe(false);
+    expect([...withApp.ids(14)].sort((a, b) => a - b)).toEqual([99, 100]);
+    expect([...withApp.ids(15)].sort((a, b) => a - b)).toEqual([10, 20, 99, 100]);
+    expect(withApp.equals(base)).toBe(false);
+    expect(withApp.equals(base.withGlobalHiddenIds(new Set([99, 100])))).toBe(true);
+  });
+
+  test("SceneModelFrameState strips proceduralCoveredTiles atomically per tile and per quarter", () => {
+    const state = new SceneModelFrameState();
+    state.proceduralCoveredTiles = new Set(["15/100/200", "15/101/200"]);
+    // Exact z15 match -> hidden completely
+    expect(state.uncoveredBuildingQuarters({ z: 15, x: 100, y: 200 }, 0b1111)).toBe(0);
+    // z14 parent has NW (bit 0 -> 100,200) and NE (bit 1 -> 101,200) covered; SW (bit 2) and SE (bit 3) stay!
+    expect(state.uncoveredBuildingQuarters({ z: 14, x: 50, y: 100 }, 0b1111)).toBe(0b1100);
+    // z16 child under covered z15 ancestor -> hidden completely
+    expect(state.uncoveredBuildingQuarters({ z: 16, x: 200, y: 400 }, 0b1111)).toBe(0);
+    // Uncovered tile stays intact
+    expect(state.uncoveredBuildingQuarters({ z: 14, x: 51, y: 100 }, 0b1111)).toBe(0b1111);
+
+    // Persistent across per-frame reset()
+    state.appHiddenOsmIds = new Set([42n]);
+    state.replacedBuildings = new ReplacedBuildings({ 14: [7], 15: [3, 7] });
+    expect(state.modelArchiveReplacedOsmIds()).toEqual([3, 7]);
+    state.reset();
+    expect(state.proceduralCoveredTiles.size).toBe(2);
+    expect(state.appHiddenOsmIds.size).toBe(1);
+    expect(state.modelArchiveReplacedOsmIds()).toEqual([]);
+  });
+});
+
+describe("Endure math, meshes, culling, and picking", () => {
+  test("geoToFlatWorld and flatWorldToGeo round-trip accurately", () => {
+    const pan: [number, number] = [0.123, -0.456];
+    const mapSize = 1024;
+    const { x, y } = geoToFlatWorld(-122.4194, 37.7749, pan, mapSize);
+    const back = flatWorldToGeo(x, y, pan, mapSize);
+    expect(back.lng).toBeCloseTo(-122.4194, 6);
+    expect(back.lat).toBeCloseTo(37.7749, 6);
+  });
+
+  test("instance distance culling defaults and mirrored negative-scale flag", () => {
+    expect(ENDURE_DEFAULT_CULL_DISTANCE_METERS.prop).toBe(450);
+    expect(ENDURE_DEFAULT_CULL_DISTANCE_METERS.tree).toBe(600);
+    expect(ENDURE_DEFAULT_CULL_DISTANCE_METERS.landmark).toBe(4500);
+    expect(resolveInstanceMaxDistance({ lng: 0, lat: 0, category: "prop" })).toBe(450);
+    expect(resolveInstanceMaxDistance({ lng: 0, lat: 0, category: "tree" })).toBe(600);
+    expect(resolveInstanceMaxDistance({ lng: 0, lat: 0, landmark: true })).toBe(4500);
+
+    const out = new Float32Array(20);
+    writeEndureInstanceRecord(out, 0, 10, 20, 30, 0.5, {
+      lng: 0,
+      lat: 0,
+      scale: [-1, 1, 1],
+      nightLit: true,
+      windEnabled: true,
+      tint: [0.8, 0.9, 1.0],
+    });
+    expect(out[12]).toBeCloseTo(10, 5);
+    expect(out[13]).toBeCloseTo(20, 5);
+    expect(out[14]).toBeCloseTo(30, 5);
+    // bit 0 (nightLit=1) | bit 2 (mirrored=4) | bit 4 (windEnabled=16) = 21
+    expect(out[19]).toBe(21);
+  });
+
+  test("draped route, overlay volumes, cloud dome, lightning, and ray intersection math", () => {
+    const project = (lng: number, lat: number, alt: number): readonly [number, number, number, number] => [lng * 100, lat * 100, alt, 1];
+    const route = buildDrapedRouteMesh(
+      {
+        id: "r1",
+        widthMeters: 6,
+        points: [
+          { lng: 0, lat: 0 },
+          { lng: 1, lat: 0 },
+          { lng: 1, lat: 1 },
+        ],
+      },
+      project,
+    );
+    expect(route.vertices.length).toBe(3 * 2 * 9);
+    expect(route.indices.length).toBe(2 * 6);
+
+    const volumes = buildOverlayVolumesMesh(
+      [
+        { id: "fire", kind: "wildfireHotspot", lng: 0, lat: 0, radiusMeters: 25, heightMeters: 120, color: [1, 0.3, 0.1, 0.8] },
+        {
+          id: "perim",
+          kind: "firePerimeter",
+          ring: [
+            [0, 0],
+            [0.01, 0],
+            [0.01, 0.01],
+            [0, 0],
+          ],
+          heightMeters: 200,
+          color: [1, 0.2, 0.05, 0.6],
+        },
+      ],
+      project,
+    );
+    expect(volumes.vertices.length).toBeGreaterThan(0);
+    expect(volumes.indices.length).toBeGreaterThan(0);
+
+    const dome = buildCloudDomeMesh(8, 16);
+    expect(dome.vertices.length).toBe(9 * 17 * 3);
+    expect(dome.indices.length).toBe(8 * 16 * 6);
+
+    const bolts = buildLightningBoltVertices([{ segments: [{ from: [0, 0, 500], to: [0, 0, 0], intensity: 1 }] }], [1, 0, 0], project);
+    expect(bolts.length).toBe(6 * 4);
+
+    const aabb = computeVertexAabb(new Float32Array([-2, -3, 0, 4, 5, 10]), 3);
+    expect(aabb.minX).toBe(-2);
+    expect(aabb.maxZ).toBe(10);
+    expect(rayIntersectAabb(0, 0, 20, 0, 0, -1, -2, -3, 0, 4, 5, 10)).toBeCloseTo(10, 5);
+    expect(rayIntersectSphere(0, 0, 10, 0, 0, -1, 0, 0, 0, 2)).toBeCloseTo(8, 5);
+    expect(rayIntersectTriangle(0.25, 0.25, 5, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0, 1, 0)).toBeCloseTo(5, 5);
+  });
+});
+
+describe("ImmersiveMapEndureController & RenderLoopDriver", () => {
+  test("continuous rendering activates for weather/water/explicit and drops to idle (0 FPS) when cleared", () => {
+    const ctrl = new ImmersiveMapEndureController();
+    const continuousHistory: boolean[] = [];
+    const replacedHistory: (readonly number[])[] = [];
+    ctrl.onReplacedBuildingIdsChanged((ids) => replacedHistory.push([...ids]));
+
+    ctrl.attachHost({
+      requestFrame: () => undefined,
+      syncEngineEnvironment: () => undefined,
+      syncHiddenBuildings: () => undefined,
+      syncContinuousRendering: (active) => continuousHistory.push(active),
+      pick: () => null,
+      getGpuBytes: () => 4096,
+      onBeforeFrame: () => () => undefined,
+    });
+
+    expect(ctrl.needsContinuousRendering).toBe(false);
+    expect(ctrl.getGpuBytes()).toBe(4096);
+
+    ctrl.setWeather({ species: "rain", intensity: 0.7 });
+    expect(ctrl.needsContinuousRendering).toBe(true);
+    ctrl.setWeather({ species: "none", intensity: 0, cloudCover: 0 });
+    expect(ctrl.needsContinuousRendering).toBe(false);
+
+    ctrl.setDynamicWaterMesh("ocean", 37.7, -122.4, new Float32Array(30), new Uint32Array([0, 1, 2]));
+    expect(ctrl.needsContinuousRendering).toBe(true);
+    ctrl.setDynamicWaterMesh("ocean", 37.7, -122.4, new Float32Array(0), new Uint32Array(0));
+    expect(ctrl.needsContinuousRendering).toBe(false);
+
+    ctrl.setContinuousRendering(true);
+    expect(ctrl.needsContinuousRendering).toBe(true);
+    ctrl.setContinuousRendering(false);
+    expect(ctrl.needsContinuousRendering).toBe(false);
+    expect(continuousHistory.at(-1)).toBe(false);
+
+    ctrl.publishModelArchiveReplacedOsmIds([101, 202]);
+    ctrl.publishModelArchiveReplacedOsmIds([101, 202]);
+    expect(replacedHistory).toEqual([[101, 202]]);
+    expect(ctrl.getModelArchiveReplacedOsmIds()).toEqual([101, 202]);
+  });
+
+  test("RenderLoopDriver onBeforeFrame and setContinuousRendering run and stop cleanly", () => {
+    const callbacks: ((t: number) => void)[] = [];
+    const ticks: [number, number][] = [];
+    let now = 0;
+    const driver = new RenderLoopDriver({
+      configuration: daySettings.data.renderLoop,
+      renderFrame: () => true,
+      scheduler: {
+        requestAnimationFrame: (cb) => callbacks.push(cb),
+        cancelAnimationFrame: () => undefined,
+      },
+      now: () => now,
+    });
+    const unsub = driver.onBeforeFrame((dt, t) => ticks.push([dt, t]));
+    driver.setContinuousRendering(true);
+    for (let i = 0; i < 3; i++) {
+      now += 1 / 60;
+      const due = callbacks.splice(0);
+      for (const cb of due) cb(now * 1000);
+    }
+    expect(ticks.length).toBe(3);
+    expect(ticks[0]![0]).toBe(0);
+    expect(ticks[1]![0]).toBeCloseTo(1 / 60, 5);
+    driver.setContinuousRendering(false);
+    now += 1 / 60;
+    for (const cb of callbacks.splice(0)) cb(now * 1000);
+    expect(driver.isRunning).toBe(false);
+    unsub();
+  });
+});
+
+describe("SceneModelsController pitch/roll/bearing & setPose", () => {
+  test("supports arbitrary bearingDegrees, pitchDegrees, rollDegrees and instant setPose snap", () => {
+    const ctrl = new ImmersiveMapSceneModelsController();
+    ctrl.add(
+      ImmersiveMapSceneModel.make({
+        id: 7,
+        source: "bike.glb",
+        coordinate: { latitude: 37.77, longitude: -122.41 },
+        bearingDegrees: 45,
+        pitchDegrees: 12,
+        rollDegrees: -18,
+      }),
+    );
+    expect(ctrl.model(7)?.headingDegrees).toBe(45);
+    expect(ctrl.model(7)?.pitchDegrees).toBe(12);
+    expect(ctrl.model(7)?.rollDegrees).toBe(-18);
+
+    const store = new SceneModelPresentationStateStore();
+    store.apply(ctrl.consumeSnapshot()!, 0);
+
+    ctrl.setPose(7, {
+      coordinate: { latitude: 37.78, longitude: -122.42 },
+      altitudeMeters: 5,
+      bearingDegrees: 90,
+      pitchDegrees: -15,
+      rollDegrees: 25,
+    });
+    const snap = ctrl.consumeSnapshot()!;
+    store.apply(snap, 1);
+    const presented = store.presentedEntries(1)[0]!;
+    expect(presented.coordinate.latitude).toBeCloseTo(37.78, 6);
+    expect(presented.coordinate.longitude).toBeCloseTo(-122.42, 6);
+    expect(presented.altitudeMeters).toBe(5);
+    expect(store.hasActiveAnimations).toBe(false);
+  });
+});

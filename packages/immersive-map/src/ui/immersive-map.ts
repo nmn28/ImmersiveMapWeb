@@ -130,6 +130,9 @@ import type { DebugFrameReport, DebugLabelBox } from "../render/debug/debug-fram
 import type { LabelDebugBox } from "../labels/subsystems/base-label-prepare.ts";
 import type { TileLoaderStatusObserver } from "../tile/loading/tile-loader.ts";
 import { TileTraceLoaderObserver, type TileTraceRecorder } from "../render/debug/tile-trace-recorder.ts";
+import { ImmersiveMapEndureController, type EndureControllerRuntimeHost } from "../endure/endure-controller.ts";
+import { applyEndureEnvironmentToSettings, type ResolvedEndureEnvironment } from "../endure/endure-uniform.ts";
+import { EndureWorldSubsystem, type EndureWorldFrameInput } from "../endure/endure-world-subsystem.ts";
 
 export interface ImmersiveMapOptions {
   /** The element the map's canvas fills. */
@@ -159,6 +162,8 @@ export interface ImmersiveMapOptions {
   readonly pins?: ImmersiveMapPinsController;
   /** The app's 3D models (glTF, GLB or OBJ at coordinates), a new controller when left out (`ImmersiveMap.sceneModels`). */
   readonly sceneModels?: ImmersiveMapSceneModelsController;
+  /** The app's Endure 3D world controller, a new controller when left out (`ImmersiveMap.endure`). */
+  readonly endure?: ImmersiveMapEndureController;
   /**
    * The on-screen camera panel (rotate and tilt buttons and sliders, the
    * Swift `enableCameraUIControls`), off when left out. Hidden with the
@@ -231,6 +236,8 @@ export interface ImmersiveMapRendererOptions extends ImmersiveMapOptions {
   readonly debugHooks?: ImmersiveMapDebugFrameHooks;
   /** The browser took the GPU device away: the renderer has stopped, for the map to build another (`DeviceRecovery`). */
   readonly onDeviceLost?: (info: { readonly reason: string; readonly message: string }) => void;
+  /** Live sync hook for `map.endure.setEnvironment(...)` so the host keeps `map.settings` in step. */
+  readonly onEndureEnvironmentSync?: (env: ResolvedEndureEnvironment) => void;
 }
 
 type ImmersiveMapBuildOptions = ImmersiveMapRendererOptions & { readonly offscreen?: OffscreenMapRendering };
@@ -415,6 +422,12 @@ export class ImmersiveMapRenderer {
   private pinFrame: PinFrameInput | undefined;
   /** The 3D models: the app's scene models and the model archive's (`ImmersiveMapModelRuntime`). */
   private readonly models: ImmersiveMapModelRuntime;
+  /** The Endure 3D world controller (`map.endure`) and its WebGPU render subsystem. */
+  readonly endure: ImmersiveMapEndureController;
+  private readonly endureWorld: EndureWorldSubsystem;
+  private readonly endureHost: EndureControllerRuntimeHost;
+  /** What the Endure world subsystem reads of the frame being drawn. */
+  private endureFrame: Omit<EndureWorldFrameInput, "shadowFrameState" | "resolvedShadowFrameState"> | undefined;
   /** What the models read of the frame being drawn. */
   private sceneModelFrame: Omit<SceneModelFrameInput, "shadowFrameState"> | undefined;
   private modelTileFrame: Omit<ModelTileFrameInput, "shadowFrameState"> | undefined;
@@ -715,6 +728,13 @@ export class ImmersiveMapRenderer {
     this.globeCaps = new GlobeCapSubsystem(pipelineContextOf(gpu, sampleCount), pipelines, tileState, () => themeBaseColors(this.settings.data.mapStyle.theme));
     this.engine.register(this.globeCaps);
     this.engine.register(new HorizonRenderSubsystem(sceneGpu, sceneState));
+    this.endure = options.endure ?? new ImmersiveMapEndureController();
+    this.endureWorld = new EndureWorldSubsystem(pipelineContextOf(gpu, sampleCount), this.endure, () =>
+      this.endureFrame === undefined
+        ? undefined
+        : { ...this.endureFrame, shadowFrameState: this.shadows.frameState, resolvedShadowFrameState: this.shadows.resolvedFrameState },
+    );
+    this.engine.register(this.endureWorld);
     // The labels: the names painted on the map in the world pass, and the
     // screen labels, decided on the CPU after the buildings' rise (the roofs
     // they stand on) and drawn in the overlay.
@@ -873,6 +893,30 @@ export class ImmersiveMapRenderer {
       this.loop.stop();
       options.onDeviceLost?.({ reason: info.reason ?? "unknown", message: info.message });
     });
+    this.endureHost = {
+      requestFrame: () => {
+        if (!this.destroyed) this.loop.requestFrame("externalStateChanged");
+      },
+      syncEngineEnvironment: (env) => {
+        if (this.destroyed) return;
+        if (options.onEndureEnvironmentSync !== undefined) {
+          options.onEndureEnvironmentSync(env);
+        } else {
+          this.applyLiveSettings(applyEndureEnvironmentToSettings(this.settings, env));
+        }
+      },
+      syncHiddenBuildings: (hiddenIds, coveredTiles) => {
+        this.models.state.appHiddenOsmIds = hiddenIds;
+        this.models.state.proceduralCoveredTiles = coveredTiles;
+      },
+      syncContinuousRendering: (active) => {
+        if (!this.destroyed) this.loop.setContinuousRendering(active);
+      },
+      pick: (screenX, screenY) => this.endureWorld.pick(screenX, screenY),
+      getGpuBytes: () => this.endureWorld.getGpuBytes(),
+      onBeforeFrame: (cb) => this.loop.onBeforeFrame(cb),
+    };
+    this.endure.attachHost(this.endureHost);
     if (options.tourVideoRecorder) this.tourVideoRecorder = options.tourVideoRecorder;
     this.loop.requestFrame();
   }
@@ -1304,7 +1348,9 @@ export class ImmersiveMapRenderer {
    */
   renderOffscreenFrame(time: number): OffscreenFrameReport | undefined {
     this.offscreenReport = undefined;
-    if (this.destroyed || this.offscreen === undefined || !this.drawFrame(time)) return undefined;
+    if (this.destroyed || this.offscreen === undefined) return undefined;
+    this.loop.invokeBeforeFrame(time);
+    if (!this.drawFrame(time)) return undefined;
     return this.offscreenReport;
   }
 
@@ -1377,6 +1423,8 @@ export class ImmersiveMapRenderer {
     this.glyphAtlas?.destroy();
     this.layerRuntime.destroy();
     this.tileGridRuntime.destroy();
+    this.endure.attachHost(null);
+    this.endureWorld.destroy();
     this.models.destroy();
     this.sceneModelTapListeners.clear();
     this.engine.destroy();
@@ -1559,12 +1607,31 @@ export class ImmersiveMapRenderer {
       projectionView: cameraFrame.cameraMatrices.projectionView,
       timeSeconds: now,
     };
+    this.endureFrame = {
+      renderSurfaceMode: presentation.renderSurfaceMode,
+      flatRenderState: presentation.flatRenderState,
+      projectionView: cameraFrame.cameraMatrices.projectionView,
+      view: cameraFrame.cameraMatrices.view,
+      cameraEye: cameraFrame.cameraEye,
+      centerWorldMercator: visibleContent.centerWorldMercator,
+      drawWidth: width,
+      drawHeight: height,
+      cssWidth: this.offscreen === undefined ? (this.canvas.clientWidth || width / pixelsPerPoint) : this.offscreen.width / pixelsPerPoint,
+      cssHeight: this.offscreen === undefined ? (this.canvas.clientHeight || height / pixelsPerPoint) : this.offscreen.height / pixelsPerPoint,
+      timeSeconds: now,
+      tileZoomLevel: visibleContent.tileZoomLevel,
+      relief: reliefFrame,
+      elevation: (lng, lat) => this.elevation(lng, lat),
+      sceneModelsPickData: () => this.models.sceneModels.selectionSnapshot,
+    };
     this.prepareLabelFrame(now, cameraFrame, presentation, placement.placeTilesContext.tilePlacements, visibleContent, pixelsPerPoint);
 
+    const endurePost = this.endureWorld.postProcessSetup(presentation.renderSurfaceMode === "flat");
     const setup: FrameSetup = {
       ...this.frameSetup,
       availability: { ...this.frameSetup.availability, renderSurfaceMode: presentation.renderSurfaceMode },
       clearColor: frameClearColor(transition, settings.presentation, settings.scene.space, themeBaseColors(settings.data.mapStyle.theme).map),
+      ...(endurePost === undefined ? {} : { endurePost }),
       // The road names hide behind the buildings from their zoom on, on the
       // flat map: the overlay tests them against the world's depth.
       keepsSceneDepth:
@@ -1605,17 +1672,21 @@ export class ImmersiveMapRenderer {
       scene: settings.scene,
     });
     this.shadows.prepareTextures(width, height);
-    setup.planShadowPasses = () =>
-      this.shadows.plan({
+    setup.planShadowPasses = () => {
+      const endureSentinel = this.endureWorld.staticShadowCasterSentinel;
+      const modelCasters =
+        endureSentinel === null ? this.models.state.staticShadowCasters : [...this.models.state.staticShadowCasters, endureSentinel];
+      return this.shadows.plan({
         buildingPlacements: this.buildings.drawnPlacements,
         buildingRiseSignature: this.buildings.shadowRiseSignature,
-        modelCasters: this.models.state.staticShadowCasters,
-        hasMovingModelCasters: this.models.state.hasMovingShadowCasters,
+        modelCasters,
+        hasMovingModelCasters: this.models.state.hasMovingShadowCasters || this.endureWorld.hasDynamicShadowCasters,
         terrain: reliefFrame?.shadowSignature,
         projectionView,
         drawWidth: width,
         drawHeight: height,
       });
+    };
     const frameBindGroup = this.tileFrameBindGroup();
     this.engine.frame(setup, width, height, (frameNumber) => ({
       frameNumber,
@@ -1647,6 +1718,7 @@ export class ImmersiveMapRenderer {
     this.loop.setRenderingActivity("pinAnimation", this.pinsRenderer?.hasActiveAnimations ?? false);
     // The flights that ended reach the app's controller, and a model moving, a model tile rising or being written keeps the frames coming.
     this.models.frameDrawn();
+    this.endure.publishModelArchiveReplacedOsmIds(this.models.state.modelArchiveReplacedOsmIds());
     this.loop.setRenderingActivity("sceneModelAnimation", this.models.isAnimating);
     // The animated zoom settling on the camera's, and the relief rising out
     // of the plane or collapsing into it, keep the frames coming.

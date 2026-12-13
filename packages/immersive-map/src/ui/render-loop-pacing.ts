@@ -45,7 +45,8 @@ export type RenderLoopActivity =
   | "sceneModelAnimation"
   | "extrusionRise"
   | "animatedZoom"
-  | "externalCameraDrive";
+  | "externalCameraDrive"
+  | "endureAnimation";
 
 /** Every activity, in the order the reason description lists them. */
 export const renderLoopActivities: readonly RenderLoopActivity[] = Object.freeze([
@@ -57,6 +58,7 @@ export const renderLoopActivities: readonly RenderLoopActivity[] = Object.freeze
   "extrusionRise",
   "animatedZoom",
   "externalCameraDrive",
+  "endureAnimation",
 ]);
 
 const activityDescriptions: Readonly<Record<RenderLoopActivity, string>> = {
@@ -68,6 +70,7 @@ const activityDescriptions: Readonly<Record<RenderLoopActivity, string>> = {
   extrusionRise: "extrusion rise",
   animatedZoom: "animated zoom",
   externalCameraDrive: "external camera drive",
+  endureAnimation: "endure animation",
 };
 
 /** Whether an activity runs at the interaction frame rate (all but the label fade). */
@@ -341,6 +344,8 @@ export class RenderLoopDriver implements CameraRenderRequests {
   private readonly onFrameRequested: ((reason: RenderInvalidationReason) => void) | undefined;
   private scheduledHandle: number | null = null;
   private lastFrameTime: number | null = null;
+  private lastBeforeFrameTime: number | null = null;
+  private readonly beforeFrameListeners = new Set<(dtSec: number, nowSec: number) => void>();
   private isStopped = false;
 
   constructor(options: RenderLoopDriverOptions) {
@@ -377,6 +382,32 @@ export class RenderLoopDriver implements CameraRenderRequests {
 
   setInteractionRenderingActive(isActive: boolean): void {
     this.setRenderingActivity("interaction", isActive);
+  }
+
+  /** Enables or disables continuous rAF driven by Endure weather, water, or custom animation loops. */
+  setContinuousRendering(enabled: boolean): void {
+    this.setRenderingActivity("endureAnimation", enabled);
+  }
+
+  /**
+   * Registers a callback invoked immediately before each rendered frame with
+   * `(dtSec, nowSec)`. Returns an unsubscribe function.
+   */
+  onBeforeFrame(callback: (dtSec: number, nowSec: number) => void): () => void {
+    this.beforeFrameListeners.add(callback);
+    return () => {
+      this.beforeFrameListeners.delete(callback);
+    };
+  }
+
+  /** Invokes all `onBeforeFrame` listeners for timestamp `now` (seconds). */
+  invokeBeforeFrame(now: number): void {
+    const dtSec = this.lastBeforeFrameTime === null ? 0 : Math.max(0, Math.min(0.25, now - this.lastBeforeFrameTime));
+    this.lastBeforeFrameTime = now;
+    if (this.beforeFrameListeners.size === 0) return;
+    for (const listener of [...this.beforeFrameListeners]) {
+      listener(dtSec, now);
+    }
   }
 
   noteExternalCameraDrive(): void {
@@ -436,10 +467,12 @@ export class RenderLoopDriver implements CameraRenderRequests {
     this.pacing.expireExternalCameraDrive(now);
     if (!this.pacing.needsFrameRendering) {
       this.lastFrameTime = null;
+      this.lastBeforeFrameTime = null;
       return;
     }
     if (this.isFrameDue(now)) {
       this.lastFrameTime = now;
+      this.invokeBeforeFrame(now);
       if (this.renderFrame(now)) {
         this.pacing.consumeOneFrameRequest();
       }

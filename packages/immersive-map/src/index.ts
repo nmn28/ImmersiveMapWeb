@@ -75,9 +75,29 @@ export type { ImmersiveMapViewpoint, ImmersiveMapViewpointStyle, ImmersiveMapVie
 export { ImmersiveMapSceneModel, ImmersiveMapSceneModelSource } from "./scene-models/immersive-map-scene-model.ts";
 export type { ImmersiveMapSceneModelOptions, SceneModelAssetFormat } from "./scene-models/immersive-map-scene-model.ts";
 export { ImmersiveMapSceneModelsController } from "./scene-models/immersive-map-scene-models-controller.ts";
-export type { SceneModelOrientation, SceneModelPathAnimationCompletion, SceneModelPathAnimationOptions } from "./scene-models/immersive-map-scene-models-controller.ts";
+export type { SceneModelOrientation, SceneModelPose, SceneModelPathAnimationCompletion, SceneModelPathAnimationOptions } from "./scene-models/immersive-map-scene-models-controller.ts";
 export type { ImmersiveMapSceneModelTapEvent } from "./scene-models/immersive-map-scene-model-tap-event.ts";
 export { SceneModelAssetLoadError } from "./scene-models/asset/scene-model-asset-data.ts";
+export { ImmersiveMapEndureController, ENDURE_ENVIRONMENT_UNIFORM_BYTES, ENDURE_DEFAULT_CULL_DISTANCE_METERS } from "./endure/index.ts";
+export type {
+  EndureAvatarCutout,
+  EndureBuildingPickSpan,
+  EndureDrapedRoute,
+  EndureDrapedRoutePoint,
+  EndureEnvironmentConfig,
+  EndureGroundWaterTileInput,
+  EndureInstanceCategory,
+  EndureInstanceInput,
+  EndureInstancedAssetMesh,
+  EndureLightningBolt,
+  EndureOverlayVolume,
+  EndureOverlayVolumeKind,
+  EndurePickResult,
+  EndureProceduralBuildingTileInput,
+  EndureTextureSource,
+  EndureWeatherConfig,
+  EndureWeatherSpecies,
+} from "./endure/index.ts";
 export * from "./configuration/index.ts";
 export * from "./style-file/index.ts";
 export { immersiveMapVersion } from "./version.ts";
