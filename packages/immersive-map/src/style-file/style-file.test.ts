@@ -123,9 +123,9 @@ describe("the .imstyle file", () => {
   it("refuses what is not a style file, and a later layout", () => {
     expect(() => decodeStyleFile(new TextEncoder().encode('{"scene":{}}'))).toThrow("not an .imstyle file");
     const later = daySettings.toStyleFile().slice();
-    expect([...later.subarray(4, 6)]).toEqual([0x08, 1]);
-    later[5] = 2;
-    expect(() => decodeStyleFile(later)).toThrow("of format 2");
+    expect([...later.subarray(4, 6)]).toEqual([0x08, styleFileSchema.formatVersion]);
+    later[5] = styleFileSchema.formatVersion + 1;
+    expect(() => decodeStyleFile(later)).toThrow(`of format ${styleFileSchema.formatVersion + 1}`);
     expect(() => decodeStyleFile(exampleFile.subarray(0, 40))).toThrow("damaged");
   });
 
@@ -156,7 +156,7 @@ describe("the .imstyle schema", () => {
         (value as unknown[]).forEach((item, i) => walk(message.fields[0]!.ref!, item, `${path}[${i}]`));
         return;
       }
-      if (Array.isArray(value) || ["ZoomCurve", "NumberMap", "StringMap"].includes(messageName)) return;
+      if (Array.isArray(value) || ["ZoomCurve", "RgbCurve", "RgbaCurve", "NumberMap", "StringMap"].includes(messageName)) return;
       const keys = new Set(Object.keys(value));
       for (const field of message.fields) {
         if (!keys.has(field.key)) stale.push(`${path}.${field.key}`);

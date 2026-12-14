@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import type { Rgba } from "../../../configuration/color.ts";
-import { type ImmersiveMapZoomCurve, zoomCurveValue } from "../../../configuration/zoom-curve.ts";
+import { colorCurveValue, type ImmersiveMapZoomCurve, scalarOrCurveValue, zoomCurveValue } from "../../../configuration/zoom-curve.ts";
 import type { Vec3, Vec4 } from "../../../math/vec.ts";
 import type { ImmersiveMapHillshade } from "../../../style/theme.ts";
 
@@ -60,7 +60,9 @@ export const GroundReliefHillshade = {
 
   /** The amounts a style shades by. */
   amountsOfStyle(style: ImmersiveMapHillshade): GroundReliefHillshadeAmounts {
-    return GroundReliefHillshade.amounts(style.intensity, style.shadowColor[3], style.highlightColor[3]);
+    const shadow = colorCurveValue(style.shadowColor, 12);
+    const highlight = colorCurveValue(style.highlightColor, 12);
+    return GroundReliefHillshade.amounts(scalarOrCurveValue(style.intensity, 12), shadow[3], highlight[3]);
   },
 
   /**
@@ -84,7 +86,9 @@ export const GroundReliefHillshade = {
     const [lx, ly, lz] = input.lightDirection;
     const lengthSquared = lx * lx + ly * ly + lz * lz;
     if (!(lengthSquared > 1e-12)) return GroundReliefHillshade.none;
-    let { intensity, shadowColor, highlightColor } = input.style;
+    let intensity = scalarOrCurveValue(input.style.intensity, input.zoom);
+    let shadowColor = colorCurveValue(input.style.shadowColor, input.zoom);
+    let highlightColor = colorCurveValue(input.style.highlightColor, input.zoom);
     if (input.amounts !== undefined) {
       intensity = input.amounts.intensity;
       shadowColor = [shadowColor[0], shadowColor[1], shadowColor[2], input.amounts.shadow];

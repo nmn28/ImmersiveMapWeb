@@ -51,28 +51,30 @@ impl TilePalette {
         self.palette.layout_fingerprint()
     }
 
-    /// Every colour's two looks, nine floats each, for a frame to resolve
-    /// without a call into the module (`PaletteColor::resolved`): its
-    /// colour on the plane (RGBA, straight alpha), its colour on the globe
-    /// (RGB, the plane's where it has none), the share of its alpha it
-    /// keeps on the globe, and the camera zoom it keeps its globe look up
-    /// to, zero for a look handed over with the globe's air.
+    /// Every colour's two looks, nine floats each, for legacy callers:
+    /// resolved at plane zoom (12.0) and globe zoom (2.0), with globe alpha
+    /// share and switch zoom 0.
     pub fn looks(&self) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.palette.frame_color_count() * 9);
         for look in self.palette.frame_colors() {
-            let plane = [look.color[0], look.color[1], look.color[2]];
-            out.extend(look.color);
-            out.extend(look.globe_color.unwrap_or(plane));
-            out.extend([look.globe_alpha, look.globe_look_until_zoom.unwrap_or(0.0).max(0.0)]);
+            let plane = look.resolved(12.0);
+            let globe = look.resolved(2.0);
+            let globe_alpha = if plane[3] > 0.0 { (globe[3] / plane[3]).clamp(0.0, 1.0) } else { 1.0 };
+            out.extend(plane);
+            out.extend([globe[0], globe[1], globe[2], globe_alpha, 0.0]);
         }
         out
     }
 
-    /// Every colour for a frame, four floats each, straight alpha: the
-    /// globe's look handed over to the plane's by `handover` (1 on the
-    /// plane), a look switched at a camera zoom read at `zoom`.
-    pub fn resolve(&self, handover: f32, zoom: f32) -> Vec<f32> {
-        self.palette.resolve_frame(handover, zoom)
+    /// Every colour for a frame at `camera_zoom`, four floats each, straight alpha.
+    pub fn resolve(&self, _handover: f32, zoom: f32) -> Vec<f32> {
+        self.palette.resolve_frame(f64::from(zoom))
+    }
+
+    /// Resolves every colour at the exact camera zoom `f64` (`Palette::resolve_frame`).
+    #[wasm_bindgen(js_name = resolveAtZoom)]
+    pub fn resolve_at_zoom(&self, zoom: f64) -> Vec<f32> {
+        self.palette.resolve_frame(zoom)
     }
 }
 
@@ -91,7 +93,8 @@ mod tests {
         let json = day_theme_json();
         let theme: ProtomapsBasemapTheme = serde_json::from_str(&json).expect("the day's theme");
         let day = TilePalette { palette: BasemapColor::palette(&theme_of(&json).unwrap()) };
-        assert_eq!(day.resolve(0.5, 3.0), BasemapColor::palette(&theme).resolve_frame(0.5, 3.0));
+        assert_eq!(day.resolve(0.5, 3.0), BasemapColor::palette(&theme).resolve_frame(3.0));
+        assert_eq!(day.resolve_at_zoom(10.0), BasemapColor::palette(&theme).resolve_frame(10.0));
         assert_eq!(day.resolve(1.0, 10.0).len(), day.color_count() as usize * 4);
         assert_eq!(day.looks().len(), day.color_count() as usize * 9);
     }

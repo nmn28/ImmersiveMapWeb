@@ -7,12 +7,20 @@
 //! into what the main thread uploads: the vertex and index blocks as
 //! stored, the texture array as stored ASTC or decoded to RGBA8 for a GPU
 //! without ASTC, and a JSON description of the rest.
+//!
+//! It also hosts lightweight pure-Rust decoders used by the main thread and
+//! asset loaders: byte-exact RGBA8 PNG (`decodePngRgba`), glTF
+//! `EXT_meshopt_compression` (`decodeMeshoptBufferView`), and `.immkit` v1/v2
+//! kit pack headers, directories, and module chunks.
 
 use std::ops::Range;
 
 use wasm_bindgen::prelude::*;
 
 mod archive;
+mod immkit;
+mod meshopt;
+mod png_decode;
 
 pub use archive::{Archive, Located, LocateKind};
 use map_worker::model_tile::{PreparedTile, TextureBytes, TextureMode, prepare};
@@ -92,4 +100,68 @@ impl DecodedModelTile {
             self.bytes = Vec::new();
         }
     }
+}
+
+/// Decodes a PNG byte buffer into exact unpremultiplied RGBA8 pixels without
+/// 2D-canvas alpha premultiplication. Returns `{ width, height, rgba }`.
+#[wasm_bindgen(js_name = decodePngRgba)]
+pub fn decode_png_rgba(bytes: &[u8]) -> Result<JsValue, JsValue> {
+    let (width, height, rgba) =
+        png_decode::decode_png_rgba_raw(bytes).map_err(|e| JsValue::from_str(&e))?;
+    let obj = js_sys::Object::new();
+    let arr = js_sys::Uint8Array::from(rgba.as_slice());
+    js_sys::Reflect::set(&obj, &JsValue::from_str("width"), &JsValue::from_f64(f64::from(width)))?;
+    js_sys::Reflect::set(&obj, &JsValue::from_str("height"), &JsValue::from_f64(f64::from(height)))?;
+    js_sys::Reflect::set(&obj, &JsValue::from_str("rgba"), &arr)?;
+    Ok(obj.into())
+}
+
+/// Decodes a glTF `EXT_meshopt_compression` bufferView (`ATTRIBUTES`,
+/// `TRIANGLES`, or `INDICES`) with optional filter (`NONE`, `OCTAHEDRAL`,
+/// `QUATERNION`, `EXPONENTIAL`, `COLOR`).
+#[wasm_bindgen(js_name = decodeMeshoptBufferView)]
+pub fn decode_meshopt_buffer_view(
+    mode: &str,
+    filter: &str,
+    count: u32,
+    stride: u32,
+    bytes: &[u8],
+) -> Result<Vec<u8>, JsValue> {
+    let filter_opt = if filter.is_empty() { None } else { Some(filter) };
+    meshopt::decode_gltf_buffer(count as usize, stride as usize, bytes, mode, filter_opt)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Parses and validates the 32-byte `.immkit` v2 header, returning JSON.
+#[wasm_bindgen(js_name = parseImmKitV2Header)]
+pub fn parse_immkit_v2_header(bytes: &[u8]) -> Result<String, JsValue> {
+    let header = immkit::parse_v2_header(bytes).map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&header).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Parses and validates an `.immkit` v2 prefix (`[0 .. dirEndOffset]`), returning JSON.
+#[wasm_bindgen(js_name = parseImmKitV2Directory)]
+pub fn parse_immkit_v2_directory(bytes: &[u8]) -> Result<String, JsValue> {
+    let dir = immkit::parse_v2_directory(bytes).map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&dir).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Decodes and validates one `.immkit` v2 module chunk (`codec == 0` raw or `codec == 1` deflate-raw).
+#[wasm_bindgen(js_name = decodeImmKitV2Chunk)]
+pub fn decode_immkit_v2_chunk(
+    vertex_count: u32,
+    std_index_count: u32,
+    night_index_count: u32,
+    codec: u32,
+    chunk_bytes: &[u8],
+) -> Result<Vec<u8>, JsValue> {
+    immkit::decode_v2_chunk(vertex_count, std_index_count, night_index_count, codec, chunk_bytes)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Parses and validates a legacy `.immkit` v1 pack buffer, returning its module table JSON.
+#[wasm_bindgen(js_name = parseImmKitV1)]
+pub fn parse_immkit_v1(bytes: &[u8]) -> Result<String, JsValue> {
+    let dir = immkit::parse_v1(bytes).map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&dir).map_err(|e| JsValue::from_str(&e.to_string()))
 }

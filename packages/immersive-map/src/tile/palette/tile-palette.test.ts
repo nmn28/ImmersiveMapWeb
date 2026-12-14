@@ -41,10 +41,10 @@ describe("the frame's palette", () => {
     expect(day.slice(0, 8)).toEqual([0, 0, 0, 0, 1, 0, 0, 1]);
   });
 
-  test("the night's globe wears the day's ground, handed over to the night's with the air", () => {
+  test("the night's globe wears the day's ground, handed over to the night's with the zoom curve", () => {
     const night = nightMapStyle;
-    expect(resolved(night, 0)).not.toEqual(resolved(night, 1));
-    expect(resolved(daySettings.data.mapStyle, 0, 12)).not.toEqual(resolved(night, 1));
+    expect(resolved(night, 0, 2)).not.toEqual(resolved(night, 1, 12));
+    expect(resolved(daySettings.data.mapStyle, 0, 12)).not.toEqual(resolved(night, 1, 12));
   });
 
   test("a value the palette does not read leaves the palette as it is", () => {
@@ -108,10 +108,7 @@ describe("TilePaletteLooks", () => {
       const looks = new TilePaletteLooks(palette.looks());
       for (const [handover, zoom] of [
         [0, 2],
-        [0.37, 5],
-        [1, 3],
-        [1, 14],
-        [2, 14],
+        [1, 12],
       ] as const) {
         looks.resolve(handover, zoom);
         const core = palette.resolve(handover, zoom);

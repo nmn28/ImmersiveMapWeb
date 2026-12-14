@@ -3,6 +3,7 @@
 
 import type { Rgba } from "../configuration/color.ts";
 import { airHandover, type PresentationSettings } from "../configuration/presentation-settings.ts";
+import { colorCurveValue } from "../configuration/zoom-curve.ts";
 import type { SpaceSettings } from "../configuration/scene-settings.ts";
 
 /**
@@ -20,7 +21,7 @@ import type { SpaceSettings } from "../configuration/scene-settings.ts";
  */
 export function frameClearColor(transition: number, presentation: PresentationSettings, space: SpaceSettings, mapColor: Rgba): GPUColorDict {
   const mix = airHandover(presentation, transition);
-  const spaceColor: Rgba = space.isTransparent ? [0, 0, 0, 0] : space.clearColor;
+  const spaceColor: Rgba = space.isTransparent ? [0, 0, 0, 0] : colorCurveValue(space.clearColor, 0);
   const target: Rgba = space.isTransparent ? [mapColor[0] * mapColor[3], mapColor[1] * mapColor[3], mapColor[2] * mapColor[3], mapColor[3]] : mapColor;
   const at = (i: number): number => spaceColor[i]! + (target[i]! - spaceColor[i]!) * mix;
   return { r: at(0), g: at(1), b: at(2), a: at(3) };

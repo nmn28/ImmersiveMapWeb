@@ -65,8 +65,8 @@ function paletteLayout(theme: ProtomapsBasemapTheme): number {
  */
 export class TilePaletteFrame {
   readonly buffer: GPUBuffer;
-  /** The looks of the style last written, read from the core again when the style changes. */
-  private palette: { readonly mapStyle: ProtomapsBasemapMapStyle; readonly looks: TilePaletteLooks } | undefined;
+  /** The core's palette of the style last written, replaced when the style changes. */
+  private palette: { readonly mapStyle: ProtomapsBasemapMapStyle; readonly handle: TilePalette; colors: Float32Array; zoom: number } | undefined;
   private revisionValue = 0;
 
   constructor(private readonly device: GPUDevice) {
@@ -79,7 +79,7 @@ export class TilePaletteFrame {
 
   /** The colours last written, four floats a colour (RGBA, straight alpha), in the palette's order. */
   get colors(): Float32Array {
-    return this.palette?.looks.colors ?? noColors;
+    return this.palette?.colors ?? noColors;
   }
 
   /** The revision of the colours last written. */
@@ -88,29 +88,34 @@ export class TilePaletteFrame {
   }
 
   /**
-   * Writes the frame's colours of `mapStyle`: the globe's look handed over
-   * to the plane's by `handover` (1 on the plane), a look switched at a
-   * camera zoom read at `planningZoom`, the zoom the styles' fades are
-   * read at. The core is asked for the style's looks once, when the style
-   * changes: a frame resolves them here, and one that changes no colour
-   * writes nothing.
+   * Writes the frame's colours of `mapStyle` resolved at `planningZoom`.
    */
-  write(mapStyle: ProtomapsBasemapMapStyle, handover: number, planningZoom: number): void {
+  write(mapStyle: ProtomapsBasemapMapStyle, _handover: number, planningZoom: number): void {
     if (this.palette?.mapStyle !== mapStyle) {
+      this.palette?.handle.free();
       assertFrameWasm();
-      const palette = tilePaletteOf(mapStyle);
-      try {
-        this.palette = { mapStyle, looks: new TilePaletteLooks(palette.looks()) };
-      } finally {
-        palette.free();
+      const handle = tilePaletteOf(mapStyle);
+      const count = Math.min(handle.colorCount, TILE_PALETTE_CAPACITY);
+      this.palette = { mapStyle, handle, colors: new Float32Array(count * 4), zoom: Number.NaN };
+    }
+    if (this.palette.zoom === planningZoom) return;
+    this.palette.zoom = planningZoom;
+    const resolved = this.palette.handle.resolveAtZoom(planningZoom);
+    const len = Math.min(resolved.length, this.palette.colors.length);
+    let changed = false;
+    for (let i = 0; i < len; i++) {
+      if (this.palette.colors[i] !== resolved[i]) {
+        this.palette.colors[i] = resolved[i]!;
+        changed = true;
       }
     }
-    if (!this.palette.looks.resolve(handover, planningZoom)) return;
+    if (!changed) return;
     this.revisionValue = (this.revisionValue + 1) >>> 0;
-    this.device.queue.writeBuffer(this.buffer, 0, this.palette.looks.colors);
+    this.device.queue.writeBuffer(this.buffer, 0, this.palette.colors);
   }
 
   destroy(): void {
+    this.palette?.handle.free();
     this.palette = undefined;
     this.buffer.destroy();
   }

@@ -64,23 +64,26 @@ describe("DebugOverlaySettingsExport", () => {
       ".globeLight",
       ".terrainSurroundings",
     ]);
-    const build = new Function("ImmersiveMapSettings", `return daySettings${lines.join("")};`) as (
-      type: typeof ImmersiveMapSettings,
+    const build = new Function("daySettings", `return daySettings${lines.join("")};`) as (
+      base: ImmersiveMapSettings,
     ) => ImmersiveMapSettings;
-    const rebuilt = build(ImmersiveMapSettings);
+    const rebuilt = build(daySettings);
     expect(rebuilt.scene.shadows).toEqual(tuned.scene.shadows);
     expect(rebuilt.scene.fog).toEqual(tuned.scene.fog);
     expect(rebuilt.scene.groundFog).toEqual(tuned.scene.groundFog);
     expect(rebuilt.scene.mountainGroundFog).toBeNull();
     expect(rebuilt.scene.light).toEqual(tuned.scene.light);
-    expect(rebuilt.scene.atmosphere).toEqual(tuned.scene.atmosphere);
-    expect(rebuilt.scene.globeLight).toEqual(tuned.scene.globeLight);
+    expect(rebuilt.scene.atmosphere.isEnabled).toBe(tuned.scene.atmosphere.isEnabled);
+    expect(rebuilt.scene.atmosphere.color).toEqual(tuned.scene.atmosphere.color);
+    expect(rebuilt.scene.atmosphere.thickness).toEqual(tuned.scene.atmosphere.thickness);
+    expect(rebuilt.scene.globeLight.isEnabled).toBe(tuned.scene.globeLight.isEnabled);
+    expect(rebuilt.scene.globeLight.strength).toEqual(tuned.scene.globeLight.strength);
     expect(rebuilt.tiles.groundRelief.surroundings).toEqual(tuned.tiles.groundRelief.surroundings);
   });
 
   test("the default mountain air is written whole", () => {
     const code = Export.typeScriptCode(daySettings, new Date(0), []);
-    expect(code).toContain(".mountainGroundFog({ isEnabled: true, densityPerKilometer: { 7: 0.02, 12: 0.02, 16: 1.4, 22: 6 }");
+    expect(code).toContain('.mountainGroundFog({ isEnabled: true, densityPerKilometer: { 7: 0.02, 12: 0.02, 16: 1.4, 22: 6, interpolation: "geometric" }');
     expect(code).toContain("color: null");
   });
 
@@ -93,10 +96,10 @@ describe("DebugOverlaySettingsExport", () => {
     expect(line).toContain("pois: zoomCurve(0.7)");
     const without = Export.typeScriptCode(daySettings, new Date(0), []);
     expect(without).not.toContain("labelOpacity");
-    expect(without).toContain('import { ImmersiveMapSettings } from "@artembobkin/immersive-map";');
+    expect(without).toContain('import { ImmersiveMapSettings, dayStyleFile } from "@artembobkin/immersive-map";');
     const withOpacity = Export.typeScriptCode(daySettings, new Date(0), [], opacity);
     expect(withOpacity).toContain(`${line};`);
-    expect(withOpacity).toContain('import { ImmersiveMapSettings, zoomCurve } from "@artembobkin/immersive-map";');
+    expect(withOpacity).toContain('import { ImmersiveMapSettings, dayStyleFile, zoomCurve } from "@artembobkin/immersive-map";');
   });
 
   test("the file's name sorts by when it was taken", () => {

@@ -8,7 +8,7 @@
 
 import { describe, expect, test } from "vitest";
 import { maximumModelDepthBias } from "../../configuration/model-archive-settings.ts";
-import { zoomCurve, zoomCurveStops } from "../../configuration/zoom-curve.ts";
+import { scalarOrCurveValue, zoomCurve, zoomCurveStops } from "../../configuration/zoom-curve.ts";
 import { DebugOverlayHUDContentRequest } from "../../render/debug/debug-overlay-hud-snapshot-store.ts";
 import { DebugOverlayAtmosphereSettingsPlanner, DebugOverlaySkySettingsPlanner } from "./debug-overlay-atmosphere-settings-planner.ts";
 import { DebugOverlayColor } from "./debug-overlay-color.ts";
@@ -53,12 +53,12 @@ describe("DebugOverlayPanelCategory", () => {
 describe("the atmosphere and the sky", () => {
   test("the sliders cover the shipping default", () => {
     const atmosphere = daySettings.data.scene.atmosphere;
-    expect(contains(DebugOverlayAtmosphereSettingsPlanner.intensityRange, atmosphere.intensity)).toBe(true);
+    expect(contains(DebugOverlayAtmosphereSettingsPlanner.intensityRange, scalarOrCurveValue(atmosphere.intensity, 0))).toBe(true);
     for (const stop of zoomCurveStops(atmosphere.thickness)) {
       expect(contains(DebugOverlayAtmosphereSettingsPlanner.thicknessAxes.valueRange, stop.value)).toBe(true);
       expect(contains(DebugOverlayAtmosphereSettingsPlanner.thicknessAxes.zoomRange, stop.zoom)).toBe(true);
     }
-    expect(contains(DebugOverlayAtmosphereSettingsPlanner.sunInfluenceRange, atmosphere.sunInfluence)).toBe(true);
+    expect(contains(DebugOverlayAtmosphereSettingsPlanner.sunInfluenceRange, scalarOrCurveValue(atmosphere.sunInfluence, 0))).toBe(true);
   });
 
   test("the titles carry the value", () => {
@@ -82,7 +82,7 @@ describe("the globe light", () => {
     expect(planner.softnessTitle(0.25)).toBe("Terminator softness 0.25");
     expect(planner.subsolarLatitudeTitle(10)).toBe("Sun latitude 10°");
     expect(planner.subsolarLongitudeTitle(-15)).toBe("Sun longitude -15°");
-    expect(contains(planner.softnessRange, daySettings.data.scene.globeLight.terminatorSoftness)).toBe(true);
+    expect(contains(planner.softnessRange, scalarOrCurveValue(daySettings.data.scene.globeLight.terminatorSoftness, 0))).toBe(true);
     expect(planner.withSubsolarLatitude(daySettings.data.scene.globeLight, 10.6).subsolarLatitudeDegrees).toBe(11);
     expect(planner.withTerminatorSoftness(daySettings.data.scene.globeLight, 0.256).terminatorSoftness).toBe(0.26);
   });

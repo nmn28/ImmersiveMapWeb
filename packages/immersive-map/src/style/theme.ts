@@ -16,7 +16,7 @@
 import type { Rgb, Rgba } from "../configuration/color.ts";
 import { deepEqual, deepFreeze } from "../configuration/deep.ts";
 import type { DeepMutable } from "../configuration/deep.ts";
-import { zoomCurveValue } from "../configuration/zoom-curve.ts";
+import { colorCurveValue, zoomCurveValue } from "../configuration/zoom-curve.ts";
 import type { ImmersiveMapZoomCurve } from "../configuration/zoom-curve.ts";
 
 // MARK: Labels
@@ -966,7 +966,27 @@ export function themeTreePalette(theme: ProtomapsBasemapTheme): ImmersiveMapTree
  */
 export function themeBaseColors(theme: ProtomapsBasemapTheme): ImmersiveMapBaseColors {
   const globe = theme.globeLayers ?? theme.layers;
-  return { map: theme.layers.land, northCap: globe.water, southCap: globe.ice };
+  return {
+    map: colorCurveValue(theme.layers.land as unknown as Rgba, 12),
+    northCap: colorCurveValue(globe.water as unknown as Rgba, 2),
+    southCap: colorCurveValue(globe.ice as unknown as Rgba, 2),
+  };
+}
+
+function isColorTuple(value: unknown): value is readonly number[] {
+  return Array.isArray(value) && (value.length === 3 || value.length === 4) && value.every((x) => typeof x === "number");
+}
+
+function isColorCurveObject(value: unknown): value is Readonly<Record<string, unknown>> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
+  let hasStop = false;
+  for (const [k, v] of entries) {
+    if (k === "interpolation") continue;
+    if (!Number.isFinite(Number(k)) || !isColorTuple(v)) return false;
+    hasStop = true;
+  }
+  return hasStop;
 }
 
 /**
@@ -976,9 +996,15 @@ export function themeBaseColors(theme: ProtomapsBasemapTheme): ImmersiveMapBaseC
  * alphas decide.
  */
 function preparedColors(value: unknown): unknown {
+  if (isColorTuple(value)) {
+    return value.length === 4 ? [0, 0, 0, value[3]] : [0, 0, 0];
+  }
   if (Array.isArray(value)) {
-    if ((value.length === 3 || value.length === 4) && value.every((x) => typeof x === "number")) return value.length === 4 ? [0, 0, 0, value[3]] : [0, 0, 0];
     return value.map(preparedColors);
+  }
+  if (isColorCurveObject(value)) {
+    const allOpaque = Object.entries(value).every(([k, v]) => k === "interpolation" || (isColorTuple(v) && (v.length < 4 || v[3]! >= 1)));
+    return [0, 0, 0, allOpaque ? 1 : 0.5];
   }
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
@@ -998,7 +1024,7 @@ function preparedPart(theme: ProtomapsBasemapTheme, colors: "alphas" | "none"): 
     ...theme,
     layers: layersPart(theme.layers),
     // The globe's layers are colours alone: the zooms and the widths the tiles are prepared by are the plane's.
-    globeLayers: theme.globeLayers === null ? null : none ? null : layersPart(theme.globeLayers),
+    globeLayers: theme.globeLayers == null ? null : none ? null : layersPart(theme.globeLayers),
     labels: strippedColors(theme.labels),
     globeLabels: null,
     routeShields: { ...theme.routeShields, rules: theme.routeShields.rules.map((rule) => ({ network: rule.network, appearance: signPart(rule.appearance) })), fallback: signPart(theme.routeShields.fallback) },
@@ -1011,10 +1037,12 @@ function preparedPart(theme: ProtomapsBasemapTheme, colors: "alphas" | "none"): 
   };
 }
 
-/** A value with every colour in it (three or four numbers) left out. */
+/** A value with every colour in it (three or four numbers, or a zoom curve of them) left out. */
 function strippedColors(value: unknown): unknown {
+  if (isColorTuple(value) || isColorCurveObject(value)) {
+    return null;
+  }
   if (Array.isArray(value)) {
-    if ((value.length === 3 || value.length === 4) && value.every((x) => typeof x === "number")) return null;
     return value.map(strippedColors);
   }
   if (value !== null && typeof value === "object") {

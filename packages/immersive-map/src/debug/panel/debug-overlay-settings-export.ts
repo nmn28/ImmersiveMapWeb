@@ -119,22 +119,22 @@ export const DebugOverlaySettingsExport = {
         `farCoverageMeters: ${curve(shadows.farCoverageMeters)}`,
         `maxCasterHeightMeters: ${number(shadows.maxCasterHeightMeters)}`,
         `normalOffsetTexels: ${number(shadows.normalOffsetTexels)}`,
-        `softness: ${number(shadows.softness)}`,
+        `softness: ${typeof shadows.softness === "number" ? number(shadows.softness) : curve(shadows.softness)}`,
         `tint: ${vector(shadows.tint)}`,
       ])})`,
       `.atmosphereSettings(${options([
         `isEnabled: ${atmosphere.isEnabled}`,
         `color: ${vector(atmosphere.color)}`,
-        `intensity: ${number(atmosphere.intensity)}`,
+        `intensity: ${typeof atmosphere.intensity === "number" ? number(atmosphere.intensity) : curve(atmosphere.intensity)}`,
         `thickness: ${curve(atmosphere.thickness)}`,
-        `sunInfluence: ${number(atmosphere.sunInfluence)}`,
+        `sunInfluence: ${typeof atmosphere.sunInfluence === "number" ? number(atmosphere.sunInfluence) : curve(atmosphere.sunInfluence)}`,
       ])})`,
       `.globeLight(${options([
         `isEnabled: ${globeLight.isEnabled}`,
         `subsolarLatitudeDegrees: ${number(globeLight.subsolarLatitudeDegrees)}`,
         `subsolarLongitudeDegrees: ${number(globeLight.subsolarLongitudeDegrees)}`,
         `strength: ${curve(globeLight.strength)}`,
-        `terminatorSoftness: ${number(globeLight.terminatorSoftness)}`,
+        `terminatorSoftness: ${typeof globeLight.terminatorSoftness === "number" ? number(globeLight.terminatorSoftness) : curve(globeLight.terminatorSoftness)}`,
         `nightColor: ${vector(globeLight.nightColor)}`,
       ])})`,
       `.terrainSurroundings(${options([
@@ -172,9 +172,11 @@ export const DebugOverlaySettingsExport = {
   /** A curve as the literal that writes it: one value, or its stops by zoom. */
   curve(curveValue: ImmersiveMapZoomCurve): string {
     const number = DebugOverlaySettingsExport.number;
+    const interp = (curveValue as { readonly interpolation?: string }).interpolation;
     const constant = zoomCurveConstantValue(curveValue);
-    if (constant !== null) return number(constant);
+    if (constant !== null && (interp === undefined || interp === "smooth")) return number(constant);
     const stops = zoomCurveStops(curveValue).map((stop) => `${number(stop.zoom)}: ${number(stop.value)}`);
+    if (interp !== undefined && interp !== "smooth") stops.push(`interpolation: ${JSON.stringify(interp)}`);
     return `{ ${stops.join(", ")} }`;
   },
 
