@@ -81,13 +81,14 @@ export function kitTileAabbWithinDistance(
   camZ: number,
   metersPerUnit: number,
   maxMeters: number = KIT_MAX_DRAW_DISTANCE_METRES,
+  zScale: number = unitsPerMeter,
 ): boolean {
   const minX = originX + aabbMin[0] * unitsPerMeter;
   const minY = originY + aabbMin[1] * unitsPerMeter;
-  const minZ = originZ + aabbMin[2] * unitsPerMeter;
+  const minZ = originZ + aabbMin[2] * zScale;
   const maxX = originX + aabbMax[0] * unitsPerMeter;
   const maxY = originY + aabbMax[1] * unitsPerMeter;
-  const maxZ = originZ + aabbMax[2] * unitsPerMeter;
+  const maxZ = originZ + aabbMax[2] * zScale;
   const cx = Math.min(Math.max(camX, minX), maxX);
   const cy = Math.min(Math.max(camY, minY), maxY);
   const cz = Math.min(Math.max(camZ, minZ), maxZ);
@@ -727,7 +728,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     renderMapSize: number,
     camEye: readonly [number, number, number],
     metersPerUnit: number,
-    reliefZAt: (lng: number, lat: number) => number,
+    reliefDatumZAndScale: (unitsPerMeter: number) => { readonly originZ: number; readonly zScale: number },
   ): boolean {
     this.state.beginFrame(frameId);
     this.syncPalettes();
@@ -747,17 +748,18 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
       readonly originY: number;
       readonly originZ: number;
       readonly unitsPerMeter: number;
+      readonly zScale: number;
       readonly draws: ScheduledKitRange[];
     }[] = [];
 
     for (const tile of this.gpuTiles.values()) {
       const { x, y, unitsPerMeter } = geoToFlatWorld(tile.tileLng, tile.tileLat, pan, renderMapSize);
-      const z = reliefZAt(tile.tileLng, tile.tileLat);
+      const { originZ, zScale } = reliefDatumZAndScale(unitsPerMeter);
       if (
         !kitTileAabbWithinDistance(
           x,
           y,
-          z,
+          originZ,
           unitsPerMeter,
           tile.aabbMin,
           tile.aabbMax,
@@ -766,6 +768,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
           camEye[2],
           metersPerUnit,
           KIT_MAX_DRAW_DISTANCE_METRES,
+          zScale,
         )
       ) {
         continue;
@@ -788,7 +791,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
         this.drawnInstancesLastFrame += drawCount;
       }
       if (draws.length > 0) {
-        activeTiles.push({ tile, originX: x, originY: y, originZ: z, unitsPerMeter, draws });
+        activeTiles.push({ tile, originX: x, originY: y, originZ, unitsPerMeter, zScale, draws });
       }
     }
 
@@ -812,6 +815,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
           item.originY,
           item.originZ,
           item.unitsPerMeter,
+          item.zScale,
         );
         this.scheduled.push({ tile: item.tile, slotIndex: slot, draws: item.draws });
       }

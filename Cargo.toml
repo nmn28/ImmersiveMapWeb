@@ -11,25 +11,25 @@ version = "0.1.0"
 # The shared engine code (github.com/nmn28/ImmersiveMapCore), pinned to a
 # commit. To build against a local checkout of it, add a `[patch]` section
 # naming its crates by path while you work, without committing it.
-pmtiles = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-tile-prep = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-ground-relief = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-layer-mesh = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-mvt = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-model-tile = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-map-frame = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-tile-loading = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-map-worker = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-map-visibility = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-system-glyphs = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-text-layout = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-map-style = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
+pmtiles = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+tile-prep = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+ground-relief = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+layer-mesh = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+mvt = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+model-tile = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+map-frame = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+tile-loading = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+map-worker = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+map-visibility = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+system-glyphs = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+text-layout = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+map-style = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
 # The map's shaders and the assets the ports share: crates/core-sync writes
 # them into the package's src and assets.
-map-shaders = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
-map-assets = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
+map-shaders = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
+map-assets = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
 # The .imstyle schema: crates/core-sync writes its table into the package's src/style-file.
-map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "99752834354e470e0c5c89b71623010a77cb246b" }
+map-style-file = { git = "https://github.com/nmn28/ImmersiveMapCore", rev = "ead6b0e41d5f8ebc1ef771c1eca0cb78056f914d" }
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

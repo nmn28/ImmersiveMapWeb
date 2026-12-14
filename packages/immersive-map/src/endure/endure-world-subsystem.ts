@@ -43,6 +43,8 @@ import {
   rayIntersectAabb,
   rayIntersectSphere,
   rayIntersectTriangle,
+  reliefDatumZAndScale,
+  reliefZFromMetres,
   resolveInstanceMaxDistance,
   screenPointToWorldRay,
   writeEndureInstanceRecord,
@@ -117,6 +119,7 @@ interface GpuBuildingTile {
   lastOriginY: number;
   lastOriginZ: number;
   lastUnitsPerMeter: number;
+  lastZScale: number;
   lastUsedFrame: number;
 }
 
@@ -139,6 +142,7 @@ interface GpuWaterTile {
   lastOriginY: number;
   lastOriginZ: number;
   lastUnitsPerMeter: number;
+  lastZScale: number;
 }
 
 interface GpuInstancedAsset {
@@ -599,21 +603,22 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.frustum.update(projectionView);
     for (const tile of this.buildingTiles.values()) {
       const { x, y, unitsPerMeter } = geoToFlatWorld(tile.tileLng, tile.tileLat, flatRenderState.pan, flatRenderState.renderMapSize);
-      const z = this.reliefZAt(frame, tile.tileLng, tile.tileLat);
+      const { originZ, zScale } = this.reliefDatumZAndScale(frame, unitsPerMeter);
       tile.lastOriginX = x;
       tile.lastOriginY = y;
-      tile.lastOriginZ = z;
+      tile.lastOriginZ = originZ;
       tile.lastUnitsPerMeter = unitsPerMeter;
+      tile.lastZScale = zScale;
       const minX = x + tile.aabb.minX * unitsPerMeter;
       const minY = y + tile.aabb.minY * unitsPerMeter;
-      const minZ = z + tile.aabb.minZ * unitsPerMeter;
+      const minZ = originZ + tile.aabb.minZ * zScale;
       const maxX = x + tile.aabb.maxX * unitsPerMeter;
       const maxY = y + tile.aabb.maxY * unitsPerMeter;
-      const maxZ = z + tile.aabb.maxZ * unitsPerMeter;
+      const maxZ = originZ + tile.aabb.maxZ * zScale;
       if (this.frustum.isBoxVisibleXYZ(minX, minY, minZ, maxX, maxY, maxZ)) {
         tile.lastUsedFrame = this.frameCounter;
       }
-      writeTileModelUniform(this.buildingTileStaging, x, y, z, unitsPerMeter, x, y, z, unitsPerMeter);
+      writeTileModelUniform(this.buildingTileStaging, x, y, originZ, unitsPerMeter, x, y, originZ, unitsPerMeter, zScale);
       this.device.queue.writeBuffer(tile.uniformBuffer, 0, this.buildingTileStaging);
       if (tile.opaqueIndexCount > 0) this.activeHasShadowCasters = true;
     }
@@ -653,7 +658,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       flatRenderState.renderMapSize,
       cameraEye,
       camMetersPerUnit,
-      (lng, lat) => this.reliefZAt(frame, lng, lat),
+      (unitsPerMeter) => this.reliefDatumZAndScale(frame, unitsPerMeter),
     );
     if (kitTilesChanged) {
       this.shadowGeometryRevision += 1;
@@ -857,21 +862,24 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     let bestBuilding: { tile: GpuBuildingTile; span: EndureBuildingPickSpan; tWorld: number } | null = null;
     for (const tile of this.buildingTiles.values()) {
       if (tile.buildingSpans.length === 0 || !(tile.lastUnitsPerMeter > 0)) continue;
-      const invS = 1 / tile.lastUnitsPerMeter;
-      const lox = (ray.origin[0] - tile.lastOriginX) * invS;
-      const loy = (ray.origin[1] - tile.lastOriginY) * invS;
-      const loz = (ray.origin[2] - tile.lastOriginZ) * invS;
+      const invXY = 1 / tile.lastUnitsPerMeter;
+      const invZ = 1 / (tile.lastZScale > 0 ? tile.lastZScale : tile.lastUnitsPerMeter);
+      const lox = (ray.origin[0] - tile.lastOriginX) * invXY;
+      const loy = (ray.origin[1] - tile.lastOriginY) * invXY;
+      const loz = (ray.origin[2] - tile.lastOriginZ) * invZ;
+      const ldx = ray.dir[0] * invXY;
+      const ldy = ray.dir[1] * invXY;
+      const ldz = ray.dir[2] * invZ;
       // Coarse tile AABB reject
       if (
         tile.aabb.radius > 0 &&
-        rayIntersectAabb(lox, loy, loz, ray.dir[0], ray.dir[1], ray.dir[2], tile.aabb.minX, tile.aabb.minY, tile.aabb.minZ, tile.aabb.maxX, tile.aabb.maxY, tile.aabb.maxZ) === null
+        rayIntersectAabb(lox, loy, loz, ldx, ldy, ldz, tile.aabb.minX, tile.aabb.minY, tile.aabb.minZ, tile.aabb.maxX, tile.aabb.maxY, tile.aabb.maxZ) === null
       ) {
         continue;
       }
       for (const span of tile.buildingSpans) {
-        const tLocal = rayIntersectAabb(lox, loy, loz, ray.dir[0], ray.dir[1], ray.dir[2], span.minX, span.minY, span.minZ, span.maxX, span.maxY, span.maxZ);
-        if (tLocal === null) continue;
-        const tWorld = tLocal * tile.lastUnitsPerMeter;
+        const tWorld = rayIntersectAabb(lox, loy, loz, ldx, ldy, ldz, span.minX, span.minY, span.minZ, span.maxX, span.maxY, span.maxZ);
+        if (tWorld === null) continue;
         if (bestBuilding === null || tWorld < bestBuilding.tWorld) {
           bestBuilding = { tile, span, tWorld };
         }
@@ -901,17 +909,21 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     for (const map of [this.waterTiles, this.dynamicWaterTiles]) {
       for (const tile of map.values()) {
         if (tile.indexCount < 3 || !(tile.lastUnitsPerMeter > 0)) continue;
-        const invS = 1 / tile.lastUnitsPerMeter;
-        const lox = (ray.origin[0] - tile.lastOriginX) * invS;
-        const loy = (ray.origin[1] - tile.lastOriginY) * invS;
-        const loz = (ray.origin[2] - tile.lastOriginZ) * invS;
+        const invXY = 1 / tile.lastUnitsPerMeter;
+        const invZ = 1 / (tile.lastZScale > 0 ? tile.lastZScale : tile.lastUnitsPerMeter);
+        const lox = (ray.origin[0] - tile.lastOriginX) * invXY;
+        const loy = (ray.origin[1] - tile.lastOriginY) * invXY;
+        const loz = (ray.origin[2] - tile.lastOriginZ) * invZ;
+        const ldx = ray.dir[0] * invXY;
+        const ldy = ray.dir[1] * invXY;
+        const ldz = ray.dir[2] * invZ;
         const aabbHit = rayIntersectAabb(
           lox,
           loy,
           loz,
-          ray.dir[0],
-          ray.dir[1],
-          ray.dir[2],
+          ldx,
+          ldy,
+          ldz,
           tile.aabb.minX,
           tile.aabb.minY,
           tile.aabb.minZ - 0.5,
@@ -933,9 +945,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
               lox,
               loy,
               loz,
-              ray.dir[0],
-              ray.dir[1],
-              ray.dir[2],
+              ldx,
+              ldy,
+              ldz,
               verts[a]!,
               verts[a + 1]!,
               verts[a + 2]!,
@@ -952,7 +964,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           tileT = aabbHit;
         }
         if (tileT !== null) {
-          const tWorld = tileT * tile.lastUnitsPerMeter;
+          const tWorld = tileT;
           if (bestWater === null || tWorld < bestWater.tWorld) {
             bestWater = { tile, tWorld };
           }
@@ -1154,6 +1166,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         lastOriginY: 0,
         lastOriginZ: 0,
         lastUnitsPerMeter: 0,
+        lastZScale: 0,
         lastUsedFrame: this.frameCounter,
       });
       changed = true;
@@ -1243,6 +1256,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       lastOriginY: 0,
       lastOriginZ: 0,
       lastUnitsPerMeter: 0,
+      lastZScale: 0,
     };
   }
 
@@ -1252,16 +1266,17 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     const circum = ImmersiveMapProjection.earthCircumferenceMeters;
     for (const tile of map.values()) {
       const { x, y, unitsPerMeter } = geoToFlatWorld(tile.tileLng, tile.tileLat, flatRenderState.pan, flatRenderState.renderMapSize);
-      const z = this.reliefZAt(frame, tile.tileLng, tile.tileLat);
+      const { originZ, zScale } = this.reliefDatumZAndScale(frame, unitsPerMeter);
       tile.lastOriginX = x;
       tile.lastOriginY = y;
-      tile.lastOriginZ = z;
+      tile.lastOriginZ = originZ;
       tile.lastUnitsPerMeter = unitsPerMeter;
+      tile.lastZScale = zScale;
       const [mx, my] = ImmersiveMapProjection.worldMercator(tile.tileLat * DEG2RAD, tile.tileLng * DEG2RAD);
       const cosLat = Math.max(0.08, Math.cos(tile.tileLat * DEG2RAD));
       const originMetreX = (mx - anchor[0]) * circum * cosLat;
       const originMetreY = (anchor[1] - my) * circum * cosLat;
-      writeTileModelUniform(this.waterTileStaging, x, y, z, unitsPerMeter, originMetreX, originMetreY, unitsPerMeter, 0);
+      writeTileModelUniform(this.waterTileStaging, x, y, originZ, unitsPerMeter, originMetreX, originMetreY, unitsPerMeter, 0, zScale);
       this.device.queue.writeBuffer(tile.uniformBuffer, 0, this.waterTileStaging);
     }
   }
@@ -1288,7 +1303,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       let texture: GPUTexture | null = null;
       let texBytes = 0;
       if (mesh.texture !== undefined) {
-        const up = uploadTexture(this.device, `endure kit tex ${id}`, mesh.texture);
+        const up = this.uploadSrgbMipmappedTexture(`endure kit tex ${id}`, mesh.texture);
         texture = up.texture;
         texBytes = up.bytes;
       }
@@ -1364,8 +1379,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       for (let i = 0; i < maxCount; i++) {
         const inst = stored.instances[i]!;
         const { x, y, unitsPerMeter } = geoToFlatWorld(inst.lng, inst.lat, flatRenderState.pan, flatRenderState.renderMapSize);
-        const groundZ = this.reliefZAt(frame, inst.lng, inst.lat);
-        const z = groundZ + (inst.altitudeMeters ?? 0) * unitsPerMeter;
+        const z =
+          inst.altitudeMeters !== undefined
+            ? this.reliefZFromMetres(frame, inst.altitudeMeters, unitsPerMeter)
+            : this.reliefZAt(frame, inst.lng, inst.lat);
 
         const distWorld = Math.hypot(x - cameraEye[0], y - cameraEye[1], z - cameraEye[2]);
         const distMeters = distWorld * camMetersPerUnit;
@@ -1897,6 +1914,14 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
   // MARK: Helpers
 
+  private reliefDatumZAndScale(frame: EndureWorldFrameInput, unitsPerMeter: number): { readonly originZ: number; readonly zScale: number } {
+    return reliefDatumZAndScale(frame.relief, unitsPerMeter);
+  }
+
+  private reliefZFromMetres(frame: EndureWorldFrameInput, metres: number, unitsPerMeter: number): number {
+    return reliefZFromMetres(frame.relief, metres, unitsPerMeter);
+  }
+
   private reliefZAt(frame: EndureWorldFrameInput, lngDeg: number, latDeg: number): number {
     const relief = frame.relief;
     if (relief === undefined || !relief.isActive) return 0;
@@ -2202,54 +2227,6 @@ function createSolidTexture(device: GPUDevice, label: string, rgba: readonly [nu
   });
   device.queue.writeTexture({ texture }, new Uint8Array(rgba), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1]);
   return texture;
-}
-
-function uploadTexture(device: GPUDevice, label: string, source: EndureTextureSource): { readonly texture: GPUTexture; readonly bytes: number } {
-  if ("png" in source) {
-    const decoded = decodePngRgba(source.png);
-    const width = Math.max(1, decoded.width);
-    const height = Math.max(1, decoded.height);
-    const texture = device.createTexture({
-      label,
-      size: [width, height],
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    device.queue.writeTexture(
-      { texture },
-      decoded.rgba.buffer as ArrayBuffer,
-      { offset: decoded.rgba.byteOffset, bytesPerRow: width * 4, rowsPerImage: height },
-      [width, height],
-    );
-    return { texture, bytes: width * height * 4 };
-  }
-  if ("rgba" in source) {
-    const width = Math.max(1, source.width);
-    const height = Math.max(1, source.height);
-    const texture = device.createTexture({
-      label,
-      size: [width, height],
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    device.queue.writeTexture(
-      { texture },
-      source.rgba.buffer as ArrayBuffer,
-      { offset: source.rgba.byteOffset, bytesPerRow: width * 4, rowsPerImage: height },
-      [width, height],
-    );
-    return { texture, bytes: width * height * 4 };
-  }
-  const width = Math.max(1, source.width);
-  const height = Math.max(1, source.height);
-  const texture = device.createTexture({
-    label,
-    size: [width, height],
-    format: "rgba8unorm",
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-  });
-  device.queue.copyExternalImageToTexture({ source }, { texture }, [width, height]);
-  return { texture, bytes: width * height * 4 };
 }
 
 function destroyBuildingTile(tile: GpuBuildingTile): void {

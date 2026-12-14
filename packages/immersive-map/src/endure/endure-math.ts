@@ -90,6 +90,46 @@ export function flatWorldToGeo(xWorld: number, yWorld: number, flatRenderPan: Ve
   return { lng, lat: latRad * RAD2DEG };
 }
 
+/** Minimal relief datum slice needed for Endure absolute-elevation -> render-world Z math. */
+export interface EndureReliefDatum {
+  readonly isActive: boolean;
+  readonly datumMetres: number;
+  readonly strength: number;
+  readonly worldUnitsPerMetre: number;
+}
+
+/**
+ * Returns `{ originZ, zScale }` for tile-local meshes whose vertices or instances
+ * already store absolute sea-level metres in `pos.z` (`worldZ = originZ + pos.z * zScale`).
+ * Matches `ImmersiveMapCore/crates/map-render/src/endure/geometry.rs::tile_local_model_matrix`.
+ */
+export function reliefDatumZAndScale(
+  relief: EndureReliefDatum | undefined,
+  unitsPerMeter: number,
+): { readonly originZ: number; readonly zScale: number } {
+  if (relief !== undefined && relief.isActive) {
+    const zScale = relief.strength * relief.worldUnitsPerMetre;
+    return { originZ: -relief.datumMetres * zScale, zScale };
+  }
+  return { originZ: 0, zScale: unitsPerMeter };
+}
+
+/**
+ * Converts an absolute sea-level elevation in metres into render-world Z matching
+ * `GroundReliefFrame` (`(metres - datumMetres) * strength * worldUnitsPerMetre`).
+ * Matches `ImmersiveMapCore/crates/map-render/src/endure/geometry.rs::geo_to_flat_world`.
+ */
+export function reliefZFromMetres(
+  relief: EndureReliefDatum | undefined,
+  metres: number,
+  unitsPerMeter: number,
+): number {
+  if (relief !== undefined && relief.isActive) {
+    return (metres - relief.datumMetres) * relief.strength * relief.worldUnitsPerMetre;
+  }
+  return metres * unitsPerMeter;
+}
+
 /**
  * Writes a column-major 4x4 tile model matrix (local Z-up metres -> render world)
  * plus `originAndScale` (`vec4f`) into `out` (20 floats = 80 bytes).
@@ -104,6 +144,7 @@ export function writeTileModelUniform(
   extraY = originY,
   extraZ = originZ,
   extraW = unitsPerMeter,
+  zScale = unitsPerMeter,
 ): void {
   out[0] = unitsPerMeter;
   out[1] = 0;
@@ -117,7 +158,7 @@ export function writeTileModelUniform(
 
   out[8] = 0;
   out[9] = 0;
-  out[10] = unitsPerMeter;
+  out[10] = zScale;
   out[11] = 0;
 
   out[12] = originX;

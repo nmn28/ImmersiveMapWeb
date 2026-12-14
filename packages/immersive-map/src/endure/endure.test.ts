@@ -1,6 +1,7 @@
 // Copyright (c) 2025-2026 Endure / ImmersiveMapWeb.
 // SPDX-License-Identifier: MIT
 
+import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
 import { planSettingsApplication } from "../configuration/settings-application-planner.ts";
 import { ReplacedBuildings, SceneModelFrameState } from "../render/core/scene-model-frame-state.ts";
@@ -22,9 +23,13 @@ import {
   rayIntersectAabb,
   rayIntersectSphere,
   rayIntersectTriangle,
+  reliefDatumZAndScale,
+  reliefZFromMetres,
   resolveInstanceMaxDistance,
   writeEndureInstanceRecord,
+  writeTileModelUniform,
 } from "./endure-math.ts";
+import { kitTileAabbWithinDistance } from "./endure-kit-tiles.ts";
 import {
   applyEndureEnvironmentToSettings,
   defaultEndureEnvironment,
@@ -350,5 +355,76 @@ describe("SceneModelsController pitch/roll/bearing & setPose", () => {
     expect(presented.coordinate.longitude).toBeCloseTo(-122.42, 6);
     expect(presented.altitudeMeters).toBe(5);
     expect(store.hasActiveAnimations).toBe(false);
+  });
+});
+
+describe("Endure 3D night shaders, sRGB prop upload, and relief datum grounding", () => {
+  test("Bug 1: endure-kit-tiles.wgsl implements per-window 2.5m x 3.2m grid matching endure-buildings.wgsl", () => {
+    const kitTilesWgsl = readFileSync(new URL("./endure-kit-tiles.wgsl", import.meta.url), "utf8");
+    const buildingsWgsl = readFileSync(new URL("./endure-buildings.wgsl", import.meta.url), "utf8");
+
+    expect(kitTilesWgsl).toContain("facadeHash21(windowCell + vec2f(in.instSeed * 100.0, 0.0)) < litShare");
+    expect(kitTilesWgsl).toContain("vec2f(floor(horiz / 2.5), floor(max(in.localPos.z, 0.0) / 3.2))");
+    expect(kitTilesWgsl).toContain("smoothstep(22.0, 26.0, h)");
+    expect(kitTilesWgsl).toContain("vec3f(0.15, 0.17, 0.22)");
+    expect(kitTilesWgsl).toContain("mix(vec3f(1.0, 0.77, 0.42), vec3f(0.81, 0.89, 1.0)");
+    expect(buildingsWgsl).toContain("smoothstep(22.0, 26.0, h)");
+    expect(buildingsWgsl).toContain("vec3f(0.15, 0.17, 0.22)");
+  });
+
+  test("Bug 2: syncInstancedAssets uploads rgba8unorm-srgb and endure-kits.wgsl has moonlit nightFill + linear_to_srgb", () => {
+    const kitsWgsl = readFileSync(new URL("./endure-kits.wgsl", import.meta.url), "utf8");
+    const subsystemTs = readFileSync(new URL("./endure-world-subsystem.ts", import.meta.url), "utf8");
+
+    expect(kitsWgsl).toContain("let nightFill = mix(vec3f(0.55, 0.62, 0.74), vec3f(0.88, 0.92, 1.0), hemi * 0.6 + ndotl * 0.4);");
+    expect(kitsWgsl).toContain("let nightLight = max(direct + ambient, nightFill * 0.85) + flash;");
+    expect(kitsWgsl).toContain("return vec4f(linear_to_srgb(color), tex.a);");
+    expect(subsystemTs).toContain("this.uploadSrgbMipmappedTexture(`endure kit tex ${id}`, mesh.texture)");
+    expect(subsystemTs).not.toContain("uploadTexture(this.device");
+  });
+
+  test("Bug 3: reliefDatumZAndScale & reliefZFromMetres ground Mountain View buildings and props at 0.000 m delta", () => {
+    const u = 0.0000125; // representative worldUnitsPerMetre at z16 Mountain View
+    const mvRelief = {
+      isActive: true,
+      datumMetres: 16.6,
+      strength: 1.0,
+      worldUnitsPerMetre: u,
+    };
+
+    // Procedural buildings, kit tiles, and ground water encode absolute sea-level metres in pos.z.
+    const { originZ, zScale } = reliefDatumZAndScale(mvRelief, u);
+    const tileUbo = new Float32Array(20);
+    writeTileModelUniform(tileUbo, 10, 20, originZ, u, 10, 20, originZ, u, zScale);
+    expect(tileUbo[10]).toBe(Math.fround(u));
+    expect(tileUbo[14]).toBe(Math.fround(-16.6 * u));
+
+    // Building base at 16.6 m sea-level elevation lands at worldZ = 0.0 (exact match to GroundReliefFrame).
+    const buildingBaseWorldZ = tileUbo[14]! + 16.6 * tileUbo[10]!;
+    const groundReliefZ = (16.6 - mvRelief.datumMetres) * mvRelief.strength * mvRelief.worldUnitsPerMetre;
+    expect(Math.abs(buildingBaseWorldZ - groundReliefZ) / u).toBeLessThan(1e-5);
+    expect(Math.abs(originZ + 16.6 * zScale - groundReliefZ) / u).toBeLessThan(1e-9);
+
+    // Building on a 56.6 m hill with 2x relief exaggeration matches GroundReliefFrame exactly (0.000 m delta).
+    const exagRelief = { ...mvRelief, strength: 2.0 };
+    const exag = reliefDatumZAndScale(exagRelief, u);
+    const hillBuildingZ = exag.originZ + 56.6 * exag.zScale;
+    const hillGroundZ = (56.6 - exagRelief.datumMetres) * exagRelief.strength * exagRelief.worldUnitsPerMetre;
+    expect(Math.abs(hillBuildingZ - hillGroundZ) / u).toBeLessThan(1e-9);
+
+    // Instanced prop / Koppen tree with altitudeMeters = 16.6 m lands at worldZ = 0.0 (NOT +16.6 m floating!).
+    const propWorldZ = reliefZFromMetres(mvRelief, 16.6, u);
+    expect(Math.abs(propWorldZ - groundReliefZ) / u).toBeLessThan(1e-9);
+
+    // Kit tile AABB distance check uses originZ + z * zScale so elevated tiles near camera are not culled.
+    expect(
+      kitTileAabbWithinDistance(0, 0, exag.originZ, u, [-50, -50, 56.6], [50, 50, 80], 0, 0, hillGroundZ, 1 / u, 600, exag.zScale),
+    ).toBe(true);
+
+    // Inactive relief falls back to originZ = 0, zScale = unitsPerMeter.
+    const flat = reliefDatumZAndScale({ ...mvRelief, isActive: false }, u);
+    expect(flat.originZ).toBe(0);
+    expect(flat.zScale).toBe(u);
+    expect(reliefZFromMetres(undefined, 12, u)).toBeCloseTo(12 * u, 12);
   });
 });
