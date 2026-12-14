@@ -5,6 +5,7 @@ import { type Mat4, mat4Identity, mat4Multiply, mat4TransformInto } from "../../
 import { quatToMat4 } from "../../math/quaternion.ts";
 import type { Vec3 } from "../../math/vec.ts";
 import type { SceneModelAssetFormat } from "../immersive-map-scene-model.ts";
+import { decodeMeshoptBufferView } from "../model-wasm.ts";
 import {
   type SceneModelAssetData,
   type SceneModelAssetIO,
@@ -611,11 +612,24 @@ interface GltfAccessor {
   };
 }
 
+interface GltfMeshoptBufferViewExtension {
+  buffer: number;
+  byteOffset?: number;
+  byteLength: number;
+  byteStride: number;
+  count: number;
+  mode: string;
+  filter?: string;
+}
+
 interface GltfBufferView {
   buffer: number;
   byteOffset?: number;
   byteLength: number;
   byteStride?: number;
+  extensions?: {
+    EXT_meshopt_compression?: GltfMeshoptBufferViewExtension;
+  };
 }
 
 interface GltfPrimitive {
@@ -625,9 +639,19 @@ interface GltfPrimitive {
   mode?: number;
 }
 
+interface GltfTextureTransform {
+  offset?: number[];
+  rotation?: number;
+  scale?: number[];
+  texCoord?: number;
+}
+
 interface GltfTextureInfo {
   index: number;
   texCoord?: number;
+  extensions?: {
+    KHR_texture_transform?: GltfTextureTransform;
+  };
 }
 
 interface GltfMaterial {
@@ -663,7 +687,8 @@ interface GltfDocument {
   meshes?: { primitives?: GltfPrimitive[] }[];
   accessors?: GltfAccessor[];
   bufferViews?: GltfBufferView[];
-  buffers?: { uri?: string; byteLength: number }[];
+  buffers?: { uri?: string; byteLength: number; extensions?: { EXT_meshopt_compression?: { fallback?: boolean } } }[];
+  skins?: { joints?: number[] }[];
   materials?: GltfMaterial[];
   textures?: GltfTexture[];
   images?: GltfImage[];
@@ -678,7 +703,9 @@ const glbBinaryChunk = 0x004e4942;
 function isSupportedRequiredExtension(name: string): boolean {
   return (
     name === "KHR_mesh_quantization" ||
+    name === "KHR_texture_transform" ||
     name === "KHR_lights_punctual" ||
+    name === "EXT_meshopt_compression" ||
     name === "EXT_texture_webp" ||
     name === "EXT_texture_avif" ||
     name.startsWith("KHR_materials_")
@@ -714,6 +741,7 @@ class GltfReader<Image> {
   private readonly accessorCache = new Map<number, Float32Array>();
   private readonly jointsAccessorCache = new Map<number, Uint16Array>();
   private readonly weightsAccessorCache = new Map<number, Float32Array>();
+  private readonly meshoptBufferViewCache = new Map<number, DataView>();
 
   constructor(
     readonly document: GltfDocument,
@@ -726,10 +754,32 @@ class GltfReader<Image> {
     throw new SceneModelAssetLoadError("meshConversionFailed", this.url, message);
   }
 
-  /** The bytes of a buffer view, checked against its buffer. */
+  /** The bytes of a buffer view, checked against its buffer (decoding `EXT_meshopt_compression` when present). */
   bufferView(index: number): { view: DataView; stride: number | undefined } {
     const bufferView = this.document.bufferViews?.[index];
     if (bufferView === undefined) this.fail(`bufferView ${index} is missing`);
+    const meshopt = bufferView.extensions?.EXT_meshopt_compression;
+    if (meshopt !== undefined) {
+      let decodedView = this.meshoptBufferViewCache.get(index);
+      if (decodedView === undefined) {
+        const srcBuffer = this.buffers[meshopt.buffer];
+        if (srcBuffer === undefined) this.fail(`meshopt source buffer ${meshopt.buffer} is missing`);
+        const srcOffset = meshopt.byteOffset ?? 0;
+        if (!(srcOffset >= 0) || !(meshopt.byteLength >= 0) || srcOffset + meshopt.byteLength > srcBuffer.byteLength) {
+          this.fail(`meshopt bufferView ${index} is out of its buffer`);
+        }
+        const encoded = new Uint8Array(srcBuffer, srcOffset, meshopt.byteLength);
+        let decoded: Uint8Array;
+        try {
+          decoded = decodeMeshoptBufferView(meshopt.mode, meshopt.filter ?? "NONE", meshopt.count, meshopt.byteStride, encoded);
+        } catch (error) {
+          this.fail(`meshopt decode failed on bufferView ${index}: ${errorMessage(error)}`);
+        }
+        decodedView = new DataView(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+        this.meshoptBufferViewCache.set(index, decodedView);
+      }
+      return { view: decodedView, stride: bufferView.byteStride ?? meshopt.byteStride };
+    }
     const buffer = this.buffers[bufferView.buffer];
     if (buffer === undefined) this.fail(`buffer ${bufferView.buffer} is missing`);
     const byteOffset = bufferView.byteOffset ?? 0;
@@ -950,10 +1000,17 @@ class GltfReader<Image> {
     return list;
   }
 
-  /** The texture coordinate set a material's base color reads. */
+  /** The texture coordinate set a material's base color reads (`KHR_texture_transform.texCoord` takes precedence). */
   baseColorTexCoord(materialIndex: number | undefined): number {
     if (materialIndex === undefined) return 0;
-    return this.document.materials?.[materialIndex]?.pbrMetallicRoughness?.baseColorTexture?.texCoord ?? 0;
+    const texInfo = this.document.materials?.[materialIndex]?.pbrMetallicRoughness?.baseColorTexture;
+    return texInfo?.extensions?.KHR_texture_transform?.texCoord ?? texInfo?.texCoord ?? 0;
+  }
+
+  /** Optional `KHR_texture_transform` applied to the material's base color texture coordinates. */
+  baseColorTextureTransform(materialIndex: number | undefined): GltfTextureTransform | undefined {
+    if (materialIndex === undefined) return undefined;
+    return this.document.materials?.[materialIndex]?.pbrMetallicRoughness?.baseColorTexture?.extensions?.KHR_texture_transform;
   }
 
   /** Converts a glTF mesh into rigid and/or skinned builders, one submesh per triangle primitive. */
@@ -977,8 +1034,27 @@ class GltfReader<Image> {
       const normals = normalAccessor === undefined ? null : this.accessor(normalAccessor);
       if (normals !== null && (normals.componentCount !== 3 || normals.count < vertexCount)) this.fail("NORMAL does not match POSITION");
       const uvAccessor = primitive.attributes[`TEXCOORD_${this.baseColorTexCoord(primitive.material)}`];
-      const uvs = uvAccessor === undefined ? null : this.accessor(uvAccessor);
-      if (uvs !== null && (uvs.componentCount !== 2 || uvs.count < vertexCount)) this.fail("TEXCOORD does not match POSITION");
+      const rawUvs = uvAccessor === undefined ? null : this.accessor(uvAccessor);
+      if (rawUvs !== null && (rawUvs.componentCount !== 2 || rawUvs.count < vertexCount)) this.fail("TEXCOORD does not match POSITION");
+      const texTransform = this.baseColorTextureTransform(primitive.material);
+      let uvs = rawUvs;
+      if (rawUvs !== null && texTransform !== undefined) {
+        const ox = texTransform.offset?.[0] ?? 0;
+        const oy = texTransform.offset?.[1] ?? 0;
+        const sx = texTransform.scale?.[0] ?? 1;
+        const sy = texTransform.scale?.[1] ?? 1;
+        const rot = texTransform.rotation ?? 0;
+        const cosR = Math.cos(rot);
+        const sinR = Math.sin(rot);
+        const transformed = new Float32Array(vertexCount * 2);
+        for (let v = 0; v < vertexCount; v++) {
+          const u0 = rawUvs.data[v * 2]!;
+          const v0 = rawUvs.data[v * 2 + 1]!;
+          transformed[v * 2] = sx * cosR * u0 + sy * sinR * v0 + ox;
+          transformed[v * 2 + 1] = -sx * sinR * u0 + sy * cosR * v0 + oy;
+        }
+        uvs = { data: transformed, count: vertexCount, componentCount: 2 };
+      }
 
       const jointsAccessor = primitive.attributes.JOINTS_0;
       const weightsAccessor = primitive.attributes.WEIGHTS_0;
@@ -1183,6 +1259,7 @@ async function parseGltf<Image>(source: SceneModelAssetSource, io: SceneModelAss
     (document.buffers ?? []).map(async (buffer, index) => {
       if (buffer.uri === undefined) {
         if (index === 0 && container.binary !== null) return container.binary;
+        if (buffer.extensions?.EXT_meshopt_compression?.fallback === true) return new ArrayBuffer(0);
         throw new SceneModelAssetLoadError("unreadableAsset", url, `buffer ${index} has no data`);
       }
       try {
@@ -1290,9 +1367,11 @@ async function parseGltf<Image>(source: SceneModelAssetSource, io: SceneModelAss
     return { vertices: arrays.vertices, indices: arrays.indices, localTransform, submeshes: arrays.submeshes, isSkinned };
   });
 
+  const jointCount = document.skins?.[0]?.joints?.length;
   return {
     meshes,
     bounds: assetBounds(instances.map(({ builder, localTransform }) => ({ localTransform, minimum: builder.minimum, maximum: builder.maximum }))),
+    ...(jointCount !== undefined ? { jointCount } : {}),
   };
 }
 

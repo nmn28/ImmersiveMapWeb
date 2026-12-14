@@ -74,6 +74,8 @@ export interface SceneModelAssetData<Image = SceneModelImage> {
    * bounding box. One unit is one meter, +Y is up.
    */
   readonly bounds: { readonly minimum: Vec3; readonly maximum: Vec3 };
+  /** Total joint count from the primary glTF skin when present (`undefined` for unskinned assets). */
+  readonly jointCount?: number;
 }
 
 /** The canonical vertex layout, the Swift `SceneModelAssetLoader` constants. */
