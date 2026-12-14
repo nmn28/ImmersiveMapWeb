@@ -9,6 +9,10 @@ export type EndureTextureSource =
       readonly rgba: Uint8Array;
       readonly width: number;
       readonly height: number;
+    }
+  | {
+      /** Raw PNG bytes decoded byte-exact to unpremultiplied RGBA8 via `model_wasm` (preserving exact alpha glass mask). */
+      readonly png: Uint8Array;
     };
 
 /** Screen-space dithered cutout around the user's avatar so foreground buildings/props never occlude them. */
@@ -130,6 +134,8 @@ export interface EndureProceduralBuildingTileInput {
   readonly opaqueIndices: Uint32Array;
   readonly contactIndices: Uint32Array;
   readonly buildingSpans?: readonly EndureBuildingPickSpan[];
+  /** Optional GPU memory budget in bytes for LRU eviction of oldest off-screen procedural building tiles. */
+  readonly byteBudgetBytes?: number;
 }
 
 /** Input payload for `map.endure.upsertGroundWaterTile(...)`. */

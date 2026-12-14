@@ -21,6 +21,7 @@ import { groundFlatteningGrid, resolvedGroundFlatteningFromTileZoom, resolvedMax
 import { TileArchiveDepths } from "../tile/loading/archive-depths.ts";
 import { tileSourceDepth, tileSourceRevision, workerTileSource } from "../tile/loading/tile-source.ts";
 import { initFrameWasm } from "../frame/frame-wasm.ts";
+import { initModelWasm } from "../scene-models/model-wasm.ts";
 import { TilePaletteFrame } from "../tile/palette/tile-palette.ts";
 import type { ImmersiveMapCameraPosition } from "../camera/immersive-map-camera-position.ts";
 import { writeGpuCameraUniform, CAMERA_UNIFORM_BYTE_LENGTH } from "../camera/camera-uniform.ts";
@@ -520,7 +521,7 @@ export class ImmersiveMapRenderer {
     let pinsLoading: Promise<PinResources> | undefined;
     try {
       // All a first frame needs: the device and the frame Wasm module (the planner).
-      const [gpu] = await Promise.all([gpuLoading, initFrameWasm()]);
+      const [gpu] = await Promise.all([gpuLoading, initFrameWasm(), initModelWasm()]);
       const sampleCount = settings.postProcessing.multisampleCount > 1 ? 4 : 1;
       const pipelineContext = { device: gpu.device, colorFormat: gpu.colorFormat, depthStencilFormat: gpu.depthStencilFormat, sampleCount };
       const pipelines = new FlatTilePipelines(pipelineContext);

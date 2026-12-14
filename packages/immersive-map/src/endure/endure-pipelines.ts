@@ -185,6 +185,7 @@ export class EndurePipelines {
   readonly postSsaoLayout: GPUBindGroupLayout;
   readonly postBloomLayout: GPUBindGroupLayout;
   readonly linearSampler: GPUSampler;
+  readonly nearestSampler: GPUSampler;
   readonly repeatSampler: GPUSampler;
   private built: EndureBuiltPipelines | undefined;
 
@@ -202,6 +203,7 @@ export class EndurePipelines {
         { binding: 2, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
         { binding: 3, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
         { binding: 4, visibility: frag, sampler: { type: "filtering" } },
+        { binding: 5, visibility: frag, sampler: { type: "filtering" } },
       ],
     });
     this.buildingTileLayout = device.createBindGroupLayout({
@@ -283,6 +285,15 @@ export class EndurePipelines {
       minFilter: "linear",
       magFilter: "linear",
       mipmapFilter: "linear",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge",
+    });
+
+    this.nearestSampler = device.createSampler({
+      label: "endure nearest clamp",
+      minFilter: "nearest",
+      magFilter: "nearest",
+      mipmapFilter: "nearest",
       addressModeU: "clamp-to-edge",
       addressModeV: "clamp-to-edge",
     });

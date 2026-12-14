@@ -107,6 +107,7 @@ export class ImmersiveMapEndureController {
     readonly revision: number;
   } | null = null;
   private readonly buildingTilesMap = new Map<string, StoredBuildingTile>();
+  private proceduralBuildingBudgetBytesValue: number | null = null;
   private readonly waterTilesMap = new Map<string, StoredWaterTile>();
   private readonly dynamicWaterMap = new Map<string, StoredDynamicWaterMesh>();
   private readonly instancedAssetsMap = new Map<string, StoredInstancedAsset>();
@@ -158,6 +159,16 @@ export class ImmersiveMapEndureController {
   /** @internal Stored procedural building tiles. */
   get proceduralBuildingTiles(): ReadonlyMap<string, StoredBuildingTile> {
     return this.buildingTilesMap;
+  }
+
+  /** @internal Optional procedural building GPU memory budget in bytes (`null` = unbounded). */
+  get proceduralBuildingBudgetBytes(): number | null {
+    return this.proceduralBuildingBudgetBytesValue;
+  }
+
+  /** @internal Removes a procedural building tile evicted by GPU LRU budget enforcement. */
+  evictProceduralBuildingTile(key: string): void {
+    this.buildingTilesMap.delete(key);
   }
 
   /** @internal Stored ground water tiles. */
@@ -313,14 +324,26 @@ export class ImmersiveMapEndureController {
 
   // MARK: Procedural Buildings
 
-  /** Uploads the shared building palette texture and facade atlas v2 texture. */
-  setProceduralBuildingTextures(palette: EndureTextureSource, facadeAtlas: EndureTextureSource): void {
+  /**
+   * Uploads the shared building palette texture and facade atlas v2 texture.
+   * Returns `false` if either source is null, invalid, or empty.
+   */
+  setProceduralBuildingTextures(palette: EndureTextureSource, facadeAtlas: EndureTextureSource): boolean {
+    if (!isValidEndureTextureSource(palette) || !isValidEndureTextureSource(facadeAtlas)) {
+      return false;
+    }
     this.buildingTextures = { palette, facadeAtlas, revision: ++this.revisionCounter };
     this.host?.requestFrame();
+    return true;
   }
 
   /** Inserts or replaces a procedural building tile mesh and optional pick spans. */
   upsertProceduralBuildingTile(tile: EndureProceduralBuildingTileInput): void {
+    if (tile.byteBudgetBytes !== undefined && Number.isFinite(tile.byteBudgetBytes) && tile.byteBudgetBytes > 0) {
+      this.proceduralBuildingBudgetBytesValue = Math.trunc(tile.byteBudgetBytes);
+    }
+    // Re-insert so Map iteration order tracks LRU recency (oldest first).
+    this.buildingTilesMap.delete(tile.key);
     this.buildingTilesMap.set(tile.key, { input: tile, revision: ++this.revisionCounter });
     this.host?.requestFrame();
   }
@@ -589,4 +612,23 @@ export class ImmersiveMapEndureController {
   private syncContinuousState(): void {
     this.host?.syncContinuousRendering(this.needsContinuousRendering);
   }
+}
+
+/** Validates that a texture source is non-null and has positive dimensions or non-empty PNG bytes. */
+export function isValidEndureTextureSource(source: EndureTextureSource | null | undefined): source is EndureTextureSource {
+  if (source === null || source === undefined || typeof source !== "object") return false;
+  if ("png" in source) {
+    return source.png instanceof Uint8Array && source.png.byteLength >= 8;
+  }
+  if ("rgba" in source) {
+    return (
+      source.rgba instanceof Uint8Array &&
+      Number.isFinite(source.width) &&
+      Number.isFinite(source.height) &&
+      source.width > 0 &&
+      source.height > 0 &&
+      source.rgba.byteLength >= source.width * source.height * 4
+    );
+  }
+  return Number.isFinite(source.width) && Number.isFinite(source.height) && source.width > 0 && source.height > 0;
 }

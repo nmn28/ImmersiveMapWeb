@@ -15,7 +15,7 @@ import rasterOverlaySource from "./endure-raster-overlay.wgsl?raw";
 import type { EndureRasterOverlayConfig } from "./endure-types.ts";
 
 /** Maximum resident decoded GPU raster tiles across all overlays (LRU eviction). */
-export const ENDURE_MAX_RASTER_LRU_TILES = 64;
+export const ENDURE_MAX_RASTER_LRU_TILES = 96;
 
 const RASTER_UNIFORM_BYTES = 80;
 const RASTER_VERTEX_FLOATS = 5; // pos: vec3f, uv: vec2f

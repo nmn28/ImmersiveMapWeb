@@ -12,7 +12,9 @@ import type { Vec2, Vec3 } from "../math/vec.ts";
 import type { FlatRenderState, ResolvedPresentationState } from "../presentation/resolved-presentation-state.ts";
 import type { RenderLayer, RenderPassAvailability } from "../render/core/render-layer.ts";
 import type { FrameContext, FrameSetup, RenderSubsystem } from "../render/frame-engine.ts";
+import { decodePngRgba } from "../scene-models/model-wasm.ts";
 import type { SceneModelSelectionSnapshot } from "../scene-models/selection/scene-model-selection-snapshot.ts";
+import mipSource from "../scene-models/shaders/scene-model-mip.wgsl?raw";
 import { ShadowCascadeAtlas, type ShadowCascadeSlot } from "../shadows/shadow-cascade-atlas.ts";
 import { ShadowFrameState } from "../shadows/shadow-frame-state.ts";
 import type { ShadowCasterKeyPlacement } from "../shadows/shadow-map-reuse-controller.ts";
@@ -113,6 +115,7 @@ interface GpuBuildingTile {
   lastOriginY: number;
   lastOriginZ: number;
   lastUnitsPerMeter: number;
+  lastUsedFrame: number;
 }
 
 interface GpuWaterTile {
@@ -270,6 +273,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private buildingWorldGroup: GPUBindGroup;
   private buildingNearShadowGroup: GPUBindGroup;
   private buildingFarShadowGroup: GPUBindGroup;
+  private srgbMip: { readonly pipeline: GPURenderPipeline; readonly layout: GPUBindGroupLayout; readonly sampler: GPUSampler } | undefined;
+  private frameCounter = 0;
 
   private readonly kitWorldGroup: GPUBindGroup;
   private readonly kitNearShadowGroup: GPUBindGroup;
@@ -491,6 +496,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
     if (!this.isFlatThisFrame) return;
 
+    this.frameCounter += 1;
     this.syncBuildingTextures();
     this.syncBuildingTiles();
     this.syncWaterTiles();
@@ -533,7 +539,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       this.writeBuildingKitCamera(this.kitFarShadowCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, farLightPv);
     }
 
-    // 3. Update building tile transforms
+    // 3. Update building tile transforms & LRU touch for on-screen tiles
+    this.frustum.update(projectionView);
     for (const tile of this.buildingTiles.values()) {
       const { x, y, unitsPerMeter } = geoToFlatWorld(tile.tileLng, tile.tileLat, flatRenderState.pan, flatRenderState.renderMapSize);
       const z = this.reliefZAt(frame, tile.tileLng, tile.tileLat);
@@ -541,10 +548,20 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       tile.lastOriginY = y;
       tile.lastOriginZ = z;
       tile.lastUnitsPerMeter = unitsPerMeter;
+      const minX = x + tile.aabb.minX * unitsPerMeter;
+      const minY = y + tile.aabb.minY * unitsPerMeter;
+      const minZ = z + tile.aabb.minZ * unitsPerMeter;
+      const maxX = x + tile.aabb.maxX * unitsPerMeter;
+      const maxY = y + tile.aabb.maxY * unitsPerMeter;
+      const maxZ = z + tile.aabb.maxZ * unitsPerMeter;
+      if (this.frustum.isBoxVisibleXYZ(minX, minY, minZ, maxX, maxY, maxZ)) {
+        tile.lastUsedFrame = this.frameCounter;
+      }
       writeTileModelUniform(this.buildingTileStaging, x, y, z, unitsPerMeter, x, y, z, unitsPerMeter);
       this.device.queue.writeBuffer(tile.uniformBuffer, 0, this.buildingTileStaging);
       if (tile.opaqueIndexCount > 0) this.activeHasShadowCasters = true;
     }
+    this.evictProceduralBuildingTilesOverBudget();
 
     // 4. Water camera & tile transforms
     if (this.waterTiles.size > 0 || this.dynamicWaterTiles.size > 0) {
@@ -1000,8 +1017,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     if (tex === null || tex.revision === this.buildingTexturesRevision) return;
     this.paletteTex?.destroy();
     this.facadeAtlasTex?.destroy();
-    const p = uploadTexture(this.device, "endure building palette", tex.palette);
-    const f = uploadTexture(this.device, "endure facade atlas", tex.facadeAtlas);
+    const p = this.uploadSrgbMipmappedTexture("endure building palette", tex.palette);
+    const f = this.uploadSrgbMipmappedTexture("endure facade atlas", tex.facadeAtlas);
     this.paletteTex = p.texture;
     this.facadeAtlasTex = f.texture;
     this.buildingTexturesBytes = p.bytes + f.bytes;
@@ -1061,6 +1078,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         lastOriginY: 0,
         lastOriginZ: 0,
         lastUnitsPerMeter: 0,
+        lastUsedFrame: this.frameCounter,
       });
       changed = true;
     }
@@ -1863,9 +1881,135 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         { binding: 1, resource: { buffer: this.envUniformBuffer } },
         { binding: 2, resource: (this.paletteTex ?? this.defaultWhiteTex).createView() },
         { binding: 3, resource: (this.facadeAtlasTex ?? this.defaultWhiteTex).createView() },
-        { binding: 4, resource: this.pipelines.linearSampler },
+        { binding: 4, resource: this.pipelines.nearestSampler },
+        { binding: 5, resource: this.pipelines.linearSampler },
       ],
     });
+  }
+
+  /**
+   * Evicts oldest off-screen procedural building tiles when resident GPU bytes
+   * exceed `proceduralBuildingBudgetBytes` (nearest pattern: `ModelTileStore.evict`).
+   */
+  private evictProceduralBuildingTilesOverBudget(): void {
+    const budget = this.controller.proceduralBuildingBudgetBytes;
+    if (budget === null) return;
+    let totalBytes = 0;
+    for (const tile of this.buildingTiles.values()) totalBytes += tile.gpuBytes;
+    if (totalBytes <= budget) return;
+    const candidates: GpuBuildingTile[] = [];
+    for (const tile of this.buildingTiles.values()) {
+      if (tile.lastUsedFrame < this.frameCounter) candidates.push(tile);
+    }
+    candidates.sort((a, b) => a.lastUsedFrame - b.lastUsedFrame);
+    let evicted = false;
+    for (const tile of candidates) {
+      if (totalBytes <= budget) break;
+      totalBytes -= tile.gpuBytes;
+      destroyBuildingTile(tile);
+      this.buildingTiles.delete(tile.key);
+      this.controller.evictProceduralBuildingTile(tile.key);
+      evicted = true;
+    }
+    if (evicted) {
+      this.shadowGeometryRevision += 1;
+      this.shadowSentinel = null;
+    }
+  }
+
+  /**
+   * Uploads a texture as `rgba8unorm-srgb` with a full GPU mip chain using
+   * `scene-model-mip.wgsl` (nearest pattern: `SceneModelGpuMeshFactory.texture`).
+   * PNG inputs are decoded byte-exact via `model_wasm` so alpha masks stay
+   * completely unpremultiplied.
+   */
+  private uploadSrgbMipmappedTexture(label: string, source: EndureTextureSource): { readonly texture: GPUTexture; readonly bytes: number } {
+    const { device } = this;
+    let width: number;
+    let height: number;
+    let rgba: Uint8Array | null = null;
+    if ("png" in source) {
+      const decoded = decodePngRgba(source.png);
+      width = Math.max(1, decoded.width);
+      height = Math.max(1, decoded.height);
+      rgba = decoded.rgba;
+    } else if ("rgba" in source) {
+      width = Math.max(1, source.width);
+      height = Math.max(1, source.height);
+      rgba = source.rgba;
+    } else {
+      width = Math.max(1, source.width);
+      height = Math.max(1, source.height);
+    }
+    const levels = Math.floor(Math.log2(Math.max(1, width, height))) + 1;
+    const texture = device.createTexture({
+      label,
+      size: [width, height],
+      format: "rgba8unorm-srgb",
+      mipLevelCount: levels,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    if (rgba !== null) {
+      device.queue.writeTexture(
+        { texture },
+        rgba.buffer as ArrayBuffer,
+        { offset: rgba.byteOffset, bytesPerRow: width * 4, rowsPerImage: height },
+        [width, height],
+      );
+    } else {
+      device.queue.copyExternalImageToTexture({ source: source as ImageBitmap | HTMLCanvasElement }, { texture, premultipliedAlpha: false }, [width, height]);
+    }
+    let bytes = 0;
+    for (let level = 0; level < levels; level++) {
+      bytes += Math.max(1, width >> level) * Math.max(1, height >> level) * 4;
+    }
+    if (levels > 1) {
+      const mip = this.srgbMipPipeline();
+      const encoder = device.createCommandEncoder({ label: `${label} mips` });
+      for (let level = 1; level < levels; level++) {
+        const group = device.createBindGroup({
+          label: `${label} mip ${level}`,
+          layout: mip.layout,
+          entries: [
+            { binding: 0, resource: texture.createView({ baseMipLevel: level - 1, mipLevelCount: 1 }) },
+            { binding: 1, resource: mip.sampler },
+          ],
+        });
+        const pass = encoder.beginRenderPass({
+          label: `${label} mip ${level}`,
+          colorAttachments: [{ view: texture.createView({ baseMipLevel: level, mipLevelCount: 1 }), loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store" }],
+        });
+        pass.setPipeline(mip.pipeline);
+        pass.setBindGroup(0, group);
+        pass.draw(3);
+        pass.end();
+      }
+      device.queue.submit([encoder.finish()]);
+    }
+    return { texture, bytes };
+  }
+
+  private srgbMipPipeline(): { readonly pipeline: GPURenderPipeline; readonly layout: GPUBindGroupLayout; readonly sampler: GPUSampler } {
+    if (this.srgbMip !== undefined) return this.srgbMip;
+    const { device } = this;
+    const layout = device.createBindGroupLayout({
+      label: "endure srgb mip",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+      ],
+    });
+    const module = device.createShaderModule({ label: "endure srgb mip", code: mipSource });
+    const pipeline = device.createRenderPipeline({
+      label: "endure srgb mip",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      vertex: { module, entryPoint: "sceneModelMipVertex" },
+      fragment: { module, entryPoint: "sceneModelMipFragment", targets: [{ format: "rgba8unorm-srgb" }] },
+      primitive: { topology: "triangle-list" },
+    });
+    const sampler = device.createSampler({ label: "endure srgb mip", minFilter: "linear", magFilter: "linear" });
+    this.srgbMip = { pipeline, layout, sampler };
+    return this.srgbMip;
   }
 
   private makeKitFrameGroup(cameraBuffer: GPUBuffer): GPUBindGroup {
@@ -1982,6 +2126,24 @@ function createSolidTexture(device: GPUDevice, label: string, rgba: readonly [nu
 }
 
 function uploadTexture(device: GPUDevice, label: string, source: EndureTextureSource): { readonly texture: GPUTexture; readonly bytes: number } {
+  if ("png" in source) {
+    const decoded = decodePngRgba(source.png);
+    const width = Math.max(1, decoded.width);
+    const height = Math.max(1, decoded.height);
+    const texture = device.createTexture({
+      label,
+      size: [width, height],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture(
+      { texture },
+      decoded.rgba.buffer as ArrayBuffer,
+      { offset: decoded.rgba.byteOffset, bytesPerRow: width * 4, rowsPerImage: height },
+      [width, height],
+    );
+    return { texture, bytes: width * height * 4 };
+  }
   if ("rgba" in source) {
     const width = Math.max(1, source.width);
     const height = Math.max(1, source.height);
