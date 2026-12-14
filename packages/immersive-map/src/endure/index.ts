@@ -28,6 +28,21 @@ export {
 export type { DecodedMvtRouteFeature } from "./endure-mvt-routes.ts";
 export { EndureUserLocationRenderer } from "./endure-user-location.ts";
 export {
+  computeKitTileDrawCount,
+  DEFAULT_KIT_MESH_BUDGET_BYTES,
+  ENDURE_KIT_TILE_INSTANCE_FLOATS,
+  ENDURE_KIT_TILE_INSTANCE_STRIDE,
+  ENDURE_KIT_TILE_SLOT_BYTES,
+  ENDURE_KIT_TILE_VERTEX_FLOATS,
+  ENDURE_KIT_TILE_VERTEX_STRIDE,
+  EndureKitTileRenderer,
+  EndureKitTileState,
+  KIT_FULL_DENSITY_ZOOM,
+  KIT_MAX_DRAW_DISTANCE_METRES,
+  KIT_MINIMUM_ZOOM,
+  kitTileAabbWithinDistance,
+} from "./endure-kit-tiles.ts";
+export {
   ENDURE_ENVIRONMENT_UNIFORM_BYTES,
   applyEndureEnvironmentToSettings,
   defaultEndureEnvironment,
@@ -43,10 +58,14 @@ export type {
   EndureDrapedRoute,
   EndureDrapedRoutePoint,
   EndureEnvironmentConfig,
+  EndureGpuStats,
   EndureGroundWaterTileInput,
   EndureInstanceCategory,
   EndureInstanceInput,
   EndureInstancedAssetMesh,
+  EndureKitModuleMesh,
+  EndureKitTileInstancesInput,
+  EndureKitTileRange,
   EndureLightningBolt,
   EndureMvtRouteHit,
   EndureMvtRouteOverlayConfig,
@@ -59,4 +78,7 @@ export type {
   EndureUserLocation,
   EndureWeatherConfig,
   EndureWeatherSpecies,
+  ImmKitV2DirEntry,
+  ImmKitV2Directory,
+  ImmKitV2Header,
 } from "./endure-types.ts";

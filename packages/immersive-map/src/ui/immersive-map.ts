@@ -949,6 +949,8 @@ export class ImmersiveMapRenderer {
         }
       },
       getGpuBytes: () => this.endureWorld.getGpuBytes(),
+      getGpuStats: () => this.endureWorld.getGpuStats(),
+      getBuildingAndWaterGpuBytes: () => this.endureWorld.getBuildingAndWaterGpuBytes(),
       onBeforeFrame: (cb) => this.loop.onBeforeFrame(cb),
     };
     this.endure.attachHost(this.endureHost);

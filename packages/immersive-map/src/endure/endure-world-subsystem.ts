@@ -28,6 +28,7 @@ import type {
   StoredInstancedAsset,
   StoredInstancedBatch,
 } from "./endure-controller.ts";
+import { EndureKitTileRenderer } from "./endure-kit-tiles.ts";
 import { EndureMvtRouteOverlayRenderer } from "./endure-mvt-routes.ts";
 import { EndureRasterOverlayRenderer, type EndureVisibleTileTarget } from "./endure-raster-overlay.ts";
 import { EndureUserLocationRenderer } from "./endure-user-location.ts";
@@ -62,6 +63,7 @@ import {
 } from "./endure-pipelines.ts";
 import type {
   EndureBuildingPickSpan,
+  EndureGpuStats,
   EndureInstanceInput,
   EndureMvtRouteHit,
   EndurePickResult,
@@ -211,6 +213,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private readonly rasterOverlays: EndureRasterOverlayRenderer;
   private readonly mvtRouteOverlays: EndureMvtRouteOverlayRenderer;
   private readonly userLocationOverlay: EndureUserLocationRenderer;
+  private readonly kitTilesRenderer: EndureKitTileRenderer;
 
   // Shared GPU uniform buffers
   private readonly envUniformBuffer: GPUBuffer;
@@ -364,6 +367,21 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.kitWorldGroup = this.makeKitFrameGroup(this.kitWorldCameraBuffer);
     this.kitNearShadowGroup = this.makeKitFrameGroup(this.kitNearShadowCameraBuffer);
     this.kitFarShadowGroup = this.makeKitFrameGroup(this.kitFarShadowCameraBuffer);
+    const defaultWhiteKitGroup = device.createBindGroup({
+      label: "endure kit white palette",
+      layout: this.pipelines.kitTextureLayout,
+      entries: [
+        { binding: 0, resource: this.defaultWhiteTex.createView() },
+        { binding: 1, resource: this.pipelines.nearestSampler },
+      ],
+    });
+    this.kitTilesRenderer = new EndureKitTileRenderer(
+      device,
+      this.pipelines,
+      this.controller.kitTiles,
+      defaultWhiteKitGroup,
+      (label, source) => this.uploadSrgbMipmappedTexture(label, source),
+    );
 
     this.waterFrameGroup = device.createBindGroup({
       label: "endure water frame",
@@ -405,24 +423,62 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       8;
   }
 
-  /** Total GPU memory currently allocated by Endure world subsystems, in bytes. */
-  getGpuBytes(): number {
-    let total =
+  /** Resident GPU memory allocated solely for procedural buildings and water tiles, in bytes. */
+  getBuildingAndWaterGpuBytes(): number {
+    let total = this.buildingTexturesBytes;
+    for (const tile of this.buildingTiles.values()) total += tile.gpuBytes;
+    for (const tile of this.waterTiles.values()) total += tile.gpuBytes;
+    for (const tile of this.dynamicWaterTiles.values()) total += tile.gpuBytes;
+    return total;
+  }
+
+  /** Separate-category resident GPU memory and pack-building kit LRU telemetry. */
+  getGpuStats(): EndureGpuStats {
+    const buildingAndWaterBytes = this.getBuildingAndWaterGpuBytes();
+    const kitPaletteBytes = this.kitTilesRenderer.kitPaletteBytes;
+    const kitPaletteCount = this.kitTilesRenderer.kitPaletteCount;
+    const kitModuleBytes = this.kitTilesRenderer.kitModuleBytes;
+    const kitModuleCount = this.kitTilesRenderer.kitModuleCount;
+    const kitTileInstanceBytes = this.kitTilesRenderer.kitTileInstanceBytes;
+    const kitTileCount = this.kitTilesRenderer.kitTileCount;
+    const kitInstanceCount = this.kitTilesRenderer.kitInstanceCount;
+    const kitDrawnInstancesLastFrame = this.kitTilesRenderer.kitDrawnInstancesLastFrame;
+    const kitModuleEvictionsTotal = this.controller.kitTiles.kitModuleEvictionsTotal;
+    const kitCpuPackBytes = this.controller.kitTiles.kitCpuPackBytes;
+    const kitModuleRefcountedCount = this.controller.kitTiles.kitModuleRefcountedCount;
+    let propsAndOtherBytes =
       this.baseGpuBytes +
-      this.buildingTexturesBytes +
       this.lightningGpuBytes +
       this.volumeGpuBytes +
       this.postGpuBytes +
       this.rasterOverlays.getGpuBytes() +
       this.mvtRouteOverlays.getGpuBytes() +
       this.userLocationOverlay.getGpuBytes();
-    for (const tile of this.buildingTiles.values()) total += tile.gpuBytes;
-    for (const tile of this.waterTiles.values()) total += tile.gpuBytes;
-    for (const tile of this.dynamicWaterTiles.values()) total += tile.gpuBytes;
-    for (const asset of this.instancedAssets.values()) total += asset.gpuBytes;
-    for (const batch of this.instancedBatches.values()) total += batch.gpuBytes;
-    for (const route of this.routeDraws) total += route.gpuBytes;
-    return total;
+    for (const asset of this.instancedAssets.values()) propsAndOtherBytes += asset.gpuBytes;
+    for (const batch of this.instancedBatches.values()) propsAndOtherBytes += batch.gpuBytes;
+    for (const route of this.routeDraws) propsAndOtherBytes += route.gpuBytes;
+    const totalBytes = buildingAndWaterBytes + kitPaletteBytes + kitModuleBytes + kitTileInstanceBytes + propsAndOtherBytes;
+    return {
+      buildingAndWaterBytes,
+      kitPaletteBytes,
+      kitPaletteCount,
+      kitModuleBytes,
+      kitModuleCount,
+      kitTileInstanceBytes,
+      kitTileCount,
+      kitInstanceCount,
+      kitDrawnInstancesLastFrame,
+      kitModuleEvictionsTotal,
+      kitCpuPackBytes,
+      kitModuleRefcountedCount,
+      propsAndOtherBytes,
+      totalBytes,
+    };
+  }
+
+  /** Total GPU memory currently allocated by Endure world subsystems, in bytes. */
+  getGpuBytes(): number {
+    return this.getGpuStats().totalBytes;
   }
 
   /** Screen-space hit-test against visible filtered secondary MVT routes. */
@@ -589,6 +645,24 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     }
     this.updateInstancedBatches(frame, camMetersPerUnit, resolvedShadows !== undefined);
 
+    // 5b. Tree-pattern pack-building kit tiles (endure-kit-tiles.wgsl)
+    const kitTilesChanged = this.kitTilesRenderer.update(
+      this.frameCounter,
+      frame.planningZoom,
+      flatRenderState.pan,
+      flatRenderState.renderMapSize,
+      cameraEye,
+      camMetersPerUnit,
+      (lng, lat) => this.reliefZAt(frame, lng, lat),
+    );
+    if (kitTilesChanged) {
+      this.shadowGeometryRevision += 1;
+      this.shadowSentinel = null;
+    }
+    if (this.kitTilesRenderer.hasScheduledDraws) {
+      this.activeHasShadowCasters = true;
+    }
+
     // 6. Shadow reuse sentinel
     if (this.activeHasShadowCasters && this.shadowSentinel === null) {
       this.shadowSentinel = {
@@ -685,6 +759,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
     if (layer === "buildingExtrusion") {
       this.encodeProceduralBuildingsOpaque(pass);
+      this.kitTilesRenderer.encodeWorld(pass, this.kitWorldGroup);
       return;
     }
 
@@ -970,6 +1045,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.rasterOverlays.destroy();
     this.mvtRouteOverlays.destroy();
     this.userLocationOverlay.destroy();
+    this.kitTilesRenderer.destroy();
     this.envUniformBuffer.destroy();
     this.buildingWorldCameraBuffer.destroy();
     this.buildingNearShadowCameraBuffer.destroy();
@@ -1602,6 +1678,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         pass.drawIndexed(tile.opaqueIndexCount);
       }
     }
+
+    // Tree-pattern pack-building kit tile casters
+    this.kitTilesRenderer.encodeShadow(pass, isNear ? this.kitNearShadowGroup : this.kitFarShadowGroup);
 
     // Instanced kit/prop casters
     if (this.instancedBatches.size > 0) {

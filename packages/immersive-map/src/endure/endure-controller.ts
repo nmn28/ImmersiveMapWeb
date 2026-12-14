@@ -14,12 +14,16 @@ import {
   mergeEndureEnvironment,
   type ResolvedEndureEnvironment,
 } from "./endure-uniform.ts";
+import { EndureKitTileState } from "./endure-kit-tiles.ts";
 import type {
   EndureDrapedRoute,
   EndureEnvironmentConfig,
+  EndureGpuStats,
   EndureGroundWaterTileInput,
   EndureInstancedAssetMesh,
   EndureInstanceInput,
+  EndureKitModuleMesh,
+  EndureKitTileInstancesInput,
   EndureMvtRouteHit,
   EndureMvtRouteOverlayConfig,
   EndureOverlayVolume,
@@ -29,6 +33,8 @@ import type {
   EndureTextureSource,
   EndureUserLocation,
   EndureWeatherConfig,
+  ImmKitV2Directory,
+  ImmKitV2Header,
 } from "./endure-types.ts";
 
 /** Internal dynamic water mesh record held by the controller across renderer recreations. */
@@ -88,6 +94,8 @@ export interface EndureControllerRuntimeHost {
   readonly pickMvtRoutes?: (screenX: number, screenY: number, radiusPx: number) => EndureMvtRouteHit[];
   readonly setStylePreset?: (preset: EndureStylePreset) => Promise<void>;
   readonly getGpuBytes: () => number;
+  readonly getGpuStats?: () => EndureGpuStats;
+  readonly getBuildingAndWaterGpuBytes?: () => number;
   readonly onBeforeFrame: (cb: (dtSec: number, nowSec: number) => void) => () => void;
 }
 
@@ -100,7 +108,10 @@ export interface EndureControllerRuntimeHost {
  * State lives here across renderer recreations and device loss recoveries.
  */
 export class ImmersiveMapEndureController {
+  /** Active rendering backend name (`"webgpu"` on ImmersiveMapWeb). */
+  readonly backendName = "webgpu" as const;
   private env: ResolvedEndureEnvironment = defaultEndureEnvironment;
+  private readonly kitTileState = new EndureKitTileState();
   private buildingTextures: {
     readonly palette: EndureTextureSource;
     readonly facadeAtlas: EndureTextureSource;
@@ -184,6 +195,11 @@ export class ImmersiveMapEndureController {
   /** @internal Registered instanced assets. */
   get instancedAssets(): ReadonlyMap<string, StoredInstancedAsset> {
     return this.instancedAssetsMap;
+  }
+
+  /** @internal Active pack-building kit tile state. */
+  get kitTiles(): EndureKitTileState {
+    return this.kitTileState;
   }
 
   /** @internal Active instanced batches. */
@@ -424,6 +440,109 @@ export class ImmersiveMapEndureController {
     this.host?.requestFrame();
   }
 
+  // MARK: Pack-Building Kits (Tree-Pattern Instancing + IMKT v1/v2 + Refcounted LRU)
+
+  /** Registers or replaces a shared sRGB pack palette texture for pack-building kit tiles. */
+  setKitPalette(paletteId: string, texture: EndureTextureSource): boolean {
+    if (!paletteId || !isValidEndureTextureSource(texture)) return false;
+    const ok = this.kitTileState.setKitPalette(paletteId, texture);
+    if (ok) this.host?.requestFrame();
+    return ok;
+  }
+
+  /** Registers or replaces a kit module mesh (`pos3 + normal3 + uv2`, std + optional night indices). */
+  registerKitModule(moduleKey: string, paletteId: string, mesh: EndureKitModuleMesh): boolean {
+    const ok = this.kitTileState.registerKitModule(moduleKey, paletteId, mesh);
+    if (ok) this.host?.requestFrame();
+    return ok;
+  }
+
+  /** Parses and validates the 32-byte `.immkit` v2 pack header via `model_wasm`. */
+  parseImmKitV2Header(bytes: Uint8Array): ImmKitV2Header {
+    return this.kitTileState.parseImmKitV2Header(bytes);
+  }
+
+  /** Parses and validates an `.immkit` v2 directory prefix (`[0 .. dirEndOffset]`) via `model_wasm`. */
+  parseImmKitV2Directory(bytes: Uint8Array): ImmKitV2Directory {
+    return this.kitTileState.parseImmKitV2Directory(bytes);
+  }
+
+  /**
+   * Decodes one `.immkit` v2 module chunk (`codec == 0` raw or `1` deflate-raw),
+   * uploads straight to `GPUBuffer`, and drops the CPU payload immediately (`kitCpuPackBytes === 0`).
+   */
+  registerKitModuleImmKitV2Chunk(
+    moduleKey: string,
+    paletteId: string,
+    vertexCount: number,
+    stdIndexCount: number,
+    nightIndexCount: number,
+    codec: number,
+    chunkBytes: Uint8Array,
+  ): boolean {
+    const ok = this.kitTileState.registerKitModuleImmKitV2Chunk(
+      moduleKey,
+      paletteId,
+      vertexCount,
+      stdIndexCount,
+      nightIndexCount,
+      codec,
+      chunkBytes,
+    );
+    if (ok) this.host?.requestFrame();
+    return ok;
+  }
+
+  /** Legacy `.immkit` v1 pack loader: validates and retains pack bytes until `unloadKitPackImmKit`. */
+  loadKitPackImmKit(packName: string, bytes: Uint8Array): number {
+    return this.kitTileState.loadKitPackImmKit(packName, bytes);
+  }
+
+  /** Returns whether a legacy `.immkit` v1 pack named `packName` is currently loaded. */
+  hasKitPackImmKit(packName: string): boolean {
+    return this.kitTileState.hasKitPackImmKit(packName);
+  }
+
+  /** Registers one kit module zero-copy from a loaded legacy `.immkit` v1 pack. */
+  registerKitModuleFromImmKit(packName: string, moduleId: string, moduleKey: string, paletteId?: string): boolean {
+    const ok = this.kitTileState.registerKitModuleFromImmKit(packName, moduleId, moduleKey, paletteId);
+    if (ok) this.host?.requestFrame();
+    return ok;
+  }
+
+  /** Unloads a legacy `.immkit` v1 pack and frees its retained CPU bytes (`kitCpuPackBytes`). */
+  unloadKitPackImmKit(packName: string): void {
+    this.kitTileState.unloadKitPackImmKit(packName);
+  }
+
+  /** Sets the GPU LRU memory budget for cached pack-building kit module meshes (default `48 MiB`). */
+  setKitMeshBudgetBytes(budgetBytes: number): void {
+    this.kitTileState.setKitMeshBudgetBytes(budgetBytes);
+  }
+
+  /** Returns whether `moduleKey` is currently cached in the kit module GPU LRU. */
+  hasKitModule(moduleKey: string): boolean {
+    return this.kitTileState.hasKitModule(moduleKey);
+  }
+
+  /** Upserts per-tile pack-building kit instances and updates explicit module refcounts. */
+  upsertKitTileInstances(tileKey: string, input: EndureKitTileInstancesInput): void {
+    this.kitTileState.upsertKitTileInstances(tileKey, input);
+    this.host?.requestFrame();
+  }
+
+  /** Removes a kit tile's instances and releases its module refcounts (triggering LRU eviction if over budget). */
+  removeKitTileInstances(tileKey: string): void {
+    this.kitTileState.removeKitTileInstances(tileKey);
+    this.host?.requestFrame();
+  }
+
+  /** Clears all kit tile instances and releases all module refcounts. */
+  clearKitTileInstances(): void {
+    this.kitTileState.clearKitTileInstances();
+    this.host?.requestFrame();
+  }
+
   // MARK: Weather
 
   /**
@@ -600,6 +719,36 @@ export class ImmersiveMapEndureController {
   /** Total GPU memory (buffers + textures) currently allocated by Endure world subsystems, in bytes. */
   getGpuBytes(): number {
     return this.host?.getGpuBytes() ?? 0;
+  }
+
+  /** Separate-category resident GPU memory and pack-building kit LRU telemetry. */
+  getGpuStats(): EndureGpuStats {
+    if (this.host?.getGpuStats !== undefined) {
+      return this.host.getGpuStats();
+    }
+    const kitModuleBytes = this.kitTileState.totalKitModuleBytes;
+    const kitTileInstanceBytes = this.kitTileState.totalKitTileInstanceBytes;
+    return {
+      buildingAndWaterBytes: 0,
+      kitPaletteBytes: 0,
+      kitPaletteCount: this.kitTileState.palettes.size,
+      kitModuleBytes,
+      kitModuleCount: this.kitTileState.modules.size,
+      kitTileInstanceBytes,
+      kitTileCount: this.kitTileState.tiles.size,
+      kitInstanceCount: this.kitTileState.totalKitInstanceCount,
+      kitDrawnInstancesLastFrame: 0,
+      kitModuleEvictionsTotal: this.kitTileState.kitModuleEvictionsTotal,
+      kitCpuPackBytes: this.kitTileState.kitCpuPackBytes,
+      kitModuleRefcountedCount: this.kitTileState.kitModuleRefcountedCount,
+      propsAndOtherBytes: 0,
+      totalBytes: kitModuleBytes + kitTileInstanceBytes,
+    };
+  }
+
+  /** Resident GPU memory allocated solely for procedural buildings and water tiles, in bytes. */
+  getBuildingAndWaterGpuBytes(): number {
+    return this.host?.getBuildingAndWaterGpuBytes?.() ?? 0;
   }
 
   /** Tears down listeners when the map is destroyed. */

@@ -408,3 +408,81 @@ export interface EndureUserLocation {
   /** Whether the user location indicator is shown. */
   readonly visible: boolean;
 }
+
+/** Interleaved 8-float (32-byte) pack-building kit module mesh matching `endure-kit-tiles.wgsl`. */
+export interface EndureKitModuleMesh {
+  /** Interleaved `pos3 + normal3 + uv2` (`8` floats / `32` bytes per vertex). */
+  readonly vertices: Float32Array;
+  /** Standard lit triangle indices (`u32`). */
+  readonly stdIndices: Uint32Array;
+  /** Optional night-lit window triangle indices (`u32`, drawn with `kForceNightLit = true`). */
+  readonly nightIndices?: Uint32Array;
+  readonly aabbMin?: readonly [number, number, number];
+  readonly aabbMax?: readonly [number, number, number];
+}
+
+/** One contiguous module slice inside a per-tile pack-building kit instance buffer. */
+export interface EndureKitTileRange {
+  readonly moduleKey: string;
+  readonly firstInstance: number;
+  readonly instanceCount: number;
+}
+
+/** Per-tile pack-building kit instance payload matching `endure-kit-tiles.wgsl` slot-1 (64B/instance). */
+export interface EndureKitTileInstancesInput {
+  readonly tileLat: number;
+  readonly tileLng: number;
+  /** Interleaved 16-float (64-byte) instances: `row0_4 + row1_4 + row2_4 + meta_4 (flags, seed, 0, 0)`. */
+  readonly instances: Float32Array;
+  readonly ranges: readonly EndureKitTileRange[];
+  readonly aabbMin?: readonly [number, number, number];
+  readonly aabbMax?: readonly [number, number, number];
+}
+
+/** Parsed 32-byte `.immkit` v2 pack header. */
+export interface ImmKitV2Header {
+  readonly moduleCount: number;
+  readonly dirCodec: number;
+  readonly dirOffset: number;
+  readonly dirCompressedBytes: number;
+  readonly dirUncompressedBytes: number;
+  readonly dirEndOffset: number;
+}
+
+/** One module entry in an `.immkit` v2 range-friendly directory. */
+export interface ImmKitV2DirEntry {
+  readonly id: string;
+  readonly payloadOffset: number;
+  readonly compressedBytes: number;
+  readonly uncompressedBytes: number;
+  readonly vertexCount: number;
+  readonly stdIndexCount: number;
+  readonly nightIndexCount: number;
+  readonly moduleCodec: number;
+  readonly aabbMin: readonly [number, number, number];
+  readonly aabbMax: readonly [number, number, number];
+}
+
+/** Parsed `.immkit` v2 directory (header + per-module range offsets, zero retained payload bytes). */
+export interface ImmKitV2Directory {
+  readonly header: ImmKitV2Header;
+  readonly modules: readonly ImmKitV2DirEntry[];
+}
+
+/** Separate-category resident GPU memory and pack-building kit LRU telemetry. */
+export interface EndureGpuStats {
+  readonly buildingAndWaterBytes: number;
+  readonly kitPaletteBytes: number;
+  readonly kitPaletteCount: number;
+  readonly kitModuleBytes: number;
+  readonly kitModuleCount: number;
+  readonly kitTileInstanceBytes: number;
+  readonly kitTileCount: number;
+  readonly kitInstanceCount: number;
+  readonly kitDrawnInstancesLastFrame: number;
+  readonly kitModuleEvictionsTotal: number;
+  readonly kitCpuPackBytes: number;
+  readonly kitModuleRefcountedCount: number;
+  readonly propsAndOtherBytes: number;
+  readonly totalBytes: number;
+}

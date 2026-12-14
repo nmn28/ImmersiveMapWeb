@@ -7,6 +7,7 @@ import type { TilePipelineContext } from "../tile/pipelines/tile-pipeline.ts";
 import commonSource from "./endure-common.wgsl?raw";
 import buildingsSource from "./endure-buildings.wgsl?raw";
 import kitsSource from "./endure-kits.wgsl?raw";
+import kitTilesSource from "./endure-kit-tiles.wgsl?raw";
 import waterSource from "./endure-water.wgsl?raw";
 import weatherSource from "./endure-weather.wgsl?raw";
 import overlaysSource from "./endure-overlays.wgsl?raw";
@@ -109,6 +110,43 @@ const kitShadowVertexLayout: GPUVertexBufferLayout = {
   ],
 };
 
+const kitTileVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: 32,
+  stepMode: "vertex",
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 1, offset: 12, format: "float32x3" },
+    { shaderLocation: 2, offset: 24, format: "float32x2" },
+  ],
+};
+
+const kitTileShadowVertexLayout: GPUVertexBufferLayout = {
+  arrayStride: 32,
+  stepMode: "vertex",
+  attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }],
+};
+
+const kitTileInstanceLayout: GPUVertexBufferLayout = {
+  arrayStride: 64,
+  stepMode: "instance",
+  attributes: [
+    { shaderLocation: 3, offset: 0, format: "float32x4" },
+    { shaderLocation: 4, offset: 16, format: "float32x4" },
+    { shaderLocation: 5, offset: 32, format: "float32x4" },
+    { shaderLocation: 6, offset: 48, format: "float32x4" },
+  ],
+};
+
+const kitTileShadowInstanceLayout: GPUVertexBufferLayout = {
+  arrayStride: 64,
+  stepMode: "instance",
+  attributes: [
+    { shaderLocation: 3, offset: 0, format: "float32x4" },
+    { shaderLocation: 4, offset: 16, format: "float32x4" },
+    { shaderLocation: 5, offset: 32, format: "float32x4" },
+  ],
+};
+
 const waterVertexLayout: GPUVertexBufferLayout = {
   arrayStride: ENDURE_WATER_VERTEX_STRIDE,
   attributes: [
@@ -157,6 +195,9 @@ export interface EndureBuiltPipelines {
   readonly buildingShadow: GPURenderPipeline;
   readonly kitOpaque: GPURenderPipeline;
   readonly kitShadow: GPURenderPipeline;
+  readonly kitTileStd: GPURenderPipeline;
+  readonly kitTileNight: GPURenderPipeline;
+  readonly kitTileShadow: GPURenderPipeline;
   readonly water: GPURenderPipeline;
   readonly weatherPrecip: GPURenderPipeline;
   readonly weatherClouds: GPURenderPipeline;
@@ -178,6 +219,7 @@ export class EndurePipelines {
   readonly kitFrameLayout: GPUBindGroupLayout;
   readonly kitInstanceLayout: GPUBindGroupLayout;
   readonly kitTextureLayout: GPUBindGroupLayout;
+  readonly kitTileLayout: GPUBindGroupLayout;
   readonly waterFrameLayout: GPUBindGroupLayout;
   readonly waterTileLayout: GPUBindGroupLayout;
   readonly weatherFrameLayout: GPUBindGroupLayout;
@@ -228,6 +270,10 @@ export class EndurePipelines {
         { binding: 0, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
         { binding: 1, visibility: frag, sampler: { type: "filtering" } },
       ],
+    });
+    this.kitTileLayout = device.createBindGroupLayout({
+      label: "endure kit tile",
+      entries: [{ binding: 0, visibility: vert, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 80 } }],
     });
 
     this.waterFrameLayout = device.createBindGroupLayout({
@@ -318,6 +364,9 @@ export class EndurePipelines {
       buildingShadow: device.createRenderPipeline(d.buildingShadow),
       kitOpaque: device.createRenderPipeline(d.kitOpaque),
       kitShadow: device.createRenderPipeline(d.kitShadow),
+      kitTileStd: device.createRenderPipeline(d.kitTileStd),
+      kitTileNight: device.createRenderPipeline(d.kitTileNight),
+      kitTileShadow: device.createRenderPipeline(d.kitTileShadow),
       water: device.createRenderPipeline(d.water),
       weatherPrecip: device.createRenderPipeline(d.weatherPrecip),
       weatherClouds: device.createRenderPipeline(d.weatherClouds),
@@ -338,6 +387,7 @@ export class EndurePipelines {
 
     const buildingsMod = device.createShaderModule({ label: "endure buildings", code: `${commonSource}\n${buildingsSource}` });
     const kitsMod = device.createShaderModule({ label: "endure kits", code: `${commonSource}\n${kitsSource}` });
+    const kitTilesMod = device.createShaderModule({ label: "endure kit tiles", code: `${commonSource}\n${kitTilesSource}` });
     const waterMod = device.createShaderModule({ label: "endure water", code: `${commonSource}\n${waterSource}` });
     const weatherMod = device.createShaderModule({ label: "endure weather", code: `${commonSource}\n${weatherSource}` });
     const overlaysMod = device.createShaderModule({ label: "endure overlays", code: `${commonSource}\n${overlaysSource}` });
@@ -346,6 +396,8 @@ export class EndurePipelines {
     const buildingLayout = device.createPipelineLayout({ bindGroupLayouts: [this.buildingFrameLayout, this.buildingTileLayout] });
     const kitLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitInstanceLayout, this.kitTextureLayout] });
     const kitShadowLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitInstanceLayout] });
+    const kitTileLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitTileLayout, this.kitTextureLayout] });
+    const kitTileShadowLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitTileLayout] });
     const waterLayout = device.createPipelineLayout({ bindGroupLayouts: [this.waterFrameLayout, this.waterTileLayout] });
     const weatherLayout = device.createPipelineLayout({ bindGroupLayouts: [this.weatherFrameLayout] });
     const overlayLayout = device.createPipelineLayout({ bindGroupLayouts: [this.overlayFrameLayout] });
@@ -391,6 +443,31 @@ export class EndurePipelines {
         label: "endure kit shadow",
         layout: kitShadowLayout,
         vertex: { module: kitsMod, entryPoint: "vs_shadow", buffers: [kitShadowVertexLayout] },
+        primitive: noCull,
+        depthStencil: shadowDepthStencil,
+      },
+      kitTileStd: {
+        label: "endure kit tile std",
+        layout: kitTileLayout,
+        vertex: { module: kitTilesMod, entryPoint: "vs_main", buffers: [kitTileVertexLayout, kitTileInstanceLayout] },
+        fragment: { module: kitTilesMod, entryPoint: "fs_main", constants: { kForceNightLit: 0 }, targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: surfaceMaskDepthStencil(depthStencilFormat),
+        multisample,
+      },
+      kitTileNight: {
+        label: "endure kit tile night",
+        layout: kitTileLayout,
+        vertex: { module: kitTilesMod, entryPoint: "vs_main", buffers: [kitTileVertexLayout, kitTileInstanceLayout] },
+        fragment: { module: kitTilesMod, entryPoint: "fs_main", constants: { kForceNightLit: 1 }, targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: surfaceMaskDepthStencil(depthStencilFormat),
+        multisample,
+      },
+      kitTileShadow: {
+        label: "endure kit tile shadow",
+        layout: kitTileShadowLayout,
+        vertex: { module: kitTilesMod, entryPoint: "vs_shadow", buffers: [kitTileShadowVertexLayout, kitTileShadowInstanceLayout] },
         primitive: noCull,
         depthStencil: shadowDepthStencil,
       },
