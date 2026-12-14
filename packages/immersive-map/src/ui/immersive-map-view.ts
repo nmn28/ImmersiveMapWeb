@@ -51,6 +51,8 @@ export function cameraPositionFromOption(option: ImmersiveMapCameraOption, curre
 
 /** One drawn frame, as `ImmersiveMap.onFrame` reports it. */
 export interface FrameEvent {
+  /** Active rendering backend identifier. */
+  readonly backend: "webgpu";
   readonly frameNumber: number;
   /** The frame's main-thread time: camera, coverage, working set, uniforms, encoding and submit. */
   readonly cpuMilliseconds: number;
@@ -103,6 +105,7 @@ export interface FrameEventInputs {
 
 export function makeFrameEvent(inputs: FrameEventInputs): FrameEvent {
   return {
+    backend: "webgpu",
     frameNumber: inputs.frameNumber,
     cpuMilliseconds: Math.max(0, inputs.cpuEnd - inputs.cpuStart),
     gpuMilliseconds: inputs.gpuMilliseconds,

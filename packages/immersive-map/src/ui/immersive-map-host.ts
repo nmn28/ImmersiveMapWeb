@@ -78,6 +78,8 @@ function forwarded<Listener>(subscribe: (renderer: ImmersiveMapRenderer, listene
 }
 
 export class ImmersiveMap {
+  /** Active rendering backend identifier. */
+  readonly backendName = "webgpu" as const;
   /** The camera's commands (jump, fly, follow) and callbacks. */
   readonly camera: ImmersiveMapCameraController;
   /** The app's pins (`ImmersiveMapPinsController`): `map.pins.set([...])`. */
@@ -476,6 +478,24 @@ export class ImmersiveMap {
    */
   elevation(longitude: number, latitude: number): number | undefined {
     return this.renderer?.elevation(longitude, latitude);
+  }
+
+  /**
+   * Projects a geographic coordinate `{ lng, lat }` (degrees) to canvas CSS
+   * pixels `{ x, y }` (top-left origin, `+x` right, `+y` down), or `null` if
+   * behind the camera / globe horizon or before the renderer is ready.
+   */
+  projectCoordinate(coord: { readonly lng: number; readonly lat: number }): { readonly x: number; readonly y: number } | null {
+    return this.renderer?.projectCoordinate(coord) ?? this.camera.project(coord);
+  }
+
+  /**
+   * Unprojects a canvas CSS pixel point `{ x, y }` (top-left origin) to
+   * geographic `{ lng, lat }` (degrees), or `null` when off the map surface or
+   * before the renderer is ready.
+   */
+  unprojectPoint(point: { readonly x: number; readonly y: number }): { readonly lng: number; readonly lat: number } | null {
+    return this.renderer?.unprojectPoint(point) ?? this.camera.unproject(point);
   }
 
   /** Every terrain tile that lands in the relief store. Returns the function that stops the listening. */

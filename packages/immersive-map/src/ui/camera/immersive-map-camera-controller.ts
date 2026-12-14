@@ -7,6 +7,7 @@ import type { ImmersiveMapGeoPath } from "../../geo/immersive-map-geo-path.ts";
 import type { ImmersiveMapPathAnimationCurve } from "../../geo/immersive-map-path-animation-curve.ts";
 import { ImmersiveMapCameraFollowOptions } from "./immersive-map-camera-follow-options.ts";
 import type { ImmersiveMapCameraSnapshot } from "./immersive-map-camera-snapshot.ts";
+import { type MapView, viewFromCameraPosition } from "../immersive-map-view.ts";
 
 /** Live screen projection / unprojection bridge attached by `ImmersiveMapRenderer`. */
 export interface CameraProjectionHost {
@@ -193,6 +194,13 @@ export class ImmersiveMapCameraController {
 
   currentCameraPosition(): ImmersiveMapCameraPosition | null {
     return this.currentPosition;
+  }
+
+  /** Where the camera is now, as a plain `MapView` (bearing and pitch in radians). */
+  get view(): MapView {
+    return this.currentPosition === null
+      ? { center: [0, 0], zoom: 0, bearing: 0, pitch: 0 }
+      : viewFromCameraPosition(this.currentPosition);
   }
 
   currentCameraSnapshot(): ImmersiveMapCameraSnapshot | null {

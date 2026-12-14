@@ -141,6 +141,7 @@ export type {
 export * from "./configuration/index.ts";
 export * from "./style-file/index.ts";
 export { immersiveMapVersion } from "./version.ts";
+export { mapWasmUrls, preloadMapWasm } from "./wasm-preload.ts";
 // Types the public API takes and returns: paths for flights and model
 // animations, follow options, and what the relief reports around the camera.
 export { ImmersiveMapGeoPath, type GeoPathAltitudes } from "./geo/immersive-map-geo-path.ts";

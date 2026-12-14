@@ -52,6 +52,7 @@ describe("makeFrameEvent", () => {
       drawnAppLayers: 4,
     });
     expect(event).toEqual({
+      backend: "webgpu",
       frameNumber: 7,
       cpuMilliseconds: 2.5,
       gpuMilliseconds: 1.25,
