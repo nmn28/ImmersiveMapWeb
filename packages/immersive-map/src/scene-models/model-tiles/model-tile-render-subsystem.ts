@@ -66,7 +66,17 @@ import type { ModelPipelines } from "../pipelines/model-pipelines.ts";
 import type { ModelTileMesh, ModelTileUploader } from "./model-tile-mesh.ts";
 import type { ModelTileDetail } from "./model-tile-detail.ts";
 import { modelTilePlacement, wantedModelTiles } from "./model-tile-placement.ts";
-import { type ModelTileDetailZooms, modelTileDetailAtZoom, modelTileZoomOfDetail, planModelTiles } from "./model-tile-planner.ts";
+import {
+  LANDMARK_MINIMUM_ZOOM,
+  LANDMARK_VIEW_DISTANCE_METERS,
+  landmarkHorizonTiles,
+  type ModelTileDetailZooms,
+  modelTileDetailAtZoom,
+  modelTileZoomOfDetail,
+  planModelTiles,
+} from "./model-tile-planner.ts";
+import { modelTileDetailZoom } from "./model-tile-detail.ts";
+import { ImmersiveMapProjection } from "../../geo/immersive-map-projection.ts";
 import type { ModelTileStore } from "./model-tile-store.ts";
 import { runTriangleCount, type SampleGrid, sampleGrid, visibleModelRuns } from "./model-tile-culling.ts";
 import type { ModelTileTriangleCuller, TriangleCullJob } from "./model-tile-triangle-culler.ts";
@@ -84,6 +94,12 @@ export interface ModelTileFrameInput {
   readonly timeSeconds: number;
   /** The light's windows before the shadow gate (`ShadowFrameRuntime.resolvedFrameState`): what the casters are culled by. */
   readonly shadowFrameState: ShadowFrameState | undefined;
+  /** Camera center latitude in degrees (used to plan z14 ≥4.5 km landmark horizon tiles). */
+  readonly centerLatDeg?: number;
+  /** Camera center longitude in degrees (used to plan z14 ≥4.5 km landmark horizon tiles). */
+  readonly centerLonDeg?: number;
+  /** `[0, 1]` solar night factor for archive nocturnal darkening & `lmk_*` floodlight uplighting. */
+  readonly nightFactor?: number;
 }
 
 /** How the models draw, read each frame so a change of the bias or of the zooms applies live. */
@@ -102,6 +118,8 @@ interface DrawItem {
   readonly model: Mat4;
   /** Whether the tile is still partly under the ground, coming up: what is below the ground is not drawn. */
   readonly isRising: boolean;
+  /** True for Endure landmark draws (`lmk_*`): warm night floodlight uplight + 55% fog penetration. */
+  readonly isLandmark: boolean;
   readonly caster: ShadowCasterKeyPlacement;
   /** The tile's bounds on the flat world's plane: x, y of the minimum, x, y of the maximum. */
   readonly footprint: readonly [number, number, number, number];
@@ -127,6 +145,8 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
   private records: number[] = [];
   /** The frame's depth bias, the settings' at the camera's zoom (read each frame, so a change applies live): the draws and the culling take the same. */
   private depthBias = 0;
+  /** The frame's `[0, 1]` night factor for nocturnal darkening & landmark floodlight uplighting. */
+  private nightFactor = 0;
   /** How many model tiles the last frame waited for (`FrameEvent.pendingSceneModelMeshes` adds them). */
   pendingCount = 0;
   /** The level of detail the last frame showed (`modelTileDetailAtZoom`). */
@@ -146,11 +166,13 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     /** `undefined` draws every model of a tile in view, every triangle. */
     private readonly culler: ModelTileTriangleCuller | undefined,
     private readonly sampleCount: number,
+    private horizonStore?: ModelTileStore<ModelTileMesh> | undefined,
+    private horizonUploader?: ModelTileUploader | undefined,
   ) {}
 
   /** Whether a tile is still rising or being written: the frames keep coming. */
   get isActive(): boolean {
-    return this.rise.isAnimating || (this.uploader?.isUploading ?? false);
+    return this.rise.isAnimating || (this.uploader?.isUploading ?? false) || (this.horizonUploader?.isUploading ?? false);
   }
 
   update(context: FrameContext): void {
@@ -159,74 +181,185 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     this.records = [];
     this.pendingCount = 0;
     const store = this.store;
-    if (store === undefined) return;
+    const horizonStore = this.horizonStore;
+    if (store === undefined && horizonStore === undefined) return;
     this.uploader?.pump();
+    this.horizonUploader?.pump();
     const input = this.input();
     const settings = this.settings();
-    const isRaised = input.renderSurfaceMode === "flat" && context.planningZoom >= settings.zooms.minimumZoom;
+    const isNearRaised = input.renderSurfaceMode === "flat" && context.planningZoom >= settings.zooms.minimumZoom;
+    const isLandmarkRaised = input.renderSurfaceMode === "flat" && context.planningZoom >= LANDMARK_MINIMUM_ZOOM;
     const detail = modelTileDetailAtZoom(context.planningZoom, this.detail, settings.zooms);
     this.detail = detail;
-    const zoom = modelTileZoomOfDetail(detail, store.missingZooms);
+    const zoom = store !== undefined ? modelTileZoomOfDetail(detail, store.missingZooms) : undefined;
     // Below the models' zoom the map's base tiles are coarser than every
     // level and want none: nothing is loaded ahead.
-    const baseMapZoom = isRaised ? input.tileZoomLevel : Number.POSITIVE_INFINITY;
+    const baseMapZoom = isNearRaised ? input.tileZoomLevel : Number.POSITIVE_INFINITY;
     this.sceneModelState.baseMapZoom = baseMapZoom;
-    const wanted = zoom === undefined ? [] : wantedModelTiles(input.visibleTiles, zoom, baseMapZoom);
-    const tiles: Tile[] = [];
-    const seenTiles = new Set<string>();
-    for (const w of wanted) {
-      const key = tileKey(w.tile);
-      if (seenTiles.has(key)) continue;
-      seenTiles.add(key);
-      tiles.push(w.tile);
-    }
-    const { ready, pending } = store.meshes(tiles);
-    this.pendingCount = pending.length;
-    const meshesByTile = new Map<string, ModelTileMesh>();
-    for (const mesh of ready) meshesByTile.set(tileKey(mesh.tile), mesh);
-    const readyTiles = new Set(meshesByTile.keys());
-    const pendingTiles = new Set(pending.map(tileKey));
-    const plan = planModelTiles(
-      wanted,
-      (tile) => {
-        const key = tileKey(tile);
-        return readyTiles.has(key) ? "ready" : pendingTiles.has(key) ? "pending" : "absent";
-      },
-      (tile) => {
-        const mesh = store.heldMesh(tile);
-        if (mesh === undefined) return false;
-        meshesByTile.set(tileKey(tile), mesh);
-        return true;
-      },
-      this.shownTiles,
-    );
-    const state = this.sceneModelState;
-    // The buildings of these tiles wait for them: a model may stand in for
-    // some of them, and they are left out from their first frame.
-    state.pendingModelTiles = plan.waiting;
-    // Below their zoom the tiles draw nothing and stand in for no building:
-    // the buildings, if they draw there, stay whole.
-    const drawn: VisibleTile[] = isRaised ? plan.drawn : [];
-    this.shownTiles = drawn;
-    const time = input.timeSeconds;
-    // A tile of one level of detail takes the height of the tiles of another it comes in over.
-    this.rise.advance(drawn, time, settings.riseSeconds, (a, b) => a.worldWrap === b.worldWrap && tilesShareGround(a.tile, b.tile));
-    state.isRising ||= this.rise.isAnimating;
-    if (drawn.length === 0) return;
+    const nearWanted = isNearRaised && zoom !== undefined ? wantedModelTiles(input.visibleTiles, zoom, baseMapZoom) : [];
 
     this.frustum.update(input.projectionView);
     this.projectionView = input.projectionView;
+
+    // Distant-horizon landmark ring (z14 from zoom >= 12 out to >=4.5 km), deduped against nearWanted.
+    const horizonSourceStore = horizonStore ?? store;
+    const horizonMissingLow = horizonSourceStore === undefined || horizonSourceStore.missingZooms.has(modelTileDetailZoom("low"));
+    let horizonWanted: VisibleTile[] = [];
+    if (isLandmarkRaised && !horizonMissingLow && input.centerLatDeg !== undefined && input.centerLonDeg !== undefined) {
+      const centerLatRad = (input.centerLatDeg * Math.PI) / 180;
+      const maxH = 900 * ImmersiveMapProjection.worldUnitsPerMeter(centerLatRad, input.flatRenderState.renderMapSize);
+      const candidates = landmarkHorizonTiles(input.centerLatDeg, input.centerLonDeg, 0, nearWanted, LANDMARK_VIEW_DISTANCE_METERS);
+      horizonWanted = candidates.filter((cand) => {
+        const [ox, oy, size] = ImmersiveMapProjection.flatTileOriginAndSize(
+          cand.tile.x,
+          cand.tile.y,
+          cand.tile.z,
+          cand.worldWrap,
+          input.flatRenderState.pan,
+          input.flatRenderState.renderMapSize,
+        );
+        const radius = Math.hypot(size, size, maxH) * 0.5;
+        return this.frustum.isSphereVisible([ox + size * 0.5, oy + size * 0.5, maxH * 0.5], radius);
+      });
+    }
+
+    const drawnEntries: { readonly placeIn: VisibleTile; readonly landmarksOnly: boolean; readonly mesh: ModelTileMesh }[] = [];
+    const state = this.sceneModelState;
+    const waiting = new Set<string>();
+
+    if (horizonStore !== undefined) {
+      // Dedicated horizonStore: nearWanted -> primary store, horizonWanted -> horizonStore.
+      const nearMeshesByTile = new Map<string, ModelTileMesh>();
+      let nearDrawn: VisibleTile[] = [];
+      if (store !== undefined) {
+        const nearTiles: Tile[] = [];
+        const seen = new Set<string>();
+        for (const w of nearWanted) {
+          const key = tileKey(w.tile);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          nearTiles.push(w.tile);
+        }
+        const { ready, pending } = store.meshes(nearTiles);
+        this.pendingCount += pending.length;
+        for (const mesh of ready) nearMeshesByTile.set(tileKey(mesh.tile), mesh);
+        const readyTiles = new Set(nearMeshesByTile.keys());
+        const pendingTiles = new Set(pending.map(tileKey));
+        const plan = planModelTiles(
+          nearWanted,
+          (tile) => {
+            const key = tileKey(tile);
+            return readyTiles.has(key) ? "ready" : pendingTiles.has(key) ? "pending" : "absent";
+          },
+          (tile) => {
+            const mesh = store.heldMesh(tile);
+            if (mesh === undefined) return false;
+            nearMeshesByTile.set(tileKey(tile), mesh);
+            return true;
+          },
+          this.shownTiles,
+        );
+        for (const key of plan.waiting) waiting.add(key);
+        nearDrawn = isNearRaised ? plan.drawn : [];
+        this.shownTiles = nearDrawn;
+      } else {
+        this.shownTiles = [];
+      }
+
+      const horizonTiles: Tile[] = [];
+      const seenH = new Set<string>();
+      for (const w of horizonWanted) {
+        const key = tileKey(w.tile);
+        if (seenH.has(key)) continue;
+        seenH.add(key);
+        horizonTiles.push(w.tile);
+      }
+      const { ready: hReady, pending: hPending } = horizonStore.meshes(horizonTiles);
+      this.pendingCount += hPending.length;
+      const horizonMeshesByTile = new Map<string, ModelTileMesh>();
+      for (const mesh of hReady) horizonMeshesByTile.set(tileKey(mesh.tile), mesh);
+
+      for (const placeIn of nearDrawn) {
+        const mesh = nearMeshesByTile.get(tileKey(placeIn.tile));
+        if (mesh !== undefined) drawnEntries.push({ placeIn, landmarksOnly: false, mesh });
+      }
+      for (const placeIn of horizonWanted) {
+        if (nearDrawn.some((near) => near.worldWrap === placeIn.worldWrap && tilesShareGround(near.tile, placeIn.tile))) {
+          continue;
+        }
+        const mesh = horizonMeshesByTile.get(tileKey(placeIn.tile));
+        if (mesh !== undefined) drawnEntries.push({ placeIn, landmarksOnly: true, mesh });
+      }
+    } else if (store !== undefined) {
+      // Single primary store serving both near-field and distant landmark horizon.
+      const tiles: Tile[] = [];
+      const seenTiles = new Set<string>();
+      for (const w of [...nearWanted, ...horizonWanted]) {
+        const key = tileKey(w.tile);
+        if (seenTiles.has(key)) continue;
+        seenTiles.add(key);
+        tiles.push(w.tile);
+      }
+      const { ready, pending } = store.meshes(tiles);
+      this.pendingCount = pending.length;
+      const meshesByTile = new Map<string, ModelTileMesh>();
+      for (const mesh of ready) meshesByTile.set(tileKey(mesh.tile), mesh);
+      const readyTiles = new Set(meshesByTile.keys());
+      const pendingTiles = new Set(pending.map(tileKey));
+      const plan = planModelTiles(
+        nearWanted,
+        (tile) => {
+          const key = tileKey(tile);
+          return readyTiles.has(key) ? "ready" : pendingTiles.has(key) ? "pending" : "absent";
+        },
+        (tile) => {
+          const mesh = store.heldMesh(tile);
+          if (mesh === undefined) return false;
+          meshesByTile.set(tileKey(tile), mesh);
+          return true;
+        },
+        this.shownTiles,
+      );
+      for (const key of plan.waiting) waiting.add(key);
+      const nearDrawn: VisibleTile[] = isNearRaised ? plan.drawn : [];
+      this.shownTiles = nearDrawn;
+
+      for (const placeIn of nearDrawn) {
+        const mesh = meshesByTile.get(tileKey(placeIn.tile));
+        if (mesh !== undefined) drawnEntries.push({ placeIn, landmarksOnly: false, mesh });
+      }
+      for (const placeIn of horizonWanted) {
+        if (nearDrawn.some((near) => near.worldWrap === placeIn.worldWrap && tilesShareGround(near.tile, placeIn.tile))) {
+          continue;
+        }
+        const mesh = meshesByTile.get(tileKey(placeIn.tile));
+        if (mesh !== undefined) drawnEntries.push({ placeIn, landmarksOnly: true, mesh });
+      }
+    }
+
+    state.pendingModelTiles = waiting;
+    const allDrawnTiles = drawnEntries.map((entry) => entry.placeIn);
+    const time = input.timeSeconds;
+    // A tile of one level of detail takes the height of the tiles of another it comes in over.
+    this.rise.advance(allDrawnTiles, time, settings.riseSeconds, (a, b) => a.worldWrap === b.worldWrap && tilesShareGround(a.tile, b.tile));
+    state.isRising ||= this.rise.isAnimating;
+    if (drawnEntries.length === 0) return;
+
     const shadowState = input.shadowFrameState;
     if (shadowState !== undefined) this.shadowFrustum.update(ShadowFrameState.casterCullingProjectionView(shadowState));
     let replaced = state.replacedBuildings;
     const center: [number, number, number] = [0, 0, 0];
     const grid = sampleGrid(this.sampleCount);
     this.depthBias = settings.depthBias(context.planningZoom);
+    this.nightFactor = Number.isFinite(input.nightFactor) ? Math.min(Math.max(input.nightFactor!, 0), 1) : 0;
     const culledMeshes = new Set<ModelTileMesh>();
     const namedTiles = new Set<ModelTileMesh>();
-    for (const placeIn of drawn) {
-      const mesh = meshesByTile.get(tileKey(placeIn.tile));
-      if (mesh === undefined) continue;
+
+    for (const { placeIn, landmarksOnly, mesh } of drawnEntries) {
+      const hasLandmarks = mesh.landmarkModels.length > 0;
+      const hasRegular = !landmarksOnly && (mesh.regularModels.length > 0 || mesh.models.length === 0);
+      if (!hasRegular && !hasLandmarks) continue;
+
       // Drawn, in view or not: its buildings go.
       if (!namedTiles.has(mesh)) {
         namedTiles.add(mesh);
@@ -234,9 +367,6 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
       }
       const worldWrap = placeIn.worldWrap;
       const placement = modelTilePlacement(mesh.tile, worldWrap, input.flatRenderState);
-      // Coming up out of the ground whole: the tile is lowered by what is
-      // left of its tallest model's height, so its models keep their shape
-      // and the tallest tops come out first.
       const heightScale = this.rise.heightScale(placeIn, time);
       const depth = (1 - heightScale) * Math.max(mesh.boundsMaximum[2], 0) * placement.scale;
       const model = new Float64Array(16);
@@ -253,39 +383,47 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
         placement.origin[1] + mesh.boundsMaximum[1] * placement.scale,
       ] as const;
       const isRising = heightScale < 1;
-      const item: DrawItem = { mesh, model, isRising, caster: { resident: mesh, placeIn, quarters: quartersAll }, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
-      // A tile casts once it has risen.
-      if (!isRising && shadowState !== undefined && this.shadowFrustum.isSphereVisible(center, radius)) {
-        this.casterItems.push(item);
-        state.staticShadowCasters.push(item.caster);
+      const casterItem: DrawItem = { mesh, model, isRising, isLandmark: false, caster: { resident: mesh, placeIn, quarters: quartersAll }, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
+      if (!isRising && !landmarksOnly && shadowState !== undefined && this.shadowFrustum.isSphereVisible(center, radius)) {
+        this.casterItems.push(casterItem);
+        state.staticShadowCasters.push(casterItem.caster);
       }
-      if (this.frustum.isSphereVisible(center, radius)) this.addDrawItem(item, input.projectionView, context, grid, culledMeshes);
+      if (!this.frustum.isSphereVisible(center, radius)) continue;
+
+      if (hasRegular) {
+        const regItem: DrawItem = { mesh, model, isRising, isLandmark: false, caster: casterItem.caster, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
+        this.addDrawItem(regItem, input.projectionView, context, grid, culledMeshes, hasLandmarks ? mesh.regularModels : mesh.models);
+      }
+      if (hasLandmarks) {
+        const lmkItem: DrawItem = { mesh, model, isRising, isLandmark: true, caster: casterItem.caster, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
+        this.addDrawItem(lmkItem, input.projectionView, context, grid, culledMeshes, mesh.landmarkModels);
+      }
     }
     state.replacedBuildings = replaced;
     state.hasShadowCasters ||= this.casterItems.length > 0;
     state.hasDrawnModels ||= this.drawItems.length > 0;
   }
 
-  /**
-   * A tile in the world pass: the runs of its models in view and large
-   * enough, and, for a standing tile, its triangles culled on the GPU into
-   * its culled index buffer. A tile drawn twice in a frame (two world
-   * copies in view) culls for its first copy and draws its runs for the
-   * other, and a rising one draws its runs: the culled buffer is the
-   * frame's for one matrix, and a rising tile is a few frames.
-   */
-  private addDrawItem(item: DrawItem, projectionView: Mat4, context: FrameContext, grid: SampleGrid, culledMeshes: Set<ModelTileMesh>): void {
+  private addDrawItem(
+    item: DrawItem,
+    projectionView: Mat4,
+    context: FrameContext,
+    grid: SampleGrid,
+    culledMeshes: Set<ModelTileMesh>,
+    models: readonly { readonly firstIndex: number; readonly indexCount: number; readonly boundsMinimum: readonly [number, number, number]; readonly boundsMaximum: readonly [number, number, number] }[],
+  ): void {
     const { mesh } = item;
-    if (mesh.models.length === 0) {
+    if (models.length === 0) {
+      if (item.isLandmark) return;
       item.runs = [0, Math.floor(mesh.indexCount / 3)];
       item.triangleCount = item.runs[1]!;
     } else {
       mat4Multiply(this.composed, projectionView, item.model);
-      item.runs = visibleModelRuns(mesh.models, mesh.boundsMinimum, mesh.boundsMaximum, this.composed, context.drawWidth, context.drawHeight, grid);
+      item.runs = visibleModelRuns(models, mesh.boundsMinimum, mesh.boundsMaximum, this.composed, context.drawWidth, context.drawHeight, grid);
       item.triangleCount = runTriangleCount(item.runs);
     }
     if (item.triangleCount === 0) return;
-    if (this.culler !== undefined && mesh.models.length > 0 && !item.isRising && !culledMeshes.has(mesh)) {
+    if (this.culler !== undefined && models === mesh.models && mesh.models.length > 0 && !item.isRising && !culledMeshes.has(mesh)) {
       culledMeshes.add(mesh);
       item.drawsCulled = true;
     }
@@ -294,7 +432,11 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
 
   /** The world pass's records, written now so the culled draws name theirs, and the triangle culling. */
   prepareGPU(context: FrameContext, encoder: GPUCommandEncoder, timestamps: (label: string) => { timestampWrites?: GPUComputePassTimestampWrites }): void {
-    this.records = this.drawItems.map((item) => this.writeRecord(context, item.model, this.depthBias));
+    const night = this.nightFactor;
+    const uplight = night > 0.01 ? night : 0;
+    this.records = this.drawItems.map((item) =>
+      this.writeRecord(context, item.model, this.depthBias, night, item.isLandmark ? uplight : 0, item.isLandmark ? 1 : 0),
+    );
     const culler = this.culler;
     if (culler === undefined) return;
     const jobs: TriangleCullJob[] = [];
@@ -385,12 +527,22 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     }
   }
 
-  /** One draw's record: the matrix and the bias. */
-  private writeRecord(context: FrameContext, matrix: Mat4, depthBias: number): number {
+  /** One draw's record: the matrix, depth bias, and nocturnal/landmark uplight params (`ModelTileDraw`). */
+  private writeRecord(
+    context: FrameContext,
+    matrix: Mat4,
+    depthBias: number,
+    nightFactor = 0,
+    landmarkUplight = 0,
+    isLandmark = 0,
+  ): number {
     const record = context.drawParameters.allocate();
     const f = context.drawParameters.f32;
     for (let i = 0; i < 16; i++) f[record.index + i] = matrix[i]!;
     f[record.index + 16] = depthBias;
+    f[record.index + 17] = nightFactor;
+    f[record.index + 18] = landmarkUplight;
+    f[record.index + 19] = isLandmark;
     return record.instance;
   }
 
@@ -407,11 +559,22 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     this.rise.reset();
   }
 
+  /** Replaces the dedicated distant-horizon landmark archive store (`settings.landmarkArchive`). */
+  replaceHorizonArchive(store: ModelTileStore<ModelTileMesh> | undefined, uploader: ModelTileUploader | undefined): void {
+    this.horizonUploader?.destroy();
+    this.horizonStore?.destroy();
+    this.horizonStore = store;
+    this.horizonUploader = uploader;
+    this.drawItems = [];
+  }
+
   /** Lets go of every loaded tile and restarts the rise. */
   destroy(): void {
     this.culler?.destroy();
     this.uploader?.destroy();
     this.store?.destroy();
+    this.horizonUploader?.destroy();
+    this.horizonStore?.destroy();
     this.rise.reset();
   }
 }

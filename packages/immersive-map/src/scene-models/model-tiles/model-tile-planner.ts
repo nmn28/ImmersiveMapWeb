@@ -29,7 +29,7 @@
  */
 
 import { type VisibleTile, visibleTileKey } from "../../tile/placement/place-tile.ts";
-import { type Tile, tileCovers, tileKey, tileParentAt } from "../../tile/tile.ts";
+import { type Tile, tileCovers, tileKey, tileParentAt, tilesShareGround } from "../../tile/tile.ts";
 import { type ModelTileDetail, modelTileDetailRank, modelTileDetails, modelTileDetailZoom } from "./model-tile-detail.ts";
 
 /** What the store says of a wanted tile: on the GPU, on its way, or not coming this frame (the archive has no models there, or the tile failed and waits out its retry). */
@@ -150,6 +150,60 @@ export function planModelTiles(
 
   for (const [root, members] of groups(wanted, coarsestZoom)) draw(root, members);
   return plan;
+}
+
+/** Coarsest camera zoom at which distant-horizon landmarks (`lmk_*`) draw at z14. */
+export const LANDMARK_MINIMUM_ZOOM = 12;
+
+/** Distant-horizon landmark visibility radius in metres (≥4.5 km). */
+export const LANDMARK_VIEW_DISTANCE_METERS = 5500;
+
+/**
+ * Plans z14 landmark-horizon tiles covering `radiusMeters` (default 5.5 km,
+ * ≥4.5 km) around `(centerLatDeg, centerLonDeg)`, deduplicated against any
+ * tile in `nearWanted` sharing the same ground so landmarks never double-draw.
+ */
+export function landmarkHorizonTiles(
+  centerLatDeg: number,
+  centerLonDeg: number,
+  worldWrap: number,
+  nearWanted: readonly VisibleTile[],
+  radiusMeters: number = LANDMARK_VIEW_DISTANCE_METERS,
+): VisibleTile[] {
+  if (!Number.isFinite(centerLatDeg) || !Number.isFinite(centerLonDeg) || !(radiusMeters > 0)) {
+    return [];
+  }
+  const zoom = modelTileDetailZoom("low"); // z14
+  const n = 1 << zoom;
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, centerLatDeg));
+  const latRad = (clampedLat * Math.PI) / 180;
+  const cx = ((centerLonDeg + 180) / 360) * n;
+  const cy = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
+
+  // Slippy z14 tile width in metres at this latitude.
+  const tileMeters = Math.max(1, (40_075_016.686 * Math.cos(latRad)) / n);
+  const tileRadius = Math.min(8, Math.max(1, Math.ceil(radiusMeters / tileMeters)));
+  const maxDistSq = (radiusMeters / tileMeters + Math.SQRT1_2) ** 2;
+
+  const centerX = Math.floor(cx);
+  const centerY = Math.floor(cy);
+  const out: VisibleTile[] = [];
+  for (let dy = -tileRadius; dy <= tileRadius; dy++) {
+    const ty = centerY + dy;
+    if (ty < 0 || ty >= n) continue;
+    for (let dx = -tileRadius; dx <= tileRadius; dx++) {
+      if (dx * dx + dy * dy > maxDistSq) continue;
+      const rawX = centerX + dx;
+      const wrappedX = ((rawX % n) + n) % n;
+      const wrapOffset = Math.floor(rawX / n);
+      const candidate: VisibleTile = { tile: { x: wrappedX, y: ty, z: zoom }, worldWrap: worldWrap + wrapOffset };
+      if (nearWanted.some((near) => near.worldWrap === candidate.worldWrap && tilesShareGround(near.tile, candidate.tile))) {
+        continue;
+      }
+      out.push(candidate);
+    }
+  }
+  return out;
 }
 
 /** The tiles grouped by the tile of `zoom` each lies in, in its copy of the world, the groups in the order their first tile came in. */

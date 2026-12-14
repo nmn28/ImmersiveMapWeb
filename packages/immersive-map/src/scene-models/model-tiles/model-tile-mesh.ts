@@ -39,6 +39,10 @@ export class ModelTileMesh implements ModelTileStoreMesh {
    * the index buffer into whole triangles: the tile then draws whole.
    */
   readonly models: readonly ModelTileCullModel[];
+  /** Non-landmark (`!id.startsWith("lmk_")`) models in the tile. */
+  readonly regularModels: readonly ModelTileCullModel[];
+  /** Endure landmark (`id.startsWith("lmk_")`) models in the tile (uplighted + 55% fog penetration). */
+  readonly landmarkModels: readonly ModelTileCullModel[];
   /** The vertices' stored positions into tile space: the first matrix a vertex of the tile takes, column-major. */
   readonly positionMatrix: Float64Array;
   /** What the tile holds on the GPU, the cost the store budgets by. */
@@ -62,6 +66,8 @@ export class ModelTileMesh implements ModelTileStoreMesh {
     this.boundsMaximum = meta.boundsMaximum;
     this.positionMatrix = Float64Array.from(meta.positionMatrix);
     this.models = cullModels(meta);
+    this.regularModels = cullModelsByFilter(meta, (id) => !isLandmarkModelId(id));
+    this.landmarkModels = cullModelsByFilter(meta, isLandmarkModelId);
     this.costInBytes = vertexBuffer.size + indexBuffer.size + culledIndexBuffer.size + textureByteCount;
     const replaced = new Map<number, Set<number>>();
     for (const [zoom, ids] of Object.entries(meta.replacedBuildingIds)) replaced.set(Number(zoom), new Set(ids));
@@ -80,6 +86,19 @@ export class ModelTileMesh implements ModelTileStoreMesh {
     this.culledIndexBuffer.destroy();
     this.texture.destroy();
   }
+}
+
+/** Returns whether a baked model ID identifies an Endure landmark (`lmk_*`). */
+export function isLandmarkModelId(id: string): boolean {
+  return id.startsWith("lmk_");
+}
+
+function cullModelsByFilter(meta: Pick<ModelTileMeta, "indexCount" | "models">, predicate: (id: string) => boolean): ModelTileCullModel[] {
+  const filtered = meta.models
+    .filter((m) => predicate(m.id))
+    .map((m) => ({ firstIndex: m.firstIndex, indexCount: m.indexCount, boundsMinimum: m.boundsMinimum, boundsMaximum: m.boundsMaximum }));
+  const isWhole = filtered.every((m) => m.firstIndex % 3 === 0 && m.indexCount % 3 === 0 && m.firstIndex + m.indexCount <= meta.indexCount);
+  return isWhole ? filtered.sort((a, b) => a.firstIndex - b.firstIndex) : [];
 }
 
 /**

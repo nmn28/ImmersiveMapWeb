@@ -120,6 +120,7 @@ import type { ImmersiveMapSceneModelTapEvent } from "../scene-models/immersive-m
 import type { SceneModelFrameInput } from "../scene-models/scene-model-render-subsystem.ts";
 import type { ModelTileFrameInput } from "../scene-models/model-tiles/model-tile-render-subsystem.ts";
 import { GeoProjectionBasis } from "../geo/geo-projection-basis.ts";
+import { ImmersiveMapProjection } from "../geo/immersive-map-projection.ts";
 import { GeoScreenPlaceMath } from "../geo/geo-screen-place-math.ts";
 import { GeoScreenProjectionFrameConstants, GeoScreenProjectionMath, makeScreenPointOutput } from "../geo/geo-screen-projection-math.ts";
 import { LayerPickMath } from "../layers/selection/layer-pick-math.ts";
@@ -1710,6 +1711,8 @@ export class ImmersiveMapRenderer {
       relief: reliefFrame,
       tileZoomLevel: visibleContent.tileZoomLevel,
     };
+    const modelCenterLatDeg = (ImmersiveMapProjection.latitudeFromNormalizedWorldY(center[1]) * 180) / Math.PI;
+    const modelCenterLonDeg = (ImmersiveMapProjection.longitudeFromNormalizedWorldX(center[0]) * 180) / Math.PI;
     this.modelTileFrame = {
       renderSurfaceMode: presentation.renderSurfaceMode,
       planningZoom: cameraFrame.planningZoom,
@@ -1718,6 +1721,9 @@ export class ImmersiveMapRenderer {
       flatRenderState: presentation.flatRenderState,
       projectionView: cameraFrame.cameraMatrices.projectionView,
       timeSeconds: now,
+      centerLatDeg: modelCenterLatDeg,
+      centerLonDeg: modelCenterLonDeg,
+      nightFactor: this.endure.environment.night,
     };
     this.endureFrame = {
       renderSurfaceMode: presentation.renderSurfaceMode,

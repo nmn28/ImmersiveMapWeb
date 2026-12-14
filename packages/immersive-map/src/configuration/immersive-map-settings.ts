@@ -47,6 +47,12 @@ import { immersiveMapVersion } from "../version.ts";
 import type { ZoomCurveInput } from "./zoom-curve.ts";
 import { ImmersiveMapStyleFileAssets } from "../style-file/assets.ts";
 
+/** Dedicated distant-horizon landmark PMTiles archive configuration (`settings.landmarkArchive`). */
+export interface LandmarkArchiveSettings {
+  readonly archiveURL: string | null;
+  readonly requestHeaders: Readonly<Record<string, string>>;
+}
+
 /**
  * The map's whole configuration as plain data, every setting a style file
  * holds, in its shape: what crosses to a Web Worker by structured clone and
@@ -76,6 +82,8 @@ export interface ImmersiveMapSettingsData {
    * and how the models load and draw. See `ModelArchiveSettings`.
    */
   readonly modelArchive: ModelArchiveSettings;
+  /** Optional dedicated distant-horizon landmark archive (`settings.landmarkArchive(url, headers)`). */
+  readonly landmarkArchive?: LandmarkArchiveSettings;
   /**
    * The grid of tiles an app's user picks tiles on, shown while an
    * `ImmersiveMapTileGridController` is attached (`ImmersiveMap.tileGrid`).
@@ -261,7 +269,8 @@ export class ImmersiveMapSettings {
    * `StyleFileError` for a value out of its range.
    */
   toStyleFile(assets: readonly StyleFileAsset[] = []): Uint8Array {
-    return encodeStyleFile({ engineVersion: immersiveMapVersion, settings: this.data as unknown as Readonly<Record<string, unknown>>, assets });
+    const { landmarkArchive: _omit, ...styleData } = this.data;
+    return encodeStyleFile({ engineVersion: immersiveMapVersion, settings: styleData as unknown as Readonly<Record<string, unknown>>, assets });
   }
 
   /** The settings as plain data (`data`). */
@@ -647,6 +656,15 @@ export class ImmersiveMapSettings {
    */
   modelArchive(archiveURL: string | null, headers: Readonly<Record<string, string>> = {}): ImmersiveMapSettings {
     return this.with({ modelArchive: { ...this.data.modelArchive, archiveURL, requestHeaders: headers } });
+  }
+
+  /**
+   * Points the map at a dedicated distant-horizon landmark PMTiles archive
+   * (planned at z14 from zoom 12 out to ≥4.5 km with `landmarksOnly = true`),
+   * or `null` to clear it.
+   */
+  landmarkArchive(archiveURL: string | null, headers: Readonly<Record<string, string>> = {}): ImmersiveMapSettings {
+    return this.with({ landmarkArchive: { archiveURL, requestHeaders: { ...headers } } });
   }
 
   /**

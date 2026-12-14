@@ -265,7 +265,7 @@ export function planSettingsApplication(
   // models, made in place. The map's own tiles are untouched: they do not
   // depend on the models. The depth bias and the zooms of the levels of
   // detail are read per frame.
-  if (differ(previous.modelArchive, next.modelArchive)) {
+  if (differ(previous.modelArchive, next.modelArchive) || differ(previous.landmarkArchive, next.landmarkArchive)) {
     mark("modelArchive", ["liveApply"]);
   }
 

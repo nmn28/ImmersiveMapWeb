@@ -35,8 +35,14 @@ function structFields(source: string, name: string): string[] {
 }
 
 describe("the models' GPU contracts", () => {
-  test("a model tile draw is the shared record: the matrix, the depth bias and padding", () => {
-    expect(structFields(modelTileSource, "ModelTileDraw")).toEqual(["model: mat4x4f", "depthBias: f32", "padding0: f32", "padding1: f32", "padding2: f32"]);
+  test("a model tile draw is the shared record: the matrix, depth bias, and landmark lighting", () => {
+    expect(structFields(modelTileSource, "ModelTileDraw")).toEqual([
+      "model: mat4x4f",
+      "depthBias: f32",
+      "nightFactor: f32",
+      "landmarkUplight: f32",
+      "isLandmark: f32",
+    ]);
     expect(64 + 4 * 4).toBe(DRAW_RECORD_BYTES);
   });
 

@@ -5,7 +5,16 @@ import { describe, expect, it } from "vitest";
 import type { VisibleTile } from "../../tile/placement/place-tile.ts";
 import { type Tile, tileKey } from "../../tile/tile.ts";
 import { modelTileDetailOfZoom, modelTileDetailZoom } from "./model-tile-detail.ts";
-import { type ModelTileDetailZooms, modelTileDetailAtZoom, modelTileZoomOfDetail, planModelTiles } from "./model-tile-planner.ts";
+import {
+  LANDMARK_MINIMUM_ZOOM,
+  LANDMARK_VIEW_DISTANCE_METERS,
+  landmarkHorizonTiles,
+  type ModelTileDetailZooms,
+  modelTileDetailAtZoom,
+  modelTileZoomOfDetail,
+  planModelTiles,
+} from "./model-tile-planner.ts";
+import { planSettingsApplication } from "../../configuration/settings-application-planner.ts";
 import { daySettings } from "../../testing/day-settings.ts";
 
 /**
@@ -149,5 +158,35 @@ describe("planModelTiles", () => {
   it("keeps a stand-in in the copy of the world", () => {
     const result = planModelTiles(wanted([fine[0]!], 1), () => "pending", (tile) => tileKey(tile) === tileKey(coarse));
     expect(result.drawn).toEqual(wanted([coarse], 1));
+  });
+});
+
+describe("landmarkHorizonTiles and settings.landmarkArchive", () => {
+  it("plans z14 horizon tiles out to >=4.5 km and dedups against near-field tiles", () => {
+    expect(LANDMARK_MINIMUM_ZOOM).toBe(12);
+    expect(LANDMARK_VIEW_DISTANCE_METERS).toBeGreaterThanOrEqual(4500);
+
+    // Mountain View center (~37.386, -122.084) -> z14 tile (2634, 6354)
+    const all = landmarkHorizonTiles(37.386, -122.084, 0, []);
+    expect(all.length).toBeGreaterThan(15);
+    expect(all.every((t) => t.tile.z === 14)).toBe(true);
+    expect(all.some((t) => t.tile.x === 2634 && t.tile.y === 6354)).toBe(true);
+
+    // Passing a z15 near-field child inside z14/2634/6354 deduplicates z14/2634/6354 out of horizon!
+    const nearChild: VisibleTile = { tile: { z: 15, x: 5268, y: 12708 }, worldWrap: 0 };
+    const deduped = landmarkHorizonTiles(37.386, -122.084, 0, [nearChild]);
+    expect(deduped.some((t) => t.tile.x === 2634 && t.tile.y === 6354)).toBe(false);
+    expect(deduped.length).toBe(all.length - 1);
+  });
+
+  it("settings.landmarkArchive applies live without recreating the renderer", () => {
+    const withLandmarks = daySettings.landmarkArchive("https://cdn.example.com/landmarks.pmtiles", { Authorization: "Bearer x" });
+    expect(withLandmarks.data.landmarkArchive).toEqual({
+      archiveURL: "https://cdn.example.com/landmarks.pmtiles",
+      requestHeaders: { Authorization: "Bearer x" },
+    });
+    const planResult = planSettingsApplication(daySettings, withLandmarks);
+    expect(planResult.changedDomains.has("modelArchive")).toBe(true);
+    expect(planResult.requiresRendererRecreation).toBe(false);
   });
 });

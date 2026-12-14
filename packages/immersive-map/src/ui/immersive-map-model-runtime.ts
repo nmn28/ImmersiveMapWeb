@@ -61,6 +61,13 @@ function archiveIdentity(settings: ImmersiveMapSettings): string {
   return JSON.stringify([archive.archiveURL, archive.requestHeaders, cache.preparedTileCacheEnabled ? archive.diskCacheSizeInBytes : 0, cache.clearDiskCachesOnLaunch]);
 }
 
+function landmarkArchiveIdentity(settings: ImmersiveMapSettings): string {
+  const landmark = settings.data.landmarkArchive;
+  const archive = settings.data.modelArchive;
+  const cache = settings.tiles.cache;
+  return JSON.stringify([landmark?.archiveURL ?? null, landmark?.requestHeaders ?? {}, cache.preparedTileCacheEnabled ? archive.diskCacheSizeInBytes : 0, cache.clearDiskCachesOnLaunch]);
+}
+
 export class ImmersiveMapModelRuntime {
   /** The app's scene models (`ImmersiveMap.sceneModels`). */
   readonly controller: ImmersiveMapSceneModelsController;
@@ -70,6 +77,8 @@ export class ImmersiveMapModelRuntime {
   readonly modelTiles: ModelTileRenderSubsystem;
   /** The archive's tiles, undefined for a map without a model archive. */
   private modelTileStore: ModelTileStore<ModelTileMesh> | undefined;
+  /** Optional dedicated distant-horizon landmark archive store (`settings.landmarkArchive`). */
+  private horizonStore: ModelTileStore<ModelTileMesh> | undefined;
   readonly selection: SceneModelSelection;
   private readonly tapListeners = new Set<(event: ImmersiveMapSceneModelTapEvent) => void>();
   private readonly meshFactory: SceneModelGpuMeshFactory;
@@ -98,6 +107,7 @@ export class ImmersiveMapModelRuntime {
 
     this.pipelines = pipelines;
     const { store, uploader } = this.makeArchive(options.settings());
+    const horizon = this.makeHorizonArchive(options.settings());
     this.modelTiles = new ModelTileRenderSubsystem(
       pipelines,
       options.standingFrame,
@@ -113,13 +123,17 @@ export class ImmersiveMapModelRuntime {
       // The culled draws name their record as the indirect draw's first instance, and the culling ranks by subgroup ballots.
       gpu.capabilities.indirectFirstInstance && gpu.capabilities.subgroups ? new ModelTileTriangleCuller(device, options.standingFrame.cameraBuffer) : undefined,
       options.pipeline.sampleCount,
+      horizon.store,
+      horizon.uploader,
     );
   }
 
   private destroySource: () => void = () => undefined;
+  private destroyHorizonSource: () => void = () => undefined;
   private readonly pipelines: ModelPipelines;
   /** What the archive's store, source and uploader were made of (`archiveIdentity`). */
   private archiveMadeOf: string | undefined;
+  private horizonMadeOf: string | undefined;
 
   /**
    * The model archive's settings applied to the open map: a new budget
@@ -128,36 +142,70 @@ export class ImmersiveMapModelRuntime {
    * pipelines kept. How the models draw is read each frame already.
    */
   applySettings(settings: ImmersiveMapSettings): void {
+    let changed = false;
     if (archiveIdentity(settings) !== this.archiveMadeOf) {
       this.destroySource();
       this.destroySource = () => undefined;
       const { store, uploader } = this.makeArchive(settings);
       this.modelTiles.replaceArchive(store, uploader);
-      this.options.requestFrame();
-      return;
+      changed = true;
+    } else {
+      this.modelTileStore?.setCostLimit(settings.data.modelArchive.memoryBudgetInBytes);
     }
-    this.modelTileStore?.setCostLimit(settings.data.modelArchive.memoryBudgetInBytes);
+    if (landmarkArchiveIdentity(settings) !== this.horizonMadeOf) {
+      this.destroyHorizonSource();
+      this.destroyHorizonSource = () => undefined;
+      const { store, uploader } = this.makeHorizonArchive(settings);
+      this.modelTiles.replaceHorizonArchive(store, uploader);
+      changed = true;
+    } else {
+      this.horizonStore?.setCostLimit(settings.data.modelArchive.memoryBudgetInBytes);
+    }
+    if (changed) this.options.requestFrame();
   }
 
   /** The archive's store and uploader for the settings, none for a map without one (`modelArchive(null)`). */
   private makeArchive(settings: ImmersiveMapSettings): { store: ModelTileStore<ModelTileMesh> | undefined; uploader: ModelTileUploader | undefined } {
-    const { options, pipelines } = this;
-    const { device } = options.gpu;
     this.archiveMadeOf = archiveIdentity(settings);
     this.modelTileStore = undefined;
     const archive = settings.data.modelArchive;
-    if (archive.archiveURL === null) return { store: undefined, uploader: undefined };
+    const built = this.buildArchiveStore(settings, archive.archiveURL, archive.requestHeaders);
+    this.destroySource = built.destroySource;
+    this.modelTileStore = built.store;
+    return { store: built.store, uploader: built.uploader };
+  }
+
+  /** The dedicated landmark horizon store and uploader (`settings.landmarkArchive(url, headers)`). */
+  private makeHorizonArchive(settings: ImmersiveMapSettings): { store: ModelTileStore<ModelTileMesh> | undefined; uploader: ModelTileUploader | undefined } {
+    this.horizonMadeOf = landmarkArchiveIdentity(settings);
+    this.horizonStore = undefined;
+    const landmark = settings.data.landmarkArchive;
+    const built = this.buildArchiveStore(settings, landmark?.archiveURL ?? null, landmark?.requestHeaders ?? {});
+    this.destroyHorizonSource = built.destroySource;
+    this.horizonStore = built.store;
+    return { store: built.store, uploader: built.uploader };
+  }
+
+  private buildArchiveStore(
+    settings: ImmersiveMapSettings,
+    archiveURL: string | null,
+    requestHeaders: Readonly<Record<string, string>>,
+  ): { store: ModelTileStore<ModelTileMesh> | undefined; uploader: ModelTileUploader | undefined; destroySource: () => void } {
+    if (archiveURL === null || archiveURL.trim() === "") {
+      return { store: undefined, uploader: undefined, destroySource: () => undefined };
+    }
+    const { options, pipelines } = this;
+    const { device } = options.gpu;
+    const archive = settings.data.modelArchive;
     const source = new ModelTileSource({
-      archiveURL: new URL(archive.archiveURL, location.href).href,
-      // The hosted archive's tiles are at addresses a CDN keeps. Another archive's are read out of it.
+      archiveURL: new URL(archiveURL, location.href).href,
       tileAddresses:
-        archive.archiveURL === ImmersiveMapTilesService.modelArchiveURL
+        archiveURL === ImmersiveMapTilesService.modelArchiveURL
           ? { template: ImmersiveMapTilesService.modelTileURLTemplate, base: location.href, maximumZoom: Infinity }
           : undefined,
-      requestHeaders: { ...archive.requestHeaders },
+      requestHeaders: { ...requestHeaders },
       diskCacheSizeInBytes: settings.tiles.cache.preparedTileCacheEnabled ? archive.diskCacheSizeInBytes : 0,
       clearsDiskCache: settings.tiles.cache.clearDiskCachesOnLaunch,
-      // Decision B14: the archive's ASTC blocks where the GPU samples them, RGBA8 decoded in the worker elsewhere.
       textureMode: options.gpu.capabilities.textureCompressionASTC ? "astc" : "rgba8",
     });
     const uploader = new ModelTileUploader(device, pipelines.modelTileTextureLayout, pipelines.modelTileSampler, options.requestFrame);
@@ -170,9 +218,7 @@ export class ImmersiveMapModelRuntime {
         return { kind: "mesh", mesh: await uploader.upload(answer.tile) };
       },
     });
-    this.destroySource = () => source.destroy();
-    this.modelTileStore = store;
-    return { store, uploader };
+    return { store, uploader, destroySource: () => source.destroy() };
   }
 
   /** Registers the subsystems: call before the buildings' are registered. */
@@ -212,6 +258,7 @@ export class ImmersiveMapModelRuntime {
   /** The network is back after being away: the model tiles that failed without it are asked again. */
   networkDidReturn(): void {
     this.modelTileStore?.networkDidReturn();
+    this.horizonStore?.networkDidReturn();
   }
 
   destroy(): void {
@@ -220,6 +267,7 @@ export class ImmersiveMapModelRuntime {
     this.sceneModels.destroy();
     this.modelTiles.destroy();
     this.destroySource();
+    this.destroyHorizonSource();
     this.meshFactory.destroy();
   }
 }
