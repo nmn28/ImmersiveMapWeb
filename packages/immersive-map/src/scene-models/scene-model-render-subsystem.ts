@@ -212,6 +212,7 @@ export class SceneModelRenderSubsystem implements RenderSubsystem {
       const key = keyOf[index];
       const mesh = key === undefined ? undefined : ready.get(key);
       if (mesh === undefined) return;
+      controller?.updateLocalBounds(model.id, mesh.localBounds);
       const anchor = SceneModelAnchorMath.resolveAnchor(model, mesh.localBounds, constants, input.relief, input.tileZoomLevel);
       if (!(anchor.boundingSphereRadius > 0)) return;
       const castsShadow = shadowState !== undefined && this.shadowFrustum.isSphereVisible(anchor.boundingSphereCenter, anchor.boundingSphereRadius);

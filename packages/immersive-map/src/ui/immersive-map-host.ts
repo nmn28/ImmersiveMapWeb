@@ -481,12 +481,16 @@ export class ImmersiveMap {
   }
 
   /**
-   * Projects a geographic coordinate `{ lng, lat }` (degrees) to canvas CSS
-   * pixels `{ x, y }` (top-left origin, `+x` right, `+y` down), or `null` if
-   * behind the camera / globe horizon or before the renderer is ready.
+   * Projects a geographic coordinate `{ lng, lat, altitudeMeters? }` (degrees,
+   * optional metres above ground surface) to canvas CSS pixels `{ x, y }`
+   * (top-left origin, `+x` right, `+y` down), or `null` if behind the camera /
+   * globe horizon or before the renderer is ready.
    */
-  projectCoordinate(coord: { readonly lng: number; readonly lat: number }): { readonly x: number; readonly y: number } | null {
-    return this.renderer?.projectCoordinate(coord) ?? this.camera.project(coord);
+  projectCoordinate(
+    coord: { readonly lng: number; readonly lat: number; readonly altitudeMeters?: number },
+    altitudeMeters?: number,
+  ): { readonly x: number; readonly y: number } | null {
+    return this.renderer?.projectCoordinate(coord, altitudeMeters) ?? this.camera.project(coord, altitudeMeters);
   }
 
   /**

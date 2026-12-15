@@ -37,6 +37,14 @@ export interface SceneModelPose extends SceneModelOrientation {
   readonly scale?: number;
 }
 
+/** Asset-space bounding box of a loaded scene model in asset units (metres, before the Y-up to Z-up anchor rotation). */
+export interface SceneModelLocalBounds {
+  readonly minimum: readonly [number, number, number];
+  readonly maximum: readonly [number, number, number];
+  readonly heightMeters: number;
+  readonly footOffsetMeters: number;
+}
+
 /** The default seconds of an orientation, scale or altitude change. */
 const defaultTransformDuration = 0.3;
 
@@ -74,6 +82,8 @@ export class ImmersiveMapSceneModelsController {
   private readonly descriptorsBeforePathAnimationById = new Map<number, ImmersiveMapSceneModel>();
   /** Skinning joint matrices (column-major 4x4 float32 matrices packed sequentially) per model id. */
   private readonly jointMatricesById = new Map<number | string, Float32Array>();
+  /** Resolved asset-space bounds per model id, populated by `SceneModelRenderSubsystem` when the asset resolves. */
+  private readonly localBoundsById = new Map<number | string, SceneModelLocalBounds>();
   private pathAnimationGeneration = 0;
   private version = 0;
   private hasChanges = false;
@@ -90,6 +100,12 @@ export class ImmersiveMapSceneModelsController {
    */
   set(models: readonly ImmersiveMapSceneModel[]): void {
     const newIds = new Set(models.map((model) => model.id));
+    for (const model of models) {
+      const existing = this.modelsById.get(model.id);
+      if (existing !== undefined && !sameModelSource(existing, model)) {
+        this.localBoundsById.delete(model.id);
+      }
+    }
     for (const id of this.modelsById.keys()) if (!newIds.has(id)) this.removedIds.add(id);
     this.modelsById = new Map(models.map((model) => [model.id, model]));
     for (const id of newIds) this.removedIds.delete(id);
@@ -107,6 +123,9 @@ export class ImmersiveMapSceneModelsController {
     for (const key of [...this.jointMatricesById.keys()]) {
       if (typeof key === "number" && !newIds.has(key)) this.jointMatricesById.delete(key);
     }
+    for (const key of [...this.localBoundsById.keys()]) {
+      if (typeof key === "number" && !newIds.has(key)) this.localBoundsById.delete(key);
+    }
     this.markChanged();
 
     for (const completion of droppedCompletions) deliver(completion, false);
@@ -116,6 +135,10 @@ export class ImmersiveMapSceneModelsController {
   /** Puts each model in the place of the one with its id, or adds it. */
   upsert(models: readonly ImmersiveMapSceneModel[]): void {
     for (const model of models) {
+      const existing = this.modelsById.get(model.id);
+      if (existing !== undefined && !sameModelSource(existing, model)) {
+        this.localBoundsById.delete(model.id);
+      }
       this.modelsById.set(model.id, model);
       this.removedIds.delete(model.id);
     }
@@ -214,6 +237,46 @@ export class ImmersiveMapSceneModelsController {
   }
 
   /**
+   * Returns the asset-space bounding box of the loaded mesh for `id`, or
+   * `undefined` until the asset finishes loading on the renderer.
+   */
+  localBounds(id: number | string): SceneModelLocalBounds | undefined {
+    return this.localBoundsById.get(normalizeJointId(id));
+  }
+
+  /** @internal Records resolved asset-space bounds for `id` once its mesh loads on the renderer. */
+  updateLocalBounds(
+    id: number | string,
+    bounds: { readonly minimum: readonly [number, number, number]; readonly maximum: readonly [number, number, number] },
+  ): void {
+    const key = normalizeJointId(id);
+    if (typeof key === "number" && !this.modelsById.has(key)) return;
+    const min = bounds.minimum;
+    const max = bounds.maximum;
+    const existing = this.localBoundsById.get(key);
+    if (
+      existing !== undefined &&
+      existing.minimum[0] === min[0] &&
+      existing.minimum[1] === min[1] &&
+      existing.minimum[2] === min[2] &&
+      existing.maximum[0] === max[0] &&
+      existing.maximum[1] === max[1] &&
+      existing.maximum[2] === max[2]
+    ) {
+      return;
+    }
+    this.localBoundsById.set(
+      key,
+      Object.freeze({
+        minimum: Object.freeze([min[0], min[1], min[2]] as const),
+        maximum: Object.freeze([max[0], max[1], max[2]] as const),
+        heightMeters: Math.max(0, max[1] - min[1]),
+        footOffsetMeters: Math.max(0, -min[1]),
+      }),
+    );
+  }
+
+  /**
    * Flies the model along `path` over `duration` seconds. While the
    * animation runs the path owns the model's coordinate, altitude and (when
    * the options say so) heading and pitch: `move`, `setAltitude` and
@@ -304,6 +367,7 @@ export class ImmersiveMapSceneModelsController {
       this.instantPositionIds.delete(id);
       this.descriptorsBeforePathAnimationById.delete(id);
       this.jointMatricesById.delete(id);
+      this.localBoundsById.delete(id);
       const completion = this.takeCompletion(id);
       if (completion !== null) droppedCompletions.push(completion);
     }
@@ -322,6 +386,7 @@ export class ImmersiveMapSceneModelsController {
     this.instantPositionIds.clear();
     this.descriptorsBeforePathAnimationById.clear();
     this.jointMatricesById.clear();
+    this.localBoundsById.clear();
     const droppedCompletions = [...this.pathAnimationCompletionsById.values()].map((entry) => entry.completion);
     this.pathAnimationCompletionsById.clear();
     this.markChanged();
@@ -459,6 +524,10 @@ export class ImmersiveMapSceneModelsController {
 
 function isModelList(models: ImmersiveMapSceneModel | readonly ImmersiveMapSceneModel[]): models is readonly ImmersiveMapSceneModel[] {
   return Array.isArray(models);
+}
+
+function sameModelSource(a: ImmersiveMapSceneModel, b: ImmersiveMapSceneModel): boolean {
+  return a.source.url === b.source.url && a.source.format === b.source.format && a.source.cacheKey === b.source.cacheKey && a.source.data === b.source.data;
 }
 
 /** Normalizes numeric string IDs (e.g. `"42"`) to safe integers so `number` and `string` callers share the same slot. */

@@ -34,7 +34,8 @@ import { GlobeFrameUniformLayout, writeGlobeFrameUniform } from "../globe/globe-
 import { GlobeLight } from "../globe/globe-light.ts";
 import { GlobeCapSubsystem, GlobeVectorSurfaceSubsystem } from "../globe/globe-render-subsystems.ts";
 import { GlobeSunDirection } from "../globe/globe-sun-direction.ts";
-import { type Mat4, mat4Multiply } from "../math/matrix.ts";
+import { type Mat4, mat4Multiply, mat4TransformInto } from "../math/matrix.ts";
+import type { Vec2 } from "../math/vec.ts";
 import { SphereTilePipelines } from "../tile/pipelines/tile-sphere-pipeline.ts";
 import { ImmersiveMapSettings, type ImmersiveMapSettingsSource } from "../configuration/immersive-map-settings.ts";
 import { type GpuContext, createGpuContext } from "../render/core/gpu-context.ts";
@@ -122,7 +123,8 @@ import type { ModelTileFrameInput } from "../scene-models/model-tiles/model-tile
 import { GeoProjectionBasis } from "../geo/geo-projection-basis.ts";
 import { ImmersiveMapProjection } from "../geo/immersive-map-projection.ts";
 import { GeoScreenPlaceMath } from "../geo/geo-screen-place-math.ts";
-import { GeoScreenProjectionFrameConstants, GeoScreenProjectionMath, makeScreenPointOutput } from "../geo/geo-screen-projection-math.ts";
+import { GeoScreenProjectionFrameConstants } from "../geo/geo-screen-projection-math.ts";
+import { GeoSurfaceFrameMath } from "../geo/geo-surface-frame-math.ts";
 import { LayerPickMath } from "../layers/selection/layer-pick-math.ts";
 import type { FrameCameraStateResolver } from "../camera/frame-camera-state-resolver.ts";
 import type { MapPresentationStateController } from "../presentation/map-presentation-state-controller.ts";
@@ -827,7 +829,7 @@ export class ImmersiveMapRenderer {
       ...(offscreen === undefined ? {} : { now: offscreen.now }),
     });
     this.camera.attachProjectionHost(this.cameraRuntimes.cameraRuntime, {
-      project: (coord) => this.projectCoordinate(coord),
+      project: (coord, altitudeMeters) => this.projectCoordinate(coord, altitudeMeters),
       unproject: (point) => this.unprojectPoint(point),
     });
     this.controlZones.attach(this.cameraRuntimes);
@@ -1326,24 +1328,24 @@ export class ImmersiveMapRenderer {
     return () => this.longPressListeners.delete(listener);
   }
 
-  /** Projects geographic `{ lng, lat }` (degrees) to CSS pixels `{ x, y }` (top-left origin). */
-  projectCoordinate(coord: { readonly lng: number; readonly lat: number }): { readonly x: number; readonly y: number } | null {
+  /**
+   * Projects geographic `{ lng, lat, altitudeMeters? }` (degrees, optional
+   * metres above ground surface) to CSS pixels `{ x, y }` (top-left origin).
+   */
+  projectCoordinate(
+    coord: { readonly lng: number; readonly lat: number; readonly altitudeMeters?: number },
+    altitudeMeters?: number,
+  ): { readonly x: number; readonly y: number } | null {
     const resolved = this.currentProjectionConstants();
     if (resolved === null) return null;
-    const out = makeScreenPointOutput();
-    GeoScreenProjectionMath.project(
-      GeoProjectionBasis.fromCoordinate({ latitude: coord.lat, longitude: coord.lng }),
+    return projectCoordinateToCssPixels(
+      coord,
+      altitudeMeters,
       resolved.constants,
-      out,
+      resolved.scale,
+      this.tileState.relief,
+      this.sceneModelFrame?.tileZoomLevel,
     );
-    if (out.visible === 0 || !(out.visibilityAlpha > 0) || !Number.isFinite(out.positionX) || !Number.isFinite(out.positionY)) {
-      return null;
-    }
-    const drawHeight = resolved.constants.viewport[1];
-    return {
-      x: out.positionX / resolved.scale,
-      y: (drawHeight - out.positionY) / resolved.scale,
-    };
   }
 
   /** Unprojects CSS pixels `{ x, y }` (top-left origin) to geographic `{ lng, lat }` (degrees). */
@@ -2149,6 +2151,76 @@ export class ImmersiveMapRenderer {
     this.tileGlyphs.delete(tile);
     this.glyphAtlas?.release(glyphs);
   }
+}
+
+/** Minimal relief frame surface needed to lift a projected coordinate onto active terrain. */
+export interface ReliefProjectionFrame {
+  readonly isActive: boolean;
+  readonly datumMetres: number;
+  readonly strength: number;
+  readonly worldUnitsPerMetre: number;
+  readonly cameraTerrainZoom: number;
+  terrainZoom(forTargetZoom: number): number;
+  elevation(point: Vec2, terrainZoom: number): number | undefined;
+}
+
+const projectClipScratch = [0, 0, 0, 0];
+
+/**
+ * Projects geographic `{ lng, lat, altitudeMeters? }` (degrees, metres above
+ * surface) through `constants.cameraUniform.matrix` to canvas CSS pixels
+ * `{ x, y }` (top-left origin, `+x` right, `+y` down), applying the exact same
+ * relief surface lift and local-up altitude offset as `SceneModelAnchorMath`.
+ */
+export function projectCoordinateToCssPixels(
+  coord: { readonly lng: number; readonly lat: number; readonly altitudeMeters?: number },
+  altitudeMeters: number | undefined,
+  constants: GeoScreenProjectionFrameConstants,
+  scale: number,
+  relief?: ReliefProjectionFrame,
+  tileZoomLevel?: number,
+): { readonly x: number; readonly y: number } | null {
+  const basis = GeoProjectionBasis.fromCoordinate({ latitude: coord.lat, longitude: coord.lng });
+  const frame = GeoSurfaceFrameMath.resolve(basis, constants);
+  if (!frame.passesHorizonGate) return null;
+
+  const rawAlt = altitudeMeters ?? coord.altitudeMeters ?? 0;
+  const alt = Number.isFinite(rawAlt) ? rawAlt : 0;
+  let wx = frame.worldPosition[0];
+  let wy = frame.worldPosition[1];
+  let wz = frame.worldPosition[2];
+
+  // Match `SceneModelAnchorMath.resolveAnchor`: on the flat map with active
+  // ground relief, lift the base point onto the drawn terrain surface first,
+  // then offset along local up by `altitudeMeters * frame.unitsPerMeter`.
+  if (relief !== undefined && relief.isActive && constants.mode === "flat") {
+    const point: Vec2 = [
+      ImmersiveMapProjection.wrapNormalizedWorldX(basis.normalizedWorldX),
+      ImmersiveMapProjection.clampNormalizedWorldY((1.0 - basis.mercatorYNormalized) * 0.5),
+    ];
+    const terrainZoom = tileZoomLevel !== undefined ? relief.terrainZoom(tileZoomLevel) : relief.cameraTerrainZoom;
+    const elevM = relief.elevation(point, terrainZoom) ?? relief.elevation(point, relief.cameraTerrainZoom);
+    if (elevM !== undefined) {
+      wz += (elevM - relief.datumMetres) * relief.strength * relief.worldUnitsPerMetre;
+    }
+  }
+  if (alt !== 0) {
+    const lift = alt * frame.unitsPerMeter;
+    wx += frame.up[0] * lift;
+    wy += frame.up[1] * lift;
+    wz += frame.up[2] * lift;
+  }
+
+  mat4TransformInto(projectClipScratch, constants.cameraUniform.matrix, wx, wy, wz, 1.0);
+  const w = projectClipScratch[3]!;
+  if (!(w > 0.0)) return null;
+  const posX = ((projectClipScratch[0]! / w) * 0.5 + 0.5) * constants.viewport[0];
+  const posY = ((projectClipScratch[1]! / w) * 0.5 + 0.5) * constants.viewport[1];
+  if (!Number.isFinite(posX) || !Number.isFinite(posY)) return null;
+  return {
+    x: posX / scale,
+    y: (constants.viewport[1] - posY) / scale,
+  };
 }
 
 /**

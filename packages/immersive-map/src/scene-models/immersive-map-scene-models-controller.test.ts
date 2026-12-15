@@ -292,4 +292,53 @@ describe("ImmersiveMapSceneModelsController", () => {
     controller.remove(42);
     expect(controller.jointMatrices(42)).toBeUndefined();
   });
+
+  test("localBounds exposes resolved asset bounds by numeric or string id and clears on remove/set/clear/source-change", () => {
+    const controller = new ImmersiveMapSceneModelsController();
+    controller.add(makeModel(7));
+    expect(controller.localBounds(7)).toBeUndefined();
+    expect(controller.localBounds("7")).toBeUndefined();
+
+    // Unknown id is ignored.
+    controller.updateLocalBounds(99, { minimum: [-1, -1, -1], maximum: [1, 1, 1] });
+    expect(controller.localBounds(99)).toBeUndefined();
+
+    controller.updateLocalBounds(7, { minimum: [-0.884, -0.9505, -0.16], maximum: [0.85, 0.9988, 0.233] });
+    const bounds = controller.localBounds("7");
+    expect(bounds).toBeDefined();
+    expect(bounds?.minimum).toEqual([-0.884, -0.9505, -0.16]);
+    expect(bounds?.maximum).toEqual([0.85, 0.9988, 0.233]);
+    expect(bounds?.heightMeters).toBeCloseTo(1.9493, 4);
+    expect(bounds?.footOffsetMeters).toBeCloseTo(0.9505, 4);
+    expect(controller.localBounds(7)).toBe(bounds);
+
+    // Identical bounds update preserves cached object reference.
+    controller.updateLocalBounds(7, { minimum: [-0.884, -0.9505, -0.16], maximum: [0.85, 0.9988, 0.233] });
+    expect(controller.localBounds(7)).toBe(bounds);
+
+    // Upserting same id with a different source clears stale bounds until the new asset resolves.
+    controller.upsert([ImmersiveMapSceneModel.make({ id: 7, source: "models/other.glb", coordinate: { latitude: 10, longitude: 20 } })]);
+    expect(controller.localBounds(7)).toBeUndefined();
+
+    // Repopulate and verify remove, set, and clear cleanup.
+    controller.add(makeModel(8));
+    controller.updateLocalBounds(7, { minimum: [0, 0.2, 0], maximum: [1, 2.2, 1] });
+    controller.updateLocalBounds(8, { minimum: [-0.5, -0.5, -0.5], maximum: [0.5, 0.5, 0.5] });
+    expect(controller.localBounds(7)?.footOffsetMeters).toBe(0);
+    expect(controller.localBounds(7)?.heightMeters).toBeCloseTo(2.0, 6);
+
+    controller.remove(7);
+    expect(controller.localBounds(7)).toBeUndefined();
+    expect(controller.localBounds(8)).toBeDefined();
+
+    controller.set([makeModel(8)]);
+    expect(controller.localBounds(8)).toBeDefined();
+    controller.set([makeModel(9)]);
+    expect(controller.localBounds(8)).toBeUndefined();
+
+    controller.updateLocalBounds(9, { minimum: [-1, -1, -1], maximum: [1, 1, 1] });
+    expect(controller.localBounds(9)).toBeDefined();
+    controller.clear();
+    expect(controller.localBounds(9)).toBeUndefined();
+  });
 });

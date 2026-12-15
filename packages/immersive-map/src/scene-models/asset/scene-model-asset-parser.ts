@@ -1283,7 +1283,12 @@ async function parseGltf<Image>(source: SceneModelAssetSource, io: SceneModelAss
   }
 
   type ConvertedMesh = { rigid: MeshBuilder<number | undefined> | null; skinned: SkinnedMeshBuilder<number | undefined> | null };
-  type MeshInstance = { builder: MeshBuilder<number | undefined> | SkinnedMeshBuilder<number | undefined>; localTransform: Mat4; isSkinned: boolean };
+  type MeshInstance = {
+    builder: MeshBuilder<number | undefined> | SkinnedMeshBuilder<number | undefined>;
+    localTransform: Mat4;
+    boundsTransform: Mat4;
+    isSkinned: boolean;
+  };
   const converted = new Map<number, ConvertedMesh>();
   const instances: MeshInstance[] = [];
   const visit = (nodeIndex: number, parent: Mat4, path: Set<number>): void => {
@@ -1296,9 +1301,10 @@ async function parseGltf<Image>(source: SceneModelAssetSource, io: SceneModelAss
         parts = reader.convertMesh(node.mesh);
         converted.set(node.mesh, parts);
       }
-      if (parts.rigid !== null) instances.push({ builder: parts.rigid, localTransform: world, isSkinned: false });
-      // Per glTF 2.0 §3.7.3.1, only the joint transforms apply to a skinned mesh; the node's own transform is ignored.
-      if (parts.skinned !== null) instances.push({ builder: parts.skinned, localTransform: mat4Identity(), isSkinned: true });
+      if (parts.rigid !== null) instances.push({ builder: parts.rigid, localTransform: world, boundsTransform: world, isSkinned: false });
+      // Per glTF 2.0 §3.7.3.1, only the joint transforms apply to a skinned mesh; the node's own transform is ignored for rendering,
+      // while `boundsTransform` keeps `world` so KHR_mesh_quantization dequantization transforms apply to bind-pose bounds.
+      if (parts.skinned !== null) instances.push({ builder: parts.skinned, localTransform: mat4Identity(), boundsTransform: world, isSkinned: true });
     }
     path.add(nodeIndex);
     for (const child of node.children ?? []) visit(child, world, path);
@@ -1308,8 +1314,8 @@ async function parseGltf<Image>(source: SceneModelAssetSource, io: SceneModelAss
     // Meshes without nodes: each at the origin.
     for (let meshIndex = 0; meshIndex < (document.meshes ?? []).length; meshIndex++) {
       const parts = reader.convertMesh(meshIndex);
-      if (parts.rigid !== null) instances.push({ builder: parts.rigid, localTransform: mat4Identity(), isSkinned: false });
-      if (parts.skinned !== null) instances.push({ builder: parts.skinned, localTransform: mat4Identity(), isSkinned: true });
+      if (parts.rigid !== null) instances.push({ builder: parts.rigid, localTransform: mat4Identity(), boundsTransform: mat4Identity(), isSkinned: false });
+      if (parts.skinned !== null) instances.push({ builder: parts.skinned, localTransform: mat4Identity(), boundsTransform: mat4Identity(), isSkinned: true });
     }
   } else {
     for (const root of roots) visit(root, mat4Identity(), new Set());
@@ -1370,7 +1376,7 @@ async function parseGltf<Image>(source: SceneModelAssetSource, io: SceneModelAss
   const jointCount = document.skins?.[0]?.joints?.length;
   return {
     meshes,
-    bounds: assetBounds(instances.map(({ builder, localTransform }) => ({ localTransform, minimum: builder.minimum, maximum: builder.maximum }))),
+    bounds: assetBounds(instances.map(({ builder, boundsTransform }) => ({ localTransform: boundsTransform, minimum: builder.minimum, maximum: builder.maximum }))),
     ...(jointCount !== undefined ? { jointCount } : {}),
   };
 }

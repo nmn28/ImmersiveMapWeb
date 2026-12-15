@@ -11,7 +11,10 @@ import { type MapView, viewFromCameraPosition } from "../immersive-map-view.ts";
 
 /** Live screen projection / unprojection bridge attached by `ImmersiveMapRenderer`. */
 export interface CameraProjectionHost {
-  readonly project: (coord: { readonly lng: number; readonly lat: number }) => { readonly x: number; readonly y: number } | null;
+  readonly project: (
+    coord: { readonly lng: number; readonly lat: number; readonly altitudeMeters?: number },
+    altitudeMeters?: number,
+  ) => { readonly x: number; readonly y: number } | null;
   readonly unproject: (point: { readonly x: number; readonly y: number }) => { readonly lng: number; readonly lat: number } | null;
 }
 
@@ -170,12 +173,16 @@ export class ImmersiveMapCameraController {
   }
 
   /**
-   * Projects a geographic coordinate `{ lng, lat }` (degrees) to canvas CSS pixels
-   * `{ x, y }` (top-left origin, `+x` right, `+y` down), or `null` if behind the
-   * camera / globe horizon or before the map is attached.
+   * Projects a geographic coordinate `{ lng, lat, altitudeMeters? }` (degrees,
+   * optional metres above ground surface) to canvas CSS pixels `{ x, y }`
+   * (top-left origin, `+x` right, `+y` down), or `null` if behind the camera /
+   * globe horizon or before the map is attached.
    */
-  project(coord: { readonly lng: number; readonly lat: number }): { readonly x: number; readonly y: number } | null {
-    return this.projectionHost?.project(coord) ?? null;
+  project(
+    coord: { readonly lng: number; readonly lat: number; readonly altitudeMeters?: number },
+    altitudeMeters?: number,
+  ): { readonly x: number; readonly y: number } | null {
+    return this.projectionHost?.project(coord, altitudeMeters) ?? null;
   }
 
   /**

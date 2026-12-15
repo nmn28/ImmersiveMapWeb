@@ -3,6 +3,8 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
+import { mat4Identity } from "../../math/matrix.ts";
+import { makeSceneModelBounds } from "../scene-model-bounds.ts";
 import { SceneModelSkinnedVertexLayout, SceneModelVertexLayout, type SceneModelAssetIO } from "./scene-model-asset-data.ts";
 import { parseSceneModelAsset } from "./scene-model-asset-parser.ts";
 
@@ -172,5 +174,100 @@ describe("glTF EXT_meshopt_compression + KHR_texture_transform", () => {
     }
     expect(totalVerts).toBe(60056);
     expect(asset.meshes.some((m) => m.isSkinned === true)).toBe(true);
+  });
+
+  test("applies node boundsTransform to KHR_mesh_quantization skinned bounds while keeping localTransform identity", async () => {
+    // Quantized integer positions in [0..16380] with node TRS mapping them into ~[-0.88, -0.95, -0.16]..[0.85, 1.00, 0.23] metres.
+    const pos = new Uint16Array([
+      0, 0, 0,
+      16380, 0, 0,
+      0, 16380, 16380,
+    ]);
+    const joints = new Uint8Array([
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+    ]);
+    const weights = new Float32Array([
+      1, 0, 0, 0,
+      1, 0, 0, 0,
+      1, 0, 0, 0,
+    ]);
+    // Pad pos (18 bytes) to 20 bytes for alignment.
+    const posOff = 0;
+    const jointsOff = 20;
+    const weightsOff = 32;
+    const bin = new Uint8Array(weightsOff + weights.byteLength);
+    bin.set(new Uint8Array(pos.buffer), posOff);
+    bin.set(joints, jointsOff);
+    bin.set(new Uint8Array(weights.buffer), weightsOff);
+
+    const scale = [1.734 / 16380, 1.9493 / 16380, 0.393 / 16380];
+    const translation = [-0.884, -0.9505, -0.160];
+
+    const doc = {
+      asset: { version: "2.0" },
+      extensionsRequired: ["KHR_mesh_quantization"],
+      buffers: [{ byteLength: bin.byteLength }],
+      bufferViews: [
+        { buffer: 0, byteOffset: posOff, byteLength: pos.byteLength },
+        { buffer: 0, byteOffset: jointsOff, byteLength: joints.byteLength },
+        { buffer: 0, byteOffset: weightsOff, byteLength: weights.byteLength },
+      ],
+      accessors: [
+        { bufferView: 0, componentType: 5123, count: 3, type: "VEC3" },
+        { bufferView: 1, componentType: 5121, count: 3, type: "VEC4" },
+        { bufferView: 2, componentType: 5126, count: 3, type: "VEC4" },
+      ],
+      meshes: [
+        {
+          primitives: [
+            {
+              attributes: { POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2 },
+            },
+          ],
+        },
+      ],
+      skins: [{ joints: [0] }],
+      nodes: [{ mesh: 0, skin: 0, translation, scale }],
+      scenes: [{ nodes: [0] }],
+      scene: 0,
+    };
+
+    const asset = await parseSceneModelAsset({ bytes: buildGlb(doc, bin), url: "https://example.com/quantized-skinned.glb", format: "glb" }, noopIO);
+    expect(asset.meshes).toHaveLength(1);
+    expect(asset.meshes[0]!.isSkinned).toBe(true);
+    expect([...asset.meshes[0]!.localTransform]).toEqual([...mat4Identity()]);
+    expect(asset.bounds.minimum[1]).toBeCloseTo(-0.9505, 4);
+    expect(asset.bounds.maximum[1]).toBeCloseTo(0.9988, 4);
+    expect(asset.bounds.maximum[1] - asset.bounds.minimum[1]).toBeCloseTo(1.9493, 4);
+  });
+
+  test("parses real nick_default_avatar.glb quantized skinned bounds in metres when fixture is present", async () => {
+    const avatarPath = "/Volumes/EndureUE/tmp/nick_default_avatar.glb";
+    let raw: Buffer;
+    try {
+      if (!existsSync(avatarPath)) return;
+      raw = readFileSync(avatarPath);
+    } catch {
+      return;
+    }
+    const ab = new Uint8Array(raw).buffer;
+    const asset = await parseSceneModelAsset({ bytes: ab, url: "https://example.com/nick_default_avatar.glb", format: "glb" }, noopIO);
+    const bounds = makeSceneModelBounds(asset.bounds.minimum, asset.bounds.maximum);
+    const height = asset.bounds.maximum[1] - asset.bounds.minimum[1];
+    const footOffset = Math.max(0, -asset.bounds.minimum[1]);
+
+    expect(asset.meshes.some((m) => m.isSkinned === true)).toBe(true);
+    for (const mesh of asset.meshes) {
+      if (mesh.isSkinned) {
+        expect([...mesh.localTransform]).toEqual([...mat4Identity()]);
+      }
+    }
+    expect(asset.bounds.minimum[1]).toBeCloseTo(-0.9505, 2);
+    expect(asset.bounds.maximum[1]).toBeCloseTo(0.9988, 2);
+    expect(height).toBeCloseTo(1.949, 2);
+    expect(footOffset).toBeCloseTo(0.9505, 2);
+    expect(bounds.radius).toBeCloseTo(1.32, 1);
   });
 });

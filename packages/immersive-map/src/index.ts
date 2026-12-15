@@ -78,7 +78,13 @@ export type { ImmersiveMapViewpoint, ImmersiveMapViewpointStyle, ImmersiveMapVie
 export { ImmersiveMapSceneModel, ImmersiveMapSceneModelSource } from "./scene-models/immersive-map-scene-model.ts";
 export type { ImmersiveMapSceneModelOptions, SceneModelAssetFormat } from "./scene-models/immersive-map-scene-model.ts";
 export { ImmersiveMapSceneModelsController } from "./scene-models/immersive-map-scene-models-controller.ts";
-export type { SceneModelOrientation, SceneModelPose, SceneModelPathAnimationCompletion, SceneModelPathAnimationOptions } from "./scene-models/immersive-map-scene-models-controller.ts";
+export type {
+  SceneModelLocalBounds,
+  SceneModelOrientation,
+  SceneModelPose,
+  SceneModelPathAnimationCompletion,
+  SceneModelPathAnimationOptions,
+} from "./scene-models/immersive-map-scene-models-controller.ts";
 export type { ImmersiveMapSceneModelTapEvent } from "./scene-models/immersive-map-scene-model-tap-event.ts";
 export { SceneModelAssetLoadError } from "./scene-models/asset/scene-model-asset-data.ts";
 export {
