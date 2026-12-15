@@ -690,7 +690,7 @@ export class ImmersiveMapEndureController {
 
   /**
    * Priority ray-pick at canvas CSS pixel `(screenX, screenY)`:
-   * instanced props → nearest 3D building across {kit buildings, model-archive/landmark models, procedural buildings} → water → scene models → ground `{ lng, lat, elevation }`.
+   * nearest 3D hit across {instanced props, kit buildings, model-archive/landmark models, procedural buildings} → water → scene models → ground `{ lng, lat, elevation }`.
    */
   pick(screenX: number, screenY: number): EndurePickResult | null {
     return this.host?.pick(screenX, screenY) ?? null;

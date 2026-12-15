@@ -955,7 +955,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
   /**
    * Priority ray-pick at canvas CSS pixel `(screenX, screenY)`:
-   * instanced props → nearest 3D building across {kit buildings, model-archive/landmark models, procedural buildings} → water → scene models → ground `{ lng, lat, elevation }`.
+   * nearest 3D hit across {instanced props, kit buildings, model-archive/landmark models, procedural buildings} → water → scene models → ground `{ lng, lat, elevation }`.
    */
   pick(screenX: number, screenY: number): EndurePickResult | null {
     const frame = this.lastInput;
@@ -968,8 +968,16 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     const camUnitsPerMeter = ImmersiveMapProjection.worldUnitsPerMeter(camLatRad, flatRenderState.renderMapSize);
     const metersPerUnit = camUnitsPerMeter > 1e-12 ? 1 / camUnitsPerMeter : 1;
 
-    // 1. Instanced props / kits
-    let bestProp: { entry: VisibleInstancePickEntry; t: number } | null = null;
+    // 1. Nearest 3D hit across {instanced props, kit buildings, model-archive/landmark models, procedural buildings}.
+    // All four categories intersect the exact same world-space ray (ray.origin, unit ray.dir) under affine
+    // transforms without renormalizing local ray directions, so every returned tWorld is in identical world-ray units.
+    type PrimaryHitCandidate =
+      | { readonly source: "prop"; readonly entry: VisibleInstancePickEntry; readonly tWorld: number }
+      | { readonly source: "span"; readonly tileKey: string; readonly span: EndureBuildingPickSpan; readonly tWorld: number }
+      | { readonly source: "modelTile"; readonly tileKey: string; readonly model: ModelTilePickableModel; readonly tWorld: number };
+    let bestPrimary: PrimaryHitCandidate | null = null;
+
+    // 1a. Instanced props / kits
     const invModel = new Float64Array(16);
     const localOrig = [0, 0, 0, 0];
     const localDir = [0, 0, 0, 0];
@@ -987,7 +995,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         entry.radiusWorld,
       );
       if (sphereT === null) continue;
-      let t = sphereT;
+      let tWorld = sphereT;
       const asset = this.instancedAssets.get(entry.assetId);
       if (asset !== undefined && asset.aabb.radius > 0 && mat4Invert(invModel, entry.modelMat)) {
         mat4TransformInto(localOrig, invModel, ray.origin[0], ray.origin[1], ray.origin[2], 1);
@@ -1007,37 +1015,15 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           asset.aabb.maxZ,
         );
         if (boxT === null) continue;
-        t = boxT;
+        tWorld = boxT;
       }
-      if (bestProp === null || t < bestProp.t) {
-        bestProp = { entry, t };
+      if (!(tWorld > 0) || !Number.isFinite(tWorld)) continue;
+      if (bestPrimary === null || tWorld < bestPrimary.tWorld) {
+        bestPrimary = { source: "prop", entry, tWorld };
       }
     }
-    if (bestProp !== null) {
-      const hitX = ray.origin[0] + ray.dir[0] * bestProp.t;
-      const hitY = ray.origin[1] + ray.dir[1] * bestProp.t;
-      const geo = flatWorldToGeo(hitX, hitY, flatRenderState.pan, flatRenderState.renderMapSize);
-      const elev = frame.elevation(geo.lng, geo.lat) ?? 0;
-      return {
-        kind: "prop",
-        batchKey: bestProp.entry.batchKey,
-        assetId: bestProp.entry.assetId,
-        ...(bestProp.entry.instance.id === undefined ? {} : { instanceId: bestProp.entry.instance.id }),
-        instanceIndex: bestProp.entry.instanceIndex,
-        lng: geo.lng,
-        lat: geo.lat,
-        elevation: elev,
-        distanceMeters: bestProp.t * metersPerUnit,
-      };
-    }
 
-    // 2. Nearest 3D building across {kit buildings, model-archive/landmark models, procedural buildings}
-    type BuildingHitCandidate =
-      | { readonly source: "span"; readonly tileKey: string; readonly span: EndureBuildingPickSpan; readonly tWorld: number }
-      | { readonly source: "modelTile"; readonly tileKey: string; readonly model: ModelTilePickableModel; readonly tWorld: number };
-    let bestBuilding: BuildingHitCandidate | null = null;
-
-    // 2a. Pack-building kit tiles (lifted via cached spanLiftsM, skipping tiles outside KIT_MAX_DRAW_DISTANCE_METRES or below KIT_MINIMUM_ZOOM)
+    // 1b. Pack-building kit tiles (lifted via cached spanLiftsM, skipping tiles outside KIT_MAX_DRAW_DISTANCE_METRES or below KIT_MINIMUM_ZOOM)
     if (frame.planningZoom >= KIT_MINIMUM_ZOOM) {
       const relief = frame.relief;
       const reliefActive = relief !== undefined && relief.isActive;
@@ -1101,14 +1087,14 @@ export class EndureWorldSubsystem implements RenderSubsystem {
             span.maxZ + spanLiftLocalZ,
           );
           if (tWorld === null || !(tWorld > 0) || !Number.isFinite(tWorld)) continue;
-          if (bestBuilding === null || tWorld < bestBuilding.tWorld) {
-            bestBuilding = { source: "span", tileKey: tile.tileKey, span, tWorld };
+          if (bestPrimary === null || tWorld < bestPrimary.tWorld) {
+            bestPrimary = { source: "span", tileKey: tile.tileKey, span, tWorld };
           }
         }
       }
     }
 
-    // 2b. Model-archive / landmark models (via SceneModelPickMath.intersectionDistance, respecting landmarksOnly)
+    // 1c. Model-archive / landmark models (via SceneModelPickMath.intersectionDistance, respecting landmarksOnly)
     const modelTileSnap = frame.modelTilesPickData?.() ?? null;
     if (modelTileSnap !== null && modelTileSnap.tiles.length > 0) {
       const pickRay = { origin: ray.origin, direction: ray.dir };
@@ -1122,14 +1108,14 @@ export class EndureWorldSubsystem implements RenderSubsystem {
             drawnTile.inverseModelMatrix,
           );
           if (tWorld === null || !(tWorld > 0) || !Number.isFinite(tWorld)) continue;
-          if (bestBuilding === null || tWorld < bestBuilding.tWorld) {
-            bestBuilding = { source: "modelTile", tileKey: drawnTile.tileKey, model, tWorld };
+          if (bestPrimary === null || tWorld < bestPrimary.tWorld) {
+            bestPrimary = { source: "modelTile", tileKey: drawnTile.tileKey, model, tWorld };
           }
         }
       }
     }
 
-    // 2c. Procedural buildings (offset each span by cached GPU upperLiftM in world Z)
+    // 1d. Procedural buildings (offset each span by cached GPU upperLiftM in world Z)
     for (const tile of this.buildingTiles.values()) {
       if (tile.buildingSpans.length === 0 || !(tile.lastUnitsPerMeter > 0)) continue;
       const invXY = 1 / tile.lastUnitsPerMeter;
@@ -1186,17 +1172,35 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           span.maxZ + spanLiftLocalZ,
         );
         if (tWorld === null || !(tWorld > 0) || !Number.isFinite(tWorld)) continue;
-        if (bestBuilding === null || tWorld < bestBuilding.tWorld) {
-          bestBuilding = { source: "span", tileKey: tile.key, span, tWorld };
+        if (bestPrimary === null || tWorld < bestPrimary.tWorld) {
+          bestPrimary = { source: "span", tileKey: tile.key, span, tWorld };
         }
       }
     }
-    if (bestBuilding !== null) {
-      if (bestBuilding.source === "modelTile") {
-        const { model } = bestBuilding;
+
+    if (bestPrimary !== null) {
+      if (bestPrimary.source === "prop") {
+        const hitX = ray.origin[0] + ray.dir[0] * bestPrimary.tWorld;
+        const hitY = ray.origin[1] + ray.dir[1] * bestPrimary.tWorld;
+        const geo = flatWorldToGeo(hitX, hitY, flatRenderState.pan, flatRenderState.renderMapSize);
+        const elev = frame.elevation(geo.lng, geo.lat) ?? 0;
+        return {
+          kind: "prop",
+          batchKey: bestPrimary.entry.batchKey,
+          assetId: bestPrimary.entry.assetId,
+          ...(bestPrimary.entry.instance.id === undefined ? {} : { instanceId: bestPrimary.entry.instance.id }),
+          instanceIndex: bestPrimary.entry.instanceIndex,
+          lng: geo.lng,
+          lat: geo.lat,
+          elevation: elev,
+          distanceMeters: bestPrimary.tWorld * metersPerUnit,
+        };
+      }
+      if (bestPrimary.source === "modelTile") {
+        const { model } = bestPrimary;
         return {
           kind: "building",
-          tileKey: bestBuilding.tileKey,
+          tileKey: bestPrimary.tileKey,
           seed: 0,
           ...(model.primaryOsmId === undefined ? {} : { osmId: model.primaryOsmId }),
           modelId: model.id,
@@ -1204,28 +1208,28 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           lng: model.longitude,
           lat: model.latitude,
           elevation: model.altitudeMeters,
-          distanceMeters: bestBuilding.tWorld * metersPerUnit,
+          distanceMeters: bestPrimary.tWorld * metersPerUnit,
         };
       }
-      const hitX = ray.origin[0] + ray.dir[0] * bestBuilding.tWorld;
-      const hitY = ray.origin[1] + ray.dir[1] * bestBuilding.tWorld;
+      const hitX = ray.origin[0] + ray.dir[0] * bestPrimary.tWorld;
+      const hitY = ray.origin[1] + ray.dir[1] * bestPrimary.tWorld;
       const geo = flatWorldToGeo(hitX, hitY, flatRenderState.pan, flatRenderState.renderMapSize);
       const elev = frame.elevation(geo.lng, geo.lat) ?? 0;
       return {
         kind: "building",
-        tileKey: bestBuilding.tileKey,
-        seed: bestBuilding.span.seed,
-        ...(bestBuilding.span.osmId === undefined ? {} : { osmId: bestBuilding.span.osmId }),
-        ...(bestBuilding.span.name === undefined ? {} : { name: bestBuilding.span.name }),
-        ...(bestBuilding.span.kind === undefined ? {} : { buildingKind: bestBuilding.span.kind }),
-        lng: bestBuilding.span.centerLng ?? geo.lng,
-        lat: bestBuilding.span.centerLat ?? geo.lat,
+        tileKey: bestPrimary.tileKey,
+        seed: bestPrimary.span.seed,
+        ...(bestPrimary.span.osmId === undefined ? {} : { osmId: bestPrimary.span.osmId }),
+        ...(bestPrimary.span.name === undefined ? {} : { name: bestPrimary.span.name }),
+        ...(bestPrimary.span.kind === undefined ? {} : { buildingKind: bestPrimary.span.kind }),
+        lng: bestPrimary.span.centerLng ?? geo.lng,
+        lat: bestPrimary.span.centerLat ?? geo.lat,
         elevation: elev,
-        distanceMeters: bestBuilding.tWorld * metersPerUnit,
+        distanceMeters: bestPrimary.tWorld * metersPerUnit,
       };
     }
 
-    // 3. Water tiles & dynamic water meshes
+    // 2. Water tiles & dynamic water meshes
     let bestWater: { tile: GpuWaterTile; tWorld: number } | null = null;
     for (const map of [this.waterTiles, this.dynamicWaterTiles]) {
       for (const tile of map.values()) {
@@ -1308,7 +1312,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       };
     }
 
-    // 4. Scene models
+    // 3. Scene models
     const modelSnap = frame.sceneModelsPickData();
     if (modelSnap !== null && modelSnap.entries.length > 0) {
       let bestModel: { id: number; lng: number; lat: number; t: number } | null = null;
@@ -1348,7 +1352,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       }
     }
 
-    // 5. Ground plane / terrain relief
+    // 4. Ground plane / terrain relief
     if (ray.dir[2] >= -1e-6) return null;
     let planeZ = 0;
     let tGround = -ray.origin[2] / ray.dir[2];

@@ -757,7 +757,7 @@ describe("Kit building picking & model-archive/landmark picking", () => {
     endureSubsystem.destroy();
   });
 
-  test("nearest-hit competition across kit, archive, and procedural buildings; instanced props always win over buildings", () => {
+  test("nearest-hit competition across props, kit, archive, and procedural buildings", () => {
     const tile15 = tileFromGeo(MV_LNG, MV_LAT, 15);
     const sw = tileSouthWestGeo(tile15);
     const sizeM = tileSizeMetres(tile15);
@@ -884,23 +884,357 @@ describe("Kit building picking & model-archive/landmark picking", () => {
       expect(hitProc.modelId).toBeUndefined();
     }
 
-    // Case D: Instanced prop on the same ray wins over ALL buildings (even at lower altitude 5 m vs 70 m building!)
+    // Case D: Instanced prop BEHIND the 70 m building (altitude 0..5 m) -> nearest building (70 m) wins!
     controller.registerInstancedAsset("bench_asset", {
       vertices: makePropCubeVertices(10, 5),
       indices: new Uint32Array([0, 1, 0]),
       boundingRadiusMeters: 12,
     });
     controller.setInstancedBatch("street_furniture", "bench_asset", [
-      { id: "bench_01", lng: centerGeo.lng, lat: centerGeo.lat, altitudeMeters: 0, radiusMeters: 12 },
+      { id: "bench_behind", lng: centerGeo.lng, lat: centerGeo.lat, altitudeMeters: 0, radiusMeters: 12 },
     ]);
     updateSubsystem(subsystem, cam.cssWidth, cam.cssHeight);
-    const hitProp = subsystem.pick(centerPx, centerPy);
+    const hitBuildingOverProp = subsystem.pick(centerPx, centerPy);
+    expect(hitBuildingOverProp?.kind).toBe("building");
+    if (hitBuildingOverProp?.kind === "building") {
+      expect(hitBuildingOverProp.osmId).toBe(222222);
+      expect(hitBuildingOverProp.seed).toBe(2002);
+    }
+
+    // Case E: Instanced prop IN FRONT OF the 70 m building (altitude 85..90 m) -> nearest prop wins!
+    controller.setInstancedBatch("street_furniture", "bench_asset", [
+      { id: "bench_front", lng: centerGeo.lng, lat: centerGeo.lat, altitudeMeters: 85, radiusMeters: 12 },
+    ]);
+    updateSubsystem(subsystem, cam.cssWidth, cam.cssHeight);
+    const hitPropFront = subsystem.pick(centerPx, centerPy);
+    expect(hitPropFront?.kind).toBe("prop");
+    if (hitPropFront?.kind === "prop") {
+      expect(hitPropFront.batchKey).toBe("street_furniture");
+      expect(hitPropFront.assetId).toBe("bench_asset");
+      expect(hitPropFront.instanceId).toBe("bench_front");
+      expect(hitPropFront.distanceMeters).toBeLessThan(hitBuildingOverProp!.distanceMeters);
+    }
+
+    subsystem.destroy();
+  });
+
+  test("tap priority: ray through building (procedural / kit / archive) with prop BEHIND building -> building wins", () => {
+    const tile15 = tileFromGeo(MV_LNG, MV_LAT, 15);
+    const sw = tileSouthWestGeo(tile15);
+    const sizeM = tileSizeMetres(tile15);
+    const focusGeo = tileLocalMetresToGeo(tile15, 500, 500);
+
+    // Pitched 3D camera south of (500, 500) looking north (+Y) and downward at 55° pitch.
+    // Camera eye is at roughly y = 500 - 140*sin(55°) ≈ 385 m, z = 140*cos(55°) ≈ 80 m.
+    // A ray aimed at the midpoint of a foreground building at y = 470..500, z = 0..35
+    // passes straight through that building and exits into a prop standing behind it at y = 528, z = 0..20.
+    const cam = makeCameraFrame({
+      focusLng: focusGeo.lng,
+      focusLat: focusGeo.lat,
+      zoom: 16.0,
+      distanceMeters: 140,
+      pitchDeg: 55,
+    });
+    const tileOrigin = geoToFlatWorld(sw.lng, sw.lat, cam.flatRenderState.pan, cam.flatRenderState.renderMapSize);
+
+    // Pick a point on the prop behind the building (at x=500, y=528, z=10 m), and verify the same ray
+    // pierces the foreground building box [485..515, 480..506, 0..36] first!
+    const propGeo = tileLocalMetresToGeo(tile15, 500, 528);
+    const propTargetWorldX = tileOrigin.x + 500 * tileOrigin.unitsPerMeter;
+    const propTargetWorldY = tileOrigin.y + 528 * tileOrigin.unitsPerMeter;
+    const propTargetWorldZ = 10 * tileOrigin.unitsPerMeter;
+    const tapPt = projectWorldToCss(
+      propTargetWorldX,
+      propTargetWorldY,
+      propTargetWorldZ,
+      cam.camera.cameraMatrix!,
+      cam.cssWidth,
+      cam.cssHeight,
+    );
+
+    const controller = new ImmersiveMapEndureController();
+    controller.registerInstancedAsset("kiosk_asset", {
+      vertices: makePropCubeVertices(6, 12),
+      indices: new Uint32Array([0, 1, 0]),
+      boundingRadiusMeters: 15,
+    });
+    // Non-uniform scale + yaw rotation on the prop to verify affine world-ray distance invariance!
+    controller.setInstancedBatch("props_behind", "kiosk_asset", [
+      {
+        id: "kiosk_behind",
+        lng: propGeo.lng,
+        lat: propGeo.lat,
+        altitudeMeters: 0,
+        scale: [1.5, 1.5, 1.8],
+        yawDeg: 35,
+        radiusMeters: 30,
+      },
+    ]);
+
+    let modelSnap: ModelTilePickSnapshot = { tiles: [] };
+    const frameInput: EndureWorldFrameInput = {
+      renderSurfaceMode: "flat",
+      flatRenderState: cam.flatRenderState,
+      presentation: makeFakePresentation(cam.flatRenderState),
+      projectionView: cam.camera.cameraMatrix!,
+      view: cam.camera.view!,
+      cameraEye: cam.camera.eye,
+      cameraBearing: 0,
+      centerWorldMercator: cam.centerWorldMercator,
+      drawWidth: cam.cssWidth,
+      drawHeight: cam.cssHeight,
+      cssWidth: cam.cssWidth,
+      cssHeight: cam.cssHeight,
+      pixelsPerPoint: 1,
+      planningZoom: 16.0,
+      visibleTiles: [],
+      timeSeconds: 1,
+      tileZoomLevel: 15,
+      relief: undefined,
+      shadowFrameState: undefined,
+      resolvedShadowFrameState: undefined,
+      elevation: () => 20,
+      sceneModelsPickData: () => null,
+      modelTilesPickData: () => modelSnap,
+    };
+    const subsystem = makeTestSubsystem(controller, () => frameInput);
+
+    // Baseline: with no building in front, the exact same tap ray hits the prop behind.
+    updateSubsystem(subsystem, cam.cssWidth, cam.cssHeight);
+    const baselineProp = subsystem.pick(tapPt.x, tapPt.y);
+    expect(baselineProp?.kind).toBe("prop");
+    if (baselineProp?.kind === "prop") {
+      expect(baselineProp.instanceId).toBe("kiosk_behind");
+    }
+    const propDistMeters = baselineProp!.distanceMeters;
+
+    const tKey = tileKey(tile15);
+    const toTile = (m: number) => (m / sizeM) * 4096;
+
+    // 1. Procedural building in front of prop -> procedural building wins!
+    controller.upsertProceduralBuildingTile({
+      key: tKey,
+      z: tile15.z,
+      x: tile15.x,
+      y: tile15.y,
+      tileLat: sw.lat,
+      tileLng: sw.lng,
+      vertices: makeProceduralBoxVertices(485, 480, 0, 515, 506, 36, 0),
+      opaqueIndices: new Uint32Array([0, 1, 0]),
+      contactIndices: new Uint32Array(0),
+      buildingSpans: [{ seed: 7001, osmId: 700001, minX: 485, minY: 480, minZ: 0, maxX: 515, maxY: 506, maxZ: 36 }],
+    });
+    updateSubsystem(subsystem, cam.cssWidth, cam.cssHeight);
+    const hitProc = subsystem.pick(tapPt.x, tapPt.y);
+    expect(hitProc?.kind).toBe("building");
+    if (hitProc?.kind === "building") {
+      expect(hitProc.osmId).toBe(700001);
+      expect(hitProc.seed).toBe(7001);
+      expect(hitProc.distanceMeters).toBeGreaterThan(0);
+      expect(hitProc.distanceMeters).toBeLessThan(propDistMeters);
+    }
+    controller.removeProceduralBuildingTile(tKey);
+
+    // 2. Kit building in front of prop -> kit building wins!
+    controller.upsertKitTileInstances(tKey, {
+      z: tile15.z,
+      x: tile15.x,
+      y: tile15.y,
+      tileLat: sw.lat,
+      tileLng: sw.lng,
+      instances: makeKitInstanceBuffer([[500, 493, 0, 7002]]),
+      ranges: [{ moduleKey: "kit/front", firstInstance: 0, instanceCount: 1 }],
+      buildingSpans: [{ seed: 7002, osmId: 700002, minX: 485, minY: 480, minZ: 0, maxX: 515, maxY: 506, maxZ: 36 }],
+    });
+    updateSubsystem(subsystem, cam.cssWidth, cam.cssHeight);
+    const hitKit = subsystem.pick(tapPt.x, tapPt.y);
+    expect(hitKit?.kind).toBe("building");
+    if (hitKit?.kind === "building") {
+      expect(hitKit.osmId).toBe(700002);
+      expect(hitKit.seed).toBe(7002);
+      expect(hitKit.distanceMeters).toBeGreaterThan(0);
+      expect(hitKit.distanceMeters).toBeLessThan(propDistMeters);
+    }
+    controller.removeKitTileInstances(tKey);
+
+    // 3. Archive model in front of prop -> archive model wins!
+    modelSnap = {
+      tiles: [
+        makeDrawnModelTile(tile15, cam.flatRenderState, 0, [
+          {
+            id: "photo_osm_way_700003",
+            firstIndex: 0,
+            indexCount: 3,
+            boundsMinimum: [toTile(485), toTile(480), 0],
+            boundsMaximum: [toTile(515), toTile(506), toTile(36)],
+            latitude: focusGeo.lat,
+            longitude: focusGeo.lng,
+            altitudeMeters: 20,
+            primaryOsmId: 700003,
+          },
+        ]),
+      ],
+    };
+    updateSubsystem(subsystem, cam.cssWidth, cam.cssHeight);
+    const hitArchive = subsystem.pick(tapPt.x, tapPt.y);
+    expect(hitArchive?.kind).toBe("building");
+    if (hitArchive?.kind === "building") {
+      expect(hitArchive.osmId).toBe(700003);
+      expect(hitArchive.modelId).toBe("photo_osm_way_700003");
+      expect(hitArchive.distanceMeters).toBeGreaterThan(0);
+      expect(hitArchive.distanceMeters).toBeLessThan(propDistMeters);
+    }
+
+    subsystem.destroy();
+  });
+
+  test("tap priority: ray hitting prop IN FRONT OF building (procedural / kit / archive) -> prop wins", () => {
+    const tile15 = tileFromGeo(MV_LNG, MV_LAT, 15);
+    const sw = tileSouthWestGeo(tile15);
+    const sizeM = tileSizeMetres(tile15);
+    const focusGeo = tileLocalMetresToGeo(tile15, 500, 500);
+
+    // Camera at y ≈ 385 m, z ≈ 80 m looking north (+Y) toward (500, 500, 0).
+    // A ray aimed at (500, 482, 16) enters the foreground prop at y=482 (z=16 m)
+    // and continues into the background building [480..520, 492..532, 0..32] at y=492 (z≈9.4 m).
+    const cam = makeCameraFrame({
+      focusLng: focusGeo.lng,
+      focusLat: focusGeo.lat,
+      zoom: 16.0,
+      distanceMeters: 140,
+      pitchDeg: 55,
+    });
+    const tileOrigin = geoToFlatWorld(sw.lng, sw.lat, cam.flatRenderState.pan, cam.flatRenderState.renderMapSize);
+
+    const propGeo = tileLocalMetresToGeo(tile15, 500, 482);
+    const tapPt = projectWorldToCss(
+      tileOrigin.x + 500 * tileOrigin.unitsPerMeter,
+      tileOrigin.y + 482 * tileOrigin.unitsPerMeter,
+      16 * tileOrigin.unitsPerMeter,
+      cam.camera.cameraMatrix!,
+      cam.cssWidth,
+      cam.cssHeight,
+    );
+
+    const controller = new ImmersiveMapEndureController();
+    controller.registerInstancedAsset("tree_front_asset", {
+      vertices: makePropCubeVertices(5, 14),
+      indices: new Uint32Array([0, 1, 0]),
+      boundingRadiusMeters: 16,
+    });
+
+    const tKey = tileKey(tile15);
+    const toTile = (m: number) => (m / sizeM) * 4096;
+
+    let modelSnap: ModelTilePickSnapshot = { tiles: [] };
+    const frameInput: EndureWorldFrameInput = {
+      renderSurfaceMode: "flat",
+      flatRenderState: cam.flatRenderState,
+      presentation: makeFakePresentation(cam.flatRenderState),
+      projectionView: cam.camera.cameraMatrix!,
+      view: cam.camera.view!,
+      cameraEye: cam.camera.eye,
+      cameraBearing: 0,
+      centerWorldMercator: cam.centerWorldMercator,
+      drawWidth: cam.cssWidth,
+      drawHeight: cam.cssHeight,
+      cssWidth: cam.cssWidth,
+      cssHeight: cam.cssHeight,
+      pixelsPerPoint: 1,
+      planningZoom: 16.0,
+      visibleTiles: [],
+      timeSeconds: 1,
+      tileZoomLevel: 15,
+      relief: undefined,
+      shadowFrameState: undefined,
+      resolvedShadowFrameState: undefined,
+      elevation: () => 20,
+      sceneModelsPickData: () => null,
+      modelTilesPickData: () => modelSnap,
+    };
+    const subsystem = makeTestSubsystem(controller, () => frameInput);
+
+    // Add background procedural, kit, and archive buildings behind the prop and verify baseline hits building without prop.
+    controller.upsertProceduralBuildingTile({
+      key: tKey,
+      z: tile15.z,
+      x: tile15.x,
+      y: tile15.y,
+      tileLat: sw.lat,
+      tileLng: sw.lng,
+      vertices: makeProceduralBoxVertices(480, 492, 0, 520, 532, 32, 0),
+      opaqueIndices: new Uint32Array([0, 1, 0]),
+      contactIndices: new Uint32Array(0),
+      buildingSpans: [{ seed: 8001, osmId: 800001, minX: 480, minY: 492, minZ: 0, maxX: 520, maxY: 532, maxZ: 32 }],
+    });
+    updateSubsystem(subsystem, cam.cssWidth, cam.cssHeight);
+    const baselineProc = subsystem.pick(tapPt.x, tapPt.y);
+    expect(baselineProc?.kind).toBe("building");
+    if (baselineProc?.kind === "building") expect(baselineProc.osmId).toBe(800001);
+    const procDistMeters = baselineProc!.distanceMeters;
+
+    controller.upsertKitTileInstances(tKey, {
+      z: tile15.z,
+      x: tile15.x,
+      y: tile15.y,
+      tileLat: sw.lat,
+      tileLng: sw.lng,
+      instances: makeKitInstanceBuffer([[500, 512, 0, 8002]]),
+      ranges: [{ moduleKey: "kit/back", firstInstance: 0, instanceCount: 1 }],
+      buildingSpans: [{ seed: 8002, osmId: 800002, minX: 480, minY: 492, minZ: 0, maxX: 520, maxY: 532, maxZ: 32 }],
+    });
+    modelSnap = {
+      tiles: [
+        makeDrawnModelTile(tile15, cam.flatRenderState, 0, [
+          {
+            id: "photo_osm_way_800003",
+            firstIndex: 0,
+            indexCount: 3,
+            boundsMinimum: [toTile(480), toTile(492), 0],
+            boundsMaximum: [toTile(520), toTile(532), toTile(32)],
+            latitude: focusGeo.lat,
+            longitude: focusGeo.lng,
+            altitudeMeters: 20,
+            primaryOsmId: 800003,
+          },
+        ]),
+      ],
+    };
+
+    // Place the prop IN FRONT OF all 3 building types (with non-uniform scale + yaw rotation) -> prop wins!
+    controller.setInstancedBatch("props_front", "tree_front_asset", [
+      {
+        id: "tree_in_front",
+        lng: propGeo.lng,
+        lat: propGeo.lat,
+        altitudeMeters: 0,
+        scale: [1.4, 1.4, 1.6],
+        yawDeg: 25,
+        radiusMeters: 30,
+      },
+    ]);
+    updateSubsystem(subsystem, cam.cssWidth, cam.cssHeight);
+    const hitProp = subsystem.pick(tapPt.x, tapPt.y);
     expect(hitProp?.kind).toBe("prop");
     if (hitProp?.kind === "prop") {
-      expect(hitProp.batchKey).toBe("street_furniture");
-      expect(hitProp.assetId).toBe("bench_asset");
-      expect(hitProp.instanceId).toBe("bench_01");
+      expect(hitProp.batchKey).toBe("props_front");
+      expect(hitProp.assetId).toBe("tree_front_asset");
+      expect(hitProp.instanceId).toBe("tree_in_front");
+      expect(hitProp.distanceMeters).toBeGreaterThan(0);
+      expect(hitProp.distanceMeters).toBeLessThan(procDistMeters);
     }
+
+    // Also verify water / ground is checked LAST (only when neither prop nor building is hit)
+    const emptyPt = projectWorldToCss(
+      tileOrigin.x + 420 * tileOrigin.unitsPerMeter,
+      tileOrigin.y + 490 * tileOrigin.unitsPerMeter,
+      0,
+      cam.camera.cameraMatrix!,
+      cam.cssWidth,
+      cam.cssHeight,
+    );
+    const hitGround = subsystem.pick(emptyPt.x, emptyPt.y);
+    expect(hitGround?.kind).toBe("ground");
 
     subsystem.destroy();
   });
