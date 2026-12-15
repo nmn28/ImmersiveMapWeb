@@ -19,6 +19,7 @@ import type {
   EndureDrapedRoute,
   EndureEnvironmentConfig,
   EndureGpuStats,
+  EndureGroundContactErrorReport,
   EndureGroundWaterTileInput,
   EndureInstancedAssetMesh,
   EndureInstanceInput,
@@ -96,6 +97,7 @@ export interface EndureControllerRuntimeHost {
   readonly getGpuBytes: () => number;
   readonly getGpuStats?: () => EndureGpuStats;
   readonly getBuildingAndWaterGpuBytes?: () => number;
+  readonly debugGroundContactError?: () => EndureGroundContactErrorReport;
   readonly onBeforeFrame: (cb: (dtSec: number, nowSec: number) => void) => () => void;
 }
 
@@ -749,6 +751,21 @@ export class ImmersiveMapEndureController {
   /** Resident GPU memory allocated solely for procedural buildings and water tiles, in bytes. */
   getBuildingAndWaterGpuBytes(): number {
     return this.host?.getBuildingAndWaterGpuBytes?.() ?? 0;
+  }
+
+  /** Computes per-object `|objectBaseZ - drawnGroundZ|` across active procedural buildings and grounded props. */
+  debugGroundContactError(): EndureGroundContactErrorReport {
+    return (
+      this.host?.debugGroundContactError?.() ?? {
+        reliefActive: false,
+        buildingCount: 0,
+        propCount: 0,
+        maxBuildingErrorMeters: 0,
+        maxPropErrorMeters: 0,
+        maxErrorMeters: 0,
+        samples: [],
+      }
+    );
   }
 
   /** Tears down listeners when the map is destroyed. */

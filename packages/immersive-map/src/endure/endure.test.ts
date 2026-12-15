@@ -24,6 +24,7 @@ import {
   rayIntersectSphere,
   rayIntersectTriangle,
   reliefDatumZAndScale,
+  reliefLiftWorldZ,
   reliefZFromMetres,
   resolveInstanceMaxDistance,
   writeEndureInstanceRecord,
@@ -383,7 +384,7 @@ describe("Endure 3D night shaders, sRGB prop upload, and relief datum grounding"
     expect(subsystemTs).not.toContain("uploadTexture(this.device");
   });
 
-  test("Bug 3: reliefDatumZAndScale & reliefZFromMetres ground Mountain View buildings and props at 0.000 m delta", () => {
+  test("Bug 3: uniform tile_u local scaling + world-Z EndureReliefLifts ground Mountain View at 0.000 m delta without stretching heights", () => {
     const u = 0.0000125; // representative worldUnitsPerMetre at z16 Mountain View
     const mvRelief = {
       isActive: true,
@@ -392,39 +393,45 @@ describe("Endure 3D night shaders, sRGB prop upload, and relief datum grounding"
       worldUnitsPerMetre: u,
     };
 
-    // Procedural buildings, kit tiles, and ground water encode absolute sea-level metres in pos.z.
+    // Ground-relative local metres: tile model scales uniformly by tile_u with originZ = 0.
     const { originZ, zScale } = reliefDatumZAndScale(mvRelief, u);
+    expect(originZ).toBe(0);
+    expect(zScale).toBe(u);
     const tileUbo = new Float32Array(20);
     writeTileModelUniform(tileUbo, 10, 20, originZ, u, 10, 20, originZ, u, zScale);
     expect(tileUbo[10]).toBe(Math.fround(u));
-    expect(tileUbo[14]).toBe(Math.fround(-16.6 * u));
+    expect(tileUbo[14]).toBe(0);
 
-    // Building base at 16.6 m sea-level elevation lands at worldZ = 0.0 (exact match to GroundReliefFrame).
-    const buildingBaseWorldZ = tileUbo[14]! + 16.6 * tileUbo[10]!;
+    // Building base at local z=0 lifted by 16.6 m lands at worldZ = 0.0 (exact match to GroundReliefFrame).
+    const buildingLiftZ = reliefLiftWorldZ(mvRelief, 16.6);
     const groundReliefZ = (16.6 - mvRelief.datumMetres) * mvRelief.strength * mvRelief.worldUnitsPerMetre;
-    expect(Math.abs(buildingBaseWorldZ - groundReliefZ) / u).toBeLessThan(1e-5);
-    expect(Math.abs(originZ + 16.6 * zScale - groundReliefZ) / u).toBeLessThan(1e-9);
+    expect(Math.abs(buildingLiftZ - groundReliefZ) / u).toBeLessThan(1e-9);
 
-    // Building on a 56.6 m hill with 2x relief exaggeration matches GroundReliefFrame exactly (0.000 m delta).
+    // Building on a 56.6 m hill with 2x relief exaggeration: base matches GroundReliefFrame AND 20m roof height is NOT stretched!
     const exagRelief = { ...mvRelief, strength: 2.0 };
     const exag = reliefDatumZAndScale(exagRelief, u);
-    const hillBuildingZ = exag.originZ + 56.6 * exag.zScale;
+    expect(exag.originZ).toBe(0);
+    expect(exag.zScale).toBe(u);
+    const hillLiftZ = reliefLiftWorldZ(exagRelief, 56.6);
     const hillGroundZ = (56.6 - exagRelief.datumMetres) * exagRelief.strength * exagRelief.worldUnitsPerMetre;
-    expect(Math.abs(hillBuildingZ - hillGroundZ) / u).toBeLessThan(1e-9);
+    expect(Math.abs(hillLiftZ - hillGroundZ) / u).toBeLessThan(1e-9);
+    const roofHeightMeters = (20 * exag.zScale) / u;
+    expect(roofHeightMeters).toBeCloseTo(20, 9);
 
-    // Instanced prop / Koppen tree with altitudeMeters = 16.6 m lands at worldZ = 0.0 (NOT +16.6 m floating!).
+    // Absolute-elevation prop with altitudeMeters = 16.6 m lands at worldZ = 0.0.
     const propWorldZ = reliefZFromMetres(mvRelief, 16.6, u);
     expect(Math.abs(propWorldZ - groundReliefZ) / u).toBeLessThan(1e-9);
 
-    // Kit tile AABB distance check uses originZ + z * zScale so elevated tiles near camera are not culled.
+    // Kit tile AABB distance check uses lifted originZ + uniform local scale so elevated tiles near camera are not culled.
     expect(
-      kitTileAabbWithinDistance(0, 0, exag.originZ, u, [-50, -50, 56.6], [50, 50, 80], 0, 0, hillGroundZ, 1 / u, 600, exag.zScale),
+      kitTileAabbWithinDistance(0, 0, hillLiftZ, u, [-50, -50, 0], [50, 50, 24], 0, 0, hillGroundZ, 1 / u, 600, u),
     ).toBe(true);
 
-    // Inactive relief falls back to originZ = 0, zScale = unitsPerMeter.
+    // Inactive relief yields 0 lift and uniform local scale.
     const flat = reliefDatumZAndScale({ ...mvRelief, isActive: false }, u);
     expect(flat.originZ).toBe(0);
     expect(flat.zScale).toBe(u);
+    expect(reliefLiftWorldZ({ ...mvRelief, isActive: false }, 56.6)).toBe(0);
     expect(reliefZFromMetres(undefined, 12, u)).toBeCloseTo(12 * u, 12);
   });
 });

@@ -99,19 +99,32 @@ export interface EndureReliefDatum {
 }
 
 /**
- * Returns `{ originZ, zScale }` for tile-local meshes whose vertices or instances
- * already store absolute sea-level metres in `pos.z` (`worldZ = originZ + pos.z * zScale`).
- * Matches `ImmersiveMapCore/crates/map-render/src/endure/geometry.rs::tile_local_model_matrix`.
+ * Returns `{ originZ, zScale }` for tile-local meshes whose vertices are
+ * ground-relative local metres (base = `0`, roof = `height_m`, water base = `0`):
+ * local geometry ALWAYS scales uniformly by `tile_u` (`unitsPerMeter`) with
+ * `originZ = 0.0` so building/prop heights are NEVER stretched by `relief.strength`.
+ * Terrain lift is always added in world Z via `reliefLiftWorldZ`.
  */
 export function reliefDatumZAndScale(
-  relief: EndureReliefDatum | undefined,
+  _relief: EndureReliefDatum | undefined,
   unitsPerMeter: number,
 ): { readonly originZ: number; readonly zScale: number } {
-  if (relief !== undefined && relief.isActive) {
-    const zScale = relief.strength * relief.worldUnitsPerMetre;
-    return { originZ: -relief.datumMetres * zScale, zScale };
-  }
   return { originZ: 0, zScale: unitsPerMeter };
+}
+
+/**
+ * Computes world-Z terrain lift matching `GroundReliefFrame` / `BuildingReliefLifts`:
+ * `(liftMetres - datumMetres) * strength * worldUnitsPerMetre` when relief is active,
+ * or `0` when inactive.
+ */
+export function reliefLiftWorldZ(
+  relief: EndureReliefDatum | undefined,
+  liftMetres: number,
+): number {
+  if (relief !== undefined && relief.isActive) {
+    return (liftMetres - relief.datumMetres) * relief.strength * relief.worldUnitsPerMetre;
+  }
+  return 0;
 }
 
 /**

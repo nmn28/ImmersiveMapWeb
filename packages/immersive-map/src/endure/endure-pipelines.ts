@@ -12,12 +12,15 @@ import waterSource from "./endure-water.wgsl?raw";
 import weatherSource from "./endure-weather.wgsl?raw";
 import overlaysSource from "./endure-overlays.wgsl?raw";
 import postSource from "./endure-post.wgsl?raw";
+import { ENDURE_RELIEF_UNIFORM_BYTES } from "./endure-relief-lifts.ts";
 import { ENDURE_ENVIRONMENT_UNIFORM_BYTES } from "./endure-uniform.ts";
 
 /** Byte lengths of uniform & storage structures matching the synced Core WGSL shaders. */
 export const ENDURE_BUILDING_CAMERA_BYTES = 144;
 export const ENDURE_BUILDING_TILE_BYTES = 80;
 export const ENDURE_BUILDING_VERTEX_STRIDE = 56;
+export const ENDURE_BUILDING_LIFT_PAIR_BYTES = 8;
+export const ENDURE_BUILDING_RELIEF_UNIFORM_BYTES = ENDURE_RELIEF_UNIFORM_BYTES;
 
 export const ENDURE_KIT_CAMERA_BYTES = 144;
 export const ENDURE_KIT_INSTANCE_BYTES = 80;
@@ -89,7 +92,10 @@ const buildingVertexLayout: GPUVertexBufferLayout = {
 
 const buildingShadowVertexLayout: GPUVertexBufferLayout = {
   arrayStride: ENDURE_BUILDING_VERTEX_STRIDE,
-  attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }],
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 4, offset: 40, format: "float32x4" },
+  ],
 };
 
 const kitVertexLayout: GPUVertexBufferLayout = {
@@ -216,10 +222,14 @@ export interface EndureBuiltPipelines {
 export class EndurePipelines {
   readonly buildingFrameLayout: GPUBindGroupLayout;
   readonly buildingTileLayout: GPUBindGroupLayout;
+  readonly buildingReliefLayout: GPUBindGroupLayout;
   readonly kitFrameLayout: GPUBindGroupLayout;
   readonly kitInstanceLayout: GPUBindGroupLayout;
   readonly kitTextureLayout: GPUBindGroupLayout;
   readonly kitTileLayout: GPUBindGroupLayout;
+  readonly reliefSubrectLayout: GPUBindGroupLayout;
+  readonly emptyLayout: GPUBindGroupLayout;
+  readonly emptyGroup: GPUBindGroup;
   readonly waterFrameLayout: GPUBindGroupLayout;
   readonly waterTileLayout: GPUBindGroupLayout;
   readonly weatherFrameLayout: GPUBindGroupLayout;
@@ -252,6 +262,25 @@ export class EndurePipelines {
       label: "endure building tile",
       entries: [{ binding: 0, visibility: vert, buffer: { minBindingSize: ENDURE_BUILDING_TILE_BYTES } }],
     });
+    this.buildingReliefLayout = device.createBindGroupLayout({
+      label: "endure building relief",
+      entries: [
+        { binding: 0, visibility: vert, buffer: { type: "read-only-storage", minBindingSize: ENDURE_BUILDING_LIFT_PAIR_BYTES } },
+        { binding: 1, visibility: vert, buffer: { type: "uniform", minBindingSize: ENDURE_BUILDING_RELIEF_UNIFORM_BYTES } },
+        { binding: 2, visibility: vert, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 3, visibility: vert, sampler: { type: "filtering" } },
+      ],
+    });
+    this.reliefSubrectLayout = device.createBindGroupLayout({
+      label: "endure relief subrect",
+      entries: [
+        { binding: 0, visibility: vert, buffer: { type: "uniform", minBindingSize: ENDURE_RELIEF_UNIFORM_BYTES } },
+        { binding: 1, visibility: vert, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 2, visibility: vert, sampler: { type: "filtering" } },
+      ],
+    });
+    this.emptyLayout = device.createBindGroupLayout({ label: "endure empty", entries: [] });
+    this.emptyGroup = device.createBindGroup({ label: "endure empty", layout: this.emptyLayout, entries: [] });
 
     this.kitFrameLayout = device.createBindGroupLayout({
       label: "endure kit frame",
@@ -393,12 +422,12 @@ export class EndurePipelines {
     const overlaysMod = device.createShaderModule({ label: "endure overlays", code: `${commonSource}\n${overlaysSource}` });
     const postMod = device.createShaderModule({ label: "endure post", code: `${commonSource}\n${postSource}` });
 
-    const buildingLayout = device.createPipelineLayout({ bindGroupLayouts: [this.buildingFrameLayout, this.buildingTileLayout] });
+    const buildingLayout = device.createPipelineLayout({ bindGroupLayouts: [this.buildingFrameLayout, this.buildingTileLayout, this.buildingReliefLayout] });
     const kitLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitInstanceLayout, this.kitTextureLayout] });
     const kitShadowLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitInstanceLayout] });
-    const kitTileLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitTileLayout, this.kitTextureLayout] });
-    const kitTileShadowLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitTileLayout] });
-    const waterLayout = device.createPipelineLayout({ bindGroupLayouts: [this.waterFrameLayout, this.waterTileLayout] });
+    const kitTileLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitTileLayout, this.kitTextureLayout, this.reliefSubrectLayout] });
+    const kitTileShadowLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitTileLayout, this.emptyLayout, this.reliefSubrectLayout] });
+    const waterLayout = device.createPipelineLayout({ bindGroupLayouts: [this.waterFrameLayout, this.waterTileLayout, this.reliefSubrectLayout] });
     const weatherLayout = device.createPipelineLayout({ bindGroupLayouts: [this.weatherFrameLayout] });
     const overlayLayout = device.createPipelineLayout({ bindGroupLayouts: [this.overlayFrameLayout] });
     const postSsaoPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [this.postSsaoLayout] });

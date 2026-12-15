@@ -109,6 +109,7 @@ export class ImmersiveMapModelRuntime {
     const { store, uploader } = this.makeArchive(options.settings());
     const horizon = this.makeHorizonArchive(options.settings());
     this.modelTiles = new ModelTileRenderSubsystem(
+      device,
       pipelines,
       options.standingFrame,
       store,
@@ -226,6 +227,7 @@ export class ImmersiveMapModelRuntime {
     engine.register(this.sceneModels);
     engine.register(this.modelTiles);
     engine.registerFlush(() => this.sceneModels.flush());
+    engine.registerFlush(() => this.modelTiles.flush());
   }
 
   /** Every tap on a scene model (`ImmersiveMapSceneModelTapEvent`). Returns the function that stops the listening. */

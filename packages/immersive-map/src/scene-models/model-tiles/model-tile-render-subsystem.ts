@@ -55,14 +55,16 @@ import { ShadowCascadeAtlas, type ShadowCascadeSlot } from "../../shadows/shadow
 import { ShadowFrameState } from "../../shadows/shadow-frame-state.ts";
 import { type ShadowCasterKeyPlacement, ShadowMapReuseController } from "../../shadows/shadow-map-reuse-controller.ts";
 import { TileSourceStencilPriority } from "../../tile/drawers/depth-rank.ts";
-import { type VisibleTile, visibleTileKey } from "../../tile/placement/place-tile.ts";
+import { type PlaceTile, type ResidentTile, type VisibleTile, visibleTileKey } from "../../tile/placement/place-tile.ts";
+import type { GroundReliefFrame } from "../../tile/relief/frame/ground-relief-frame.ts";
 import type { StandingFrame } from "../../tile/subsystems/standing-frame.ts";
 import { quartersAll } from "../../tile/tile-quarters.ts";
 import { type Tile, tileKey, tilesShareGround } from "../../tile/tile.ts";
 import { ExtrusionRise } from "../../utils/extrusion-rise.ts";
 import type { FlatRenderState } from "../../presentation/resolved-presentation-state.ts";
 import type { ViewMode } from "../../camera/view-mode.ts";
-import type { ModelPipelines } from "../pipelines/model-pipelines.ts";
+import { resolveEndureGroundRelief } from "../../endure/endure-relief-lifts.ts";
+import { MODEL_TILE_DRAW_BYTES, type ModelPipelines } from "../pipelines/model-pipelines.ts";
 import type { ModelTileMesh, ModelTileUploader } from "./model-tile-mesh.ts";
 import type { ModelTileDetail } from "./model-tile-detail.ts";
 import { modelTilePlacement, wantedModelTiles } from "./model-tile-placement.ts";
@@ -100,6 +102,10 @@ export interface ModelTileFrameInput {
   readonly centerLonDeg?: number;
   /** `[0, 1]` solar night factor for archive nocturnal darkening & `lmk_*` floodlight uplighting. */
   readonly nightFactor?: number;
+  /** Active ground relief frame for lifting model tiles onto the drawn terrain surface. */
+  readonly relief?: GroundReliefFrame | undefined;
+  /** Active ground tile placements carrying the exact `displacement` terrain binding for each tile. */
+  readonly groundPlacements?: readonly PlaceTile<ResidentTile>[] | undefined;
 }
 
 /** How the models draw, read each frame so a change of the bias or of the zooms applies live. */
@@ -116,6 +122,8 @@ interface DrawItem {
   readonly mesh: ModelTileMesh;
   /** The stored positions into the flat world, lowered while the tile comes up out of the ground. */
   readonly model: Mat4;
+  /** World-Z height of the drawn ground surface under this tile (`ModelTileDraw.groundZ`). */
+  readonly groundZ: number;
   /** Whether the tile is still partly under the ground, coming up: what is below the ground is not drawn. */
   readonly isRising: boolean;
   /** True for Endure landmark draws (`lmk_*`): warm night floodlight uplight + 55% fog penetration. */
@@ -130,6 +138,8 @@ interface DrawItem {
   triangleCount: number;
 }
 
+const MODEL_TILE_RECORD_FLOATS = MODEL_TILE_DRAW_BYTES / 4;
+
 export class ModelTileRenderSubsystem implements RenderSubsystem {
   readonly name = "ModelTiles";
   readonly layers: readonly RenderLayer[] = ["sceneModels", "shadowCasters", "farShadowCasters"];
@@ -143,6 +153,12 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
   private projectionView: Mat4 = new Float64Array(16);
   /** The world pass's record of each draw item, written in `prepareGPU`. */
   private records: number[] = [];
+  /** Dedicated 96-byte `ModelTileDraw` storage buffer, flushed once per frame before submit. */
+  private recordBuffer: GPUBuffer;
+  private recordGroup: GPUBindGroup;
+  private recordStaging = new Float32Array(64 * MODEL_TILE_RECORD_FLOATS);
+  private usedRecords = 0;
+  private retiredBuffers: GPUBuffer[] = [];
   /** The frame's depth bias, the settings' at the camera's zoom (read each frame, so a change applies live): the draws and the culling take the same. */
   private depthBias = 0;
   /** The frame's `[0, 1]` night factor for nocturnal darkening & landmark floodlight uplighting. */
@@ -155,6 +171,7 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
   private shownTiles: VisibleTile[] = [];
 
   constructor(
+    private readonly device: GPUDevice,
     private readonly pipelines: ModelPipelines,
     private readonly frame: StandingFrame,
     /** `undefined` for a map without a model archive: the subsystem then does nothing. */
@@ -168,7 +185,10 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     private readonly sampleCount: number,
     private horizonStore?: ModelTileStore<ModelTileMesh> | undefined,
     private horizonUploader?: ModelTileUploader | undefined,
-  ) {}
+  ) {
+    this.recordBuffer = this.makeRecordBuffer(64);
+    this.recordGroup = this.makeRecordGroup();
+  }
 
   /** Whether a tile is still rising or being written: the frames keep coming. */
   get isActive(): boolean {
@@ -179,6 +199,7 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     this.drawItems = [];
     this.casterItems = [];
     this.records = [];
+    this.usedRecords = 0;
     this.pendingCount = 0;
     const store = this.store;
     const horizonStore = this.horizonStore;
@@ -369,13 +390,25 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
       const placement = modelTilePlacement(mesh.tile, worldWrap, input.flatRenderState);
       const heightScale = this.rise.heightScale(placeIn, time);
       const depth = (1 - heightScale) * Math.max(mesh.boundsMaximum[2], 0) * placement.scale;
+      let liftWorldZ = 0;
+      if (input.relief !== undefined && input.relief.isActive) {
+        const ground = resolveEndureGroundRelief(mesh.tile, input.groundPlacements, input.relief, input.tileZoomLevel);
+        if (ground !== undefined) {
+          const cxTile = (mesh.boundsMinimum[0] + mesh.boundsMaximum[0]) * 0.5;
+          const cyTile = (mesh.boundsMinimum[1] + mesh.boundsMaximum[1]) * 0.5;
+          const u = Math.min(Math.max(cxTile / 4096, 0), 1);
+          const v = Math.min(Math.max(1 - cyTile / 4096, 0), 1);
+          const liftM = ground.metresAtTileUV(u, v);
+          liftWorldZ = (liftM - input.relief.datumMetres) * input.relief.strength * input.relief.worldUnitsPerMetre;
+        }
+      }
       const model = new Float64Array(16);
       mat4Multiply(model, placement.modelMatrix, mesh.positionMatrix);
-      model[14] = model[14]! - depth;
+      model[14] = model[14]! + liftWorldZ - depth;
       const radius = (Math.hypot(mesh.boundsMaximum[0] - mesh.boundsMinimum[0], mesh.boundsMaximum[1] - mesh.boundsMinimum[1], mesh.boundsMaximum[2] - mesh.boundsMinimum[2]) / 2) * placement.scale;
       if (!(radius > 0)) continue;
       for (let axis = 0; axis < 3; axis++) center[axis] = placement.origin[axis]! + ((mesh.boundsMinimum[axis]! + mesh.boundsMaximum[axis]!) / 2) * placement.scale;
-      center[2] -= depth;
+      center[2] += liftWorldZ - depth;
       const footprint = [
         placement.origin[0] + mesh.boundsMinimum[0] * placement.scale,
         placement.origin[1] + mesh.boundsMinimum[1] * placement.scale,
@@ -383,7 +416,7 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
         placement.origin[1] + mesh.boundsMaximum[1] * placement.scale,
       ] as const;
       const isRising = heightScale < 1;
-      const casterItem: DrawItem = { mesh, model, isRising, isLandmark: false, caster: { resident: mesh, placeIn, quarters: quartersAll }, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
+      const casterItem: DrawItem = { mesh, model, groundZ: liftWorldZ, isRising, isLandmark: false, caster: { resident: mesh, placeIn, quarters: quartersAll }, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
       if (!isRising && !landmarksOnly && shadowState !== undefined && this.shadowFrustum.isSphereVisible(center, radius)) {
         this.casterItems.push(casterItem);
         state.staticShadowCasters.push(casterItem.caster);
@@ -391,11 +424,11 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
       if (!this.frustum.isSphereVisible(center, radius)) continue;
 
       if (hasRegular) {
-        const regItem: DrawItem = { mesh, model, isRising, isLandmark: false, caster: casterItem.caster, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
+        const regItem: DrawItem = { mesh, model, groundZ: liftWorldZ, isRising, isLandmark: false, caster: casterItem.caster, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
         this.addDrawItem(regItem, input.projectionView, context, grid, culledMeshes, hasLandmarks ? mesh.regularModels : mesh.models);
       }
       if (hasLandmarks) {
-        const lmkItem: DrawItem = { mesh, model, isRising, isLandmark: true, caster: casterItem.caster, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
+        const lmkItem: DrawItem = { mesh, model, groundZ: liftWorldZ, isRising, isLandmark: true, caster: casterItem.caster, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
         this.addDrawItem(lmkItem, input.projectionView, context, grid, culledMeshes, mesh.landmarkModels);
       }
     }
@@ -432,10 +465,11 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
 
   /** The world pass's records, written now so the culled draws name theirs, and the triangle culling. */
   prepareGPU(context: FrameContext, encoder: GPUCommandEncoder, timestamps: (label: string) => { timestampWrites?: GPUComputePassTimestampWrites }): void {
+    this.reserveRecords();
     const night = this.nightFactor;
     const uplight = night > 0.01 ? night : 0;
     this.records = this.drawItems.map((item) =>
-      this.writeRecord(context, item.model, this.depthBias, night, item.isLandmark ? uplight : 0, item.isLandmark ? 1 : 0),
+      this.writeRecord(item.model, this.depthBias, night, item.isLandmark ? uplight : 0, item.isLandmark ? 1 : 0, item.groundZ),
     );
     const culler = this.culler;
     if (culler === undefined) return;
@@ -446,17 +480,29 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     culler.encode(encoder, jobs, context.drawWidth, context.drawHeight, sampleGrid(this.sampleCount), timestamps);
   }
 
+  /** Uploads this frame's 96-byte `ModelTileDraw` records before the frame submits. */
+  flush(): void {
+    if (this.usedRecords > 0) {
+      this.device.queue.writeBuffer(this.recordBuffer, 0, this.recordStaging, 0, this.usedRecords * MODEL_TILE_RECORD_FLOATS);
+    }
+  }
+
+  frameCommitted(): void {
+    for (const buf of this.retiredBuffers) buf.destroy();
+    this.retiredBuffers = [];
+  }
+
   contributeAvailability(availability: { sceneModelsEnabled: boolean }): void {
     availability.sceneModelsEnabled ||= this.drawItems.length > 0;
   }
 
-  encode(layer: RenderLayer, pass: GPURenderPassEncoder, context: FrameContext): void {
+  encode(layer: RenderLayer, pass: GPURenderPassEncoder, _context: FrameContext): void {
     const slot = ShadowCascadeAtlas.slotOfCasterLayer(layer);
     if (slot !== undefined) {
-      this.drawCasters(pass, context, slot);
+      this.drawCasters(pass, slot);
       return;
     }
-    if (layer === "sceneModels") this.drawModels(pass, context);
+    if (layer === "sceneModels") this.drawModels(pass);
   }
 
   /**
@@ -466,12 +512,12 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
    * array once and draws its culled triangles in one indirect call, or its
    * runs of models one call each.
    */
-  private drawModels(pass: GPURenderPassEncoder, context: FrameContext): void {
+  private drawModels(pass: GPURenderPassEncoder): void {
     if (this.drawItems.length === 0) return;
     const p = this.pipelines.pipelines;
     const records = this.records;
     pass.setBindGroup(0, this.frame.bindGroup());
-    pass.setBindGroup(1, context.drawParameters.bindGroup(this.pipelines.standingDrawLayout));
+    pass.setBindGroup(1, this.recordGroup);
     pass.setStencilReference(TileSourceStencilPriority.surfaceMaskBit);
     // Every standing tile under one pipeline, then the rising ones with what is below the ground dropped.
     for (const rising of [false, true]) {
@@ -501,7 +547,7 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
    * draw a tile. A pass over a kept slice draws the casters it adds alone,
    * or every caster over the region it draws again.
    */
-  private drawCasters(pass: GPURenderPassEncoder, context: FrameContext, slot: ShadowCascadeSlot): void {
+  private drawCasters(pass: GPURenderPassEncoder, slot: ShadowCascadeSlot): void {
     const shadows = this.frame.shadows.frameState;
     const lightProjectionView = shadows === undefined ? undefined : ShadowFrameState.lightProjectionView(shadows, slot);
     if (lightProjectionView === undefined || this.casterItems.length === 0) return;
@@ -516,34 +562,67 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
       if (!bound) {
         pass.setPipeline(this.pipelines.pipelines.modelTileCaster);
         pass.setBindGroup(0, this.pipelines.emptyGroup);
+        pass.setBindGroup(1, this.recordGroup);
         bound = true;
       }
       mat4Multiply(this.composed, lightProjectionView, item.model);
-      const instance = this.writeRecord(context, this.composed, 0);
-      pass.setBindGroup(1, context.drawParameters.bindGroup(this.pipelines.standingDrawLayout));
+      const instance = this.writeRecord(this.composed, 0, 0, 0, 0, item.groundZ);
       pass.setVertexBuffer(0, item.mesh.vertexBuffer);
       pass.setIndexBuffer(item.mesh.indexBuffer, "uint32");
       pass.drawIndexed(item.mesh.indexCount, 1, 0, 0, instance);
     }
   }
 
-  /** One draw's record: the matrix, depth bias, and nocturnal/landmark uplight params (`ModelTileDraw`). */
+  /** One draw's 96-byte record: matrix, depth bias, nocturnal/landmark uplight, and `groundZ` (`ModelTileDraw`). */
   private writeRecord(
-    context: FrameContext,
     matrix: Mat4,
     depthBias: number,
     nightFactor = 0,
     landmarkUplight = 0,
     isLandmark = 0,
+    groundZ = 0,
   ): number {
-    const record = context.drawParameters.allocate();
-    const f = context.drawParameters.f32;
-    for (let i = 0; i < 16; i++) f[record.index + i] = matrix[i]!;
-    f[record.index + 16] = depthBias;
-    f[record.index + 17] = nightFactor;
-    f[record.index + 18] = landmarkUplight;
-    f[record.index + 19] = isLandmark;
-    return record.instance;
+    const instance = this.usedRecords++;
+    const base = instance * MODEL_TILE_RECORD_FLOATS;
+    const f = this.recordStaging;
+    for (let i = 0; i < 16; i++) f[base + i] = matrix[i]!;
+    f[base + 16] = depthBias;
+    f[base + 17] = nightFactor;
+    f[base + 18] = landmarkUplight;
+    f[base + 19] = isLandmark;
+    f[base + 20] = groundZ;
+    f[base + 21] = 0;
+    f[base + 22] = 0;
+    f[base + 23] = 0;
+    return instance;
+  }
+
+  private reserveRecords(): void {
+    const needed = this.drawItems.length + 2 * this.casterItems.length;
+    const capacity = this.recordStaging.length / MODEL_TILE_RECORD_FLOATS;
+    if (needed <= capacity) return;
+    let next = capacity;
+    while (next < needed) next *= 2;
+    this.recordStaging = new Float32Array(next * MODEL_TILE_RECORD_FLOATS);
+    this.retiredBuffers.push(this.recordBuffer);
+    this.recordBuffer = this.makeRecordBuffer(next);
+    this.recordGroup = this.makeRecordGroup();
+  }
+
+  private makeRecordBuffer(records: number): GPUBuffer {
+    return this.device.createBuffer({
+      label: "model tile draws",
+      size: records * MODEL_TILE_DRAW_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+  }
+
+  private makeRecordGroup(): GPUBindGroup {
+    return this.device.createBindGroup({
+      label: "model tile draws",
+      layout: this.pipelines.modelTileDrawLayout,
+      entries: [{ binding: 0, resource: { buffer: this.recordBuffer } }],
+    });
   }
 
   /**
@@ -570,6 +649,8 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
 
   /** Lets go of every loaded tile and restarts the rise. */
   destroy(): void {
+    this.frameCommitted();
+    this.recordBuffer.destroy();
     this.culler?.destroy();
     this.uploader?.destroy();
     this.store?.destroy();

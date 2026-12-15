@@ -19,9 +19,20 @@ import {
 } from "../scene-models/model-wasm.ts";
 import { TileSourceStencilPriority } from "../tile/drawers/depth-rank.ts";
 import { treeInstanceRanges } from "../tile/drawers/tree-instance-ranges.ts";
+import type { PlaceTile, ResidentTile } from "../tile/placement/place-tile.ts";
+import type { GroundReliefFrame } from "../tile/relief/frame/ground-relief-frame.ts";
+import type { GpuReliefTexture } from "../tile/relief/frame/ground-relief-gpu.ts";
 import { quartersAll } from "../tile/tile-quarters.ts";
-import { geoToFlatWorld, writeTileModelUniform } from "./endure-math.ts";
+import type { Tile } from "../tile/tile.ts";
+import { geoToFlatWorld, reliefLiftWorldZ, writeTileModelUniform } from "./endure-math.ts";
 import type { EndurePipelines } from "./endure-pipelines.ts";
+import {
+  ENDURE_RELIEF_UNIFORM_BYTES,
+  parseSlippyTileKey,
+  resolveEndureGroundRelief,
+  tileFromGeo,
+  tileSizeMetres,
+} from "./endure-relief-lifts.ts";
 import type {
   EndureKitModuleMesh,
   EndureKitTileInstancesInput,
@@ -142,6 +153,7 @@ export interface StoredKitModule {
 
 export interface StoredKitTile {
   readonly tileKey: string;
+  readonly tile: Tile;
   readonly tileLat: number;
   readonly tileLng: number;
   readonly instances: Float32Array;
@@ -438,8 +450,13 @@ export class EndureKitTileState {
       input.aabbMin !== undefined && input.aabbMax !== undefined
         ? { aabbMin: input.aabbMin, aabbMax: input.aabbMax }
         : computeInstanceAabb(input.instances);
+    const tile: Tile =
+      input.z !== undefined && input.x !== undefined && input.y !== undefined
+        ? { z: input.z, x: input.x, y: input.y }
+        : parseSlippyTileKey(tileKey) ?? tileFromGeo(input.tileLng, input.tileLat, 15);
     this.tilesMap.set(tileKey, {
       tileKey,
+      tile,
       tileLat: input.tileLat,
       tileLng: input.tileLng,
       instances: input.instances,
@@ -593,10 +610,14 @@ interface GpuKitModule {
 
 interface GpuKitTile {
   readonly tileKey: string;
+  readonly tile: Tile;
   readonly revision: number;
   readonly tileLat: number;
   readonly tileLng: number;
   readonly instanceBuffer: GPUBuffer;
+  readonly reliefUniformBuffer: GPUBuffer;
+  reliefGroup: GPUBindGroup | null;
+  reliefTextureId: number;
   readonly instanceCount: number;
   readonly ranges: readonly EndureKitTileRange[];
   readonly aabbMin: readonly [number, number, number];
@@ -614,6 +635,7 @@ interface ScheduledKitRange {
 interface ScheduledKitTile {
   readonly tile: GpuKitTile;
   readonly slotIndex: number;
+  readonly reliefGroup: GPUBindGroup;
   readonly draws: readonly ScheduledKitRange[];
 }
 
@@ -627,6 +649,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
   private readonly gpuModules = new Map<string, GpuKitModule>();
   private readonly gpuTiles = new Map<string, GpuKitTile>();
   private tileStaging = new Float32Array(SLOT_FLOATS * 16);
+  private readonly reliefStaging = new Float32Array(ENDURE_RELIEF_UNIFORM_BYTES / 4);
   private tileUniformBuffer: GPUBuffer;
   private tileUniformGroup: GPUBindGroup;
   private scheduled: ScheduledKitTile[] = [];
@@ -637,6 +660,9 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     private readonly pipelines: EndurePipelines,
     private readonly state: EndureKitTileState,
     private readonly defaultWhiteGroup: GPUBindGroup,
+    private readonly fallbackReliefGroup: GPUBindGroup,
+    private readonly fallbackReliefView: GPUTextureView,
+    private readonly reliefSampler: GPUSampler,
     private readonly uploadSrgbPalette: (label: string, source: EndureTextureSource) => { readonly texture: GPUTexture; readonly bytes: number },
   ) {
     [this.tileUniformBuffer, this.tileUniformGroup] = this.makeTileUniformBuffer(16);
@@ -728,7 +754,9 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     renderMapSize: number,
     camEye: readonly [number, number, number],
     metersPerUnit: number,
-    reliefDatumZAndScale: (unitsPerMeter: number) => { readonly originZ: number; readonly zScale: number },
+    relief: GroundReliefFrame | undefined,
+    groundPlacements: readonly PlaceTile<ResidentTile>[] | undefined,
+    tileZoomLevel: number,
   ): boolean {
     this.state.beginFrame(frameId);
     this.syncPalettes();
@@ -746,20 +774,50 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
       readonly tile: GpuKitTile;
       readonly originX: number;
       readonly originY: number;
-      readonly originZ: number;
       readonly unitsPerMeter: number;
-      readonly zScale: number;
+      readonly reliefGroup: GPUBindGroup;
       readonly draws: ScheduledKitRange[];
     }[] = [];
 
     for (const tile of this.gpuTiles.values()) {
       const { x, y, unitsPerMeter } = geoToFlatWorld(tile.tileLng, tile.tileLat, pan, renderMapSize);
-      const { originZ, zScale } = reliefDatumZAndScale(unitsPerMeter);
+      const ground = resolveEndureGroundRelief(tile.tile, groundPlacements, relief, tileZoomLevel);
+      let aabbLiftWorldZ = 0;
+      let reliefGroup = this.fallbackReliefGroup;
+      if (ground !== undefined && relief !== undefined && relief.isActive) {
+        const sizeM = tileSizeMetres(tile.tile);
+        aabbLiftWorldZ = reliefLiftWorldZ(relief, ground.metresAtTileUV(0.5, 0.5));
+        this.reliefStaging[0] = ground.originX;
+        this.reliefStaging[1] = ground.originY;
+        this.reliefStaging[2] = ground.scale;
+        this.reliefStaging[3] = sizeM;
+        this.reliefStaging[4] = relief.worldUnitsPerMetre;
+        this.reliefStaging[5] = relief.datumMetres;
+        this.reliefStaging[6] = relief.strength;
+        this.reliefStaging[7] = 0;
+        this.device.queue.writeBuffer(tile.reliefUniformBuffer, 0, this.reliefStaging);
+        const texId = ground.terrain.texture.id;
+        if (tile.reliefGroup === null || tile.reliefTextureId !== texId) {
+          const view = (ground.terrain.texture as GpuReliefTexture).view ?? this.fallbackReliefView;
+          tile.reliefGroup = this.device.createBindGroup({
+            label: `endure kit relief ${tile.tileKey}`,
+            layout: this.pipelines.reliefSubrectLayout,
+            entries: [
+              { binding: 0, resource: { buffer: tile.reliefUniformBuffer } },
+              { binding: 1, resource: view },
+              { binding: 2, resource: this.reliefSampler },
+            ],
+          });
+          tile.reliefTextureId = texId;
+        }
+        reliefGroup = tile.reliefGroup;
+      }
+
       if (
         !kitTileAabbWithinDistance(
           x,
           y,
-          originZ,
+          aabbLiftWorldZ,
           unitsPerMeter,
           tile.aabbMin,
           tile.aabbMax,
@@ -768,7 +826,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
           camEye[2],
           metersPerUnit,
           KIT_MAX_DRAW_DISTANCE_METRES,
-          zScale,
+          unitsPerMeter,
         )
       ) {
         continue;
@@ -791,7 +849,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
         this.drawnInstancesLastFrame += drawCount;
       }
       if (draws.length > 0) {
-        activeTiles.push({ tile, originX: x, originY: y, originZ, unitsPerMeter, zScale, draws });
+        activeTiles.push({ tile, originX: x, originY: y, unitsPerMeter, reliefGroup, draws });
       }
     }
 
@@ -809,15 +867,15 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
           slice,
           item.originX,
           item.originY,
-          item.originZ,
+          0,
           item.unitsPerMeter,
           item.originX,
           item.originY,
-          item.originZ,
+          0,
           item.unitsPerMeter,
-          item.zScale,
+          item.unitsPerMeter,
         );
-        this.scheduled.push({ tile: item.tile, slotIndex: slot, draws: item.draws });
+        this.scheduled.push({ tile: item.tile, slotIndex: slot, reliefGroup: item.reliefGroup, draws: item.draws });
       }
       this.device.queue.writeBuffer(this.tileUniformBuffer, 0, this.tileStaging, 0, activeTiles.length * SLOT_FLOATS);
     }
@@ -836,6 +894,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     pass.setBindGroup(0, frameGroup);
     for (const item of this.scheduled) {
       pass.setBindGroup(1, this.tileUniformGroup, [item.slotIndex * ENDURE_KIT_TILE_SLOT_BYTES]);
+      pass.setBindGroup(3, item.reliefGroup);
       pass.setVertexBuffer(1, item.tile.instanceBuffer);
       for (const d of item.draws) {
         if (d.mod.stdIndexBuffer === null || d.mod.stdIndexCount === 0) continue;
@@ -863,6 +922,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     pass.setBindGroup(0, frameGroup);
     for (const item of this.scheduled) {
       pass.setBindGroup(1, this.tileUniformGroup, [item.slotIndex * ENDURE_KIT_TILE_SLOT_BYTES]);
+      pass.setBindGroup(3, item.reliefGroup);
       pass.setVertexBuffer(1, item.tile.instanceBuffer);
       for (const d of item.draws) {
         if (d.mod.nightIndexBuffer === null || d.mod.nightIndexCount === 0) continue;
@@ -878,8 +938,10 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     if (this.scheduled.length === 0) return;
     pass.setPipeline(this.pipelines.pipelines.kitTileShadow);
     pass.setBindGroup(0, shadowFrameGroup);
+    pass.setBindGroup(2, this.pipelines.emptyGroup);
     for (const item of this.scheduled) {
       pass.setBindGroup(1, this.tileUniformGroup, [item.slotIndex * ENDURE_KIT_TILE_SLOT_BYTES]);
+      pass.setBindGroup(3, item.reliefGroup);
       pass.setVertexBuffer(1, item.tile.instanceBuffer);
       for (const d of item.draws) {
         pass.setVertexBuffer(0, d.mod.vertexBuffer);
@@ -902,7 +964,10 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     this.gpuPalettes.clear();
     for (const m of this.gpuModules.values()) destroyGpuKitModule(m);
     this.gpuModules.clear();
-    for (const t of this.gpuTiles.values()) t.instanceBuffer.destroy();
+    for (const t of this.gpuTiles.values()) {
+      t.instanceBuffer.destroy();
+      t.reliefUniformBuffer.destroy();
+    }
     this.gpuTiles.clear();
   }
 
@@ -959,6 +1024,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     for (const [key, existing] of this.gpuTiles) {
       if (!desired.has(key)) {
         existing.instanceBuffer.destroy();
+        existing.reliefUniformBuffer.destroy();
         this.gpuTiles.delete(key);
         changed = true;
       }
@@ -966,24 +1032,36 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     for (const [key, stored] of desired) {
       const existing = this.gpuTiles.get(key);
       if (existing !== undefined && existing.revision === stored.revision) continue;
-      existing?.instanceBuffer.destroy();
+      if (existing !== undefined) {
+        existing.instanceBuffer.destroy();
+        existing.reliefUniformBuffer.destroy();
+      }
       const rawBytes = new Uint8Array(
         stored.instances.buffer,
         stored.instances.byteOffset,
         stored.instanceCount * ENDURE_KIT_TILE_INSTANCE_STRIDE,
       );
       const instanceBuffer = createBytesBuffer(this.device, `endure kit tile ${key}`, rawBytes, GPUBufferUsage.VERTEX);
+      const reliefUniformBuffer = this.device.createBuffer({
+        label: `endure kit relief ${key}`,
+        size: ENDURE_RELIEF_UNIFORM_BYTES,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
       this.gpuTiles.set(key, {
         tileKey: key,
+        tile: stored.tile,
         revision: stored.revision,
         tileLat: stored.tileLat,
         tileLng: stored.tileLng,
         instanceBuffer,
+        reliefUniformBuffer,
+        reliefGroup: null,
+        reliefTextureId: -1,
         instanceCount: stored.instanceCount,
         ranges: stored.ranges,
         aabbMin: stored.aabbMin,
         aabbMax: stored.aabbMax,
-        gpuBytes: instanceBuffer.size,
+        gpuBytes: instanceBuffer.size + reliefUniformBuffer.size,
       });
       changed = true;
     }

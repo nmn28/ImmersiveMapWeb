@@ -40,6 +40,9 @@ import { stageEntry } from "../../render/core/stage-constants.ts";
 /** The 16-byte vertex of a model tile (`ModelTileContents.vertexStride`). */
 export const MODEL_TILE_VERTEX_STRIDE = 16;
 
+/** One model tile draw's record (model-tile.wgsl `ModelTileDraw`): a matrix, depth bias, lighting params, groundZ, and 3 padding floats (96 bytes). */
+export const MODEL_TILE_DRAW_BYTES = 96;
+
 /** The scene models' canonical interleaved vertex: position @0, normal @12, uv @24 (Swift `SceneModelAssetLoader`). */
 export const SceneModelVertexLayout = { stride: 32, normalOffset: 12, uvOffset: 24 } as const;
 
@@ -152,6 +155,8 @@ type Built = {
 };
 
 export class ModelPipelines {
+  /** A model tile's per-draw records (group 1, 96 bytes each). */
+  readonly modelTileDrawLayout: GPUBindGroupLayout;
   /** A model tile's texture array and its sampler (group 2). */
   readonly modelTileTextureLayout: GPUBindGroupLayout;
   /** A scene model submesh's base colour texture and its sampler (group 2). */
@@ -174,6 +179,10 @@ export class ModelPipelines {
   ) {
     const { device } = context;
     const fragment = GPUShaderStage.FRAGMENT;
+    this.modelTileDrawLayout = device.createBindGroupLayout({
+      label: "model tile draws",
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", minBindingSize: MODEL_TILE_DRAW_BYTES } }],
+    });
     this.modelTileTextureLayout = device.createBindGroupLayout({
       label: "model tile textures",
       entries: [
@@ -255,8 +264,8 @@ export class ModelPipelines {
     const sceneModule = device.createShaderModule({ label: "scene model", code: sceneCode });
     const skinnedModule = device.createShaderModule({ label: "skinned scene model", code: skinnedCode });
     const s = this.standing;
-    const tileLayout = device.createPipelineLayout({ bindGroupLayouts: [s.standingFrameLayout, s.drawLayout, this.modelTileTextureLayout] });
-    const tileCasterLayout = device.createPipelineLayout({ bindGroupLayouts: [s.emptyLayout, s.drawLayout] });
+    const tileLayout = device.createPipelineLayout({ bindGroupLayouts: [s.standingFrameLayout, this.modelTileDrawLayout, this.modelTileTextureLayout] });
+    const tileCasterLayout = device.createPipelineLayout({ bindGroupLayouts: [s.emptyLayout, this.modelTileDrawLayout] });
     const sceneLayout = device.createPipelineLayout({ bindGroupLayouts: [s.standingFrameLayout, this.sceneModelDrawLayout, this.sceneModelTextureLayout] });
     const sceneFootprintLayout = device.createPipelineLayout({ bindGroupLayouts: [s.standingFrameLayout, this.sceneModelDrawLayout] });
     const sceneCasterLayout = device.createPipelineLayout({ bindGroupLayouts: [s.emptyLayout, this.sceneModelDrawLayout] });

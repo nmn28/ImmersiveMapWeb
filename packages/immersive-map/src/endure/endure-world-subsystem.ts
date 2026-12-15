@@ -19,9 +19,12 @@ import { ShadowCascadeAtlas, type ShadowCascadeSlot } from "../shadows/shadow-ca
 import { ShadowFrameState } from "../shadows/shadow-frame-state.ts";
 import type { ShadowCasterKeyPlacement } from "../shadows/shadow-map-reuse-controller.ts";
 import { TileSourceStencilPriority } from "../tile/drawers/depth-rank.ts";
+import type { PlaceTile, ResidentTile } from "../tile/placement/place-tile.ts";
 import type { TilePipelineContext } from "../tile/pipelines/tile-pipeline.ts";
 import type { GroundReliefFrame } from "../tile/relief/frame/ground-relief-frame.ts";
+import type { GpuReliefTexture } from "../tile/relief/frame/ground-relief-gpu.ts";
 import { quartersAll } from "../tile/tile-quarters.ts";
+import type { Tile } from "../tile/tile.ts";
 import type {
   ImmersiveMapEndureController,
   StoredDynamicWaterMesh,
@@ -43,7 +46,7 @@ import {
   rayIntersectAabb,
   rayIntersectSphere,
   rayIntersectTriangle,
-  reliefDatumZAndScale,
+  reliefLiftWorldZ,
   reliefZFromMetres,
   resolveInstanceMaxDistance,
   screenPointToWorldRay,
@@ -53,6 +56,8 @@ import {
 } from "./endure-math.ts";
 import {
   ENDURE_BUILDING_CAMERA_BYTES,
+  ENDURE_BUILDING_LIFT_PAIR_BYTES,
+  ENDURE_BUILDING_RELIEF_UNIFORM_BYTES,
   ENDURE_BUILDING_TILE_BYTES,
   ENDURE_KIT_CAMERA_BYTES,
   ENDURE_KIT_INSTANCE_BYTES,
@@ -63,9 +68,22 @@ import {
   ENDURE_WEATHER_CAMERA_BYTES,
   EndurePipelines,
 } from "./endure-pipelines.ts";
+import {
+  ENDURE_RELIEF_UNIFORM_BYTES,
+  EndureBuildingReliefLifts,
+  EndurePropGroundCache,
+  parseSlippyTileKey,
+  resolveEndureGroundRelief,
+  sampleEndureGroundMetresAtGeo,
+  tileFromGeo,
+  tileSizeMetres,
+  type EndureBuildingTileLifts,
+} from "./endure-relief-lifts.ts";
 import type {
   EndureBuildingPickSpan,
   EndureGpuStats,
+  EndureGroundContactErrorReport,
+  EndureGroundContactSample,
   EndureInstanceInput,
   EndureMvtRouteHit,
   EndurePickResult,
@@ -91,6 +109,8 @@ export interface EndureWorldFrameInput {
   readonly pixelsPerPoint: number;
   readonly planningZoom: number;
   readonly visibleTiles: readonly EndureVisibleTileTarget[];
+  /** Active ground tile placements from `workingSet.update(...)` carrying exact `displacement` terrain bindings. */
+  readonly groundPlacements?: readonly PlaceTile<ResidentTile>[] | undefined;
   readonly timeSeconds: number;
   readonly tileZoomLevel: number;
   readonly relief: GroundReliefFrame | undefined;
@@ -102,6 +122,7 @@ export interface EndureWorldFrameInput {
 
 interface GpuBuildingTile {
   readonly key: string;
+  readonly tile: Tile;
   readonly revision: number;
   readonly tileLat: number;
   readonly tileLng: number;
@@ -112,9 +133,21 @@ interface GpuBuildingTile {
   readonly contactIndexCount: number;
   readonly uniformBuffer: GPUBuffer;
   readonly uniformGroup: GPUBindGroup;
+  readonly reliefUniformBuffer: GPUBuffer;
+  readonly buildingAnchors: Float32Array | undefined;
+  liftStorageBuffer: GPUBuffer | null;
+  liftStorageCapacityFloats: number;
+  liftUploadedKey: EndureBuildingTileLifts | null;
+  reliefGroup: GPUBindGroup | null;
+  reliefTextureId: number;
+  reliefStorageBufferBound: GPUBuffer | null;
+  activeReliefGroup: GPUBindGroup;
+  lastLifts: EndureBuildingTileLifts | null;
+  lastLiftMinWorldZ: number;
+  lastLiftMaxWorldZ: number;
   readonly aabb: LocalAabb;
   readonly buildingSpans: readonly EndureBuildingPickSpan[];
-  readonly gpuBytes: number;
+  gpuBytes: number;
   lastOriginX: number;
   lastOriginY: number;
   lastOriginZ: number;
@@ -125,6 +158,7 @@ interface GpuBuildingTile {
 
 interface GpuWaterTile {
   readonly key: string;
+  readonly tile: Tile | null;
   readonly revision: number;
   readonly tileLat: number;
   readonly tileLng: number;
@@ -136,6 +170,11 @@ interface GpuWaterTile {
   readonly indexCount: number;
   readonly uniformBuffer: GPUBuffer;
   readonly uniformGroup: GPUBindGroup;
+  readonly reliefUniformBuffer: GPUBuffer;
+  reliefGroup: GPUBindGroup | null;
+  reliefTextureId: number;
+  activeReliefGroup: GPUBindGroup;
+  lastLiftWorldZ: number;
   readonly aabb: LocalAabb;
   readonly gpuBytes: number;
   lastOriginX: number;
@@ -270,9 +309,18 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private bloomHeight = 0;
   private postGpuBytes = 0;
 
-  // Fallback & building textures
+  // Fallback & building textures + relief fallback resources
   private readonly defaultWhiteTex: GPUTexture;
   private readonly defaultBlackTex: GPUTexture;
+  private readonly fallbackReliefTex: GPUTexture;
+  private readonly fallbackReliefView: GPUTextureView;
+  private readonly fallbackReliefUniformBuffer: GPUBuffer;
+  private readonly fallbackBuildingLiftsBuffer: GPUBuffer;
+  private readonly fallbackBuildingReliefGroup: GPUBindGroup;
+  private readonly fallbackReliefSubrectGroup: GPUBindGroup;
+  private readonly reliefUniformStaging = new Float32Array(ENDURE_RELIEF_UNIFORM_BYTES / 4);
+  private readonly buildingReliefLifts = new EndureBuildingReliefLifts<GpuBuildingTile>();
+  private readonly propGroundCache = new EndurePropGroundCache();
   private paletteTex: GPUTexture | null = null;
   private facadeAtlasTex: GPUTexture | null = null;
   private buildingTexturesRevision = -1;
@@ -307,6 +355,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   // Shadow gate & reuse tracking
   private shadowGeometryRevision = 0;
   private shadowSentinel: ShadowCasterKeyPlacement | null = null;
+  private lastShadowReliefSignature = "";
   private activeHasShadowCasters = false;
   private activeHasDynamicShadowCasters = false;
 
@@ -358,6 +407,33 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
     this.defaultWhiteTex = createSolidTexture(device, "endure white 1x1", [255, 255, 255, 255]);
     this.defaultBlackTex = createSolidTexture(device, "endure black 1x1", [0, 0, 0, 255]);
+    this.fallbackReliefTex = createZeroR16FloatTexture(device, "endure relief fallback 1x1");
+    this.fallbackReliefView = this.fallbackReliefTex.createView();
+    this.fallbackReliefUniformBuffer = createUniform(device, "endure relief fallback ubo", ENDURE_RELIEF_UNIFORM_BYTES);
+    this.fallbackBuildingLiftsBuffer = device.createBuffer({
+      label: "endure building lifts fallback",
+      size: ENDURE_BUILDING_LIFT_PAIR_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.fallbackBuildingReliefGroup = device.createBindGroup({
+      label: "endure building relief fallback",
+      layout: this.pipelines.buildingReliefLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.fallbackBuildingLiftsBuffer } },
+        { binding: 1, resource: { buffer: this.fallbackReliefUniformBuffer } },
+        { binding: 2, resource: this.fallbackReliefView },
+        { binding: 3, resource: this.pipelines.linearSampler },
+      ],
+    });
+    this.fallbackReliefSubrectGroup = device.createBindGroup({
+      label: "endure relief subrect fallback",
+      layout: this.pipelines.reliefSubrectLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.fallbackReliefUniformBuffer } },
+        { binding: 1, resource: this.fallbackReliefView },
+        { binding: 2, resource: this.pipelines.linearSampler },
+      ],
+    });
 
     const dome = buildCloudDomeMesh(16, 32);
     this.cloudVertexBuffer = createDataBuffer(device, "endure cloud dome vb", dome.vertices, GPUBufferUsage.VERTEX);
@@ -384,6 +460,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       this.pipelines,
       this.controller.kitTiles,
       defaultWhiteKitGroup,
+      this.fallbackReliefSubrectGroup,
+      this.fallbackReliefView,
+      this.pipelines.linearSampler,
       (label, source) => this.uploadSrgbMipmappedTexture(label, source),
     );
 
@@ -599,26 +678,99 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       this.writeBuildingKitCamera(this.kitFarShadowCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, farLightPv);
     }
 
-    // 3. Update building tile transforms & LRU touch for on-screen tiles
+    // 3. Update building tile transforms, GPU EndureReliefLifts, & LRU touch for on-screen tiles
     this.frustum.update(projectionView);
+    const relief = frame.relief;
     for (const tile of this.buildingTiles.values()) {
       const { x, y, unitsPerMeter } = geoToFlatWorld(tile.tileLng, tile.tileLat, flatRenderState.pan, flatRenderState.renderMapSize);
-      const { originZ, zScale } = this.reliefDatumZAndScale(frame, unitsPerMeter);
       tile.lastOriginX = x;
       tile.lastOriginY = y;
-      tile.lastOriginZ = originZ;
+      tile.lastOriginZ = 0;
       tile.lastUnitsPerMeter = unitsPerMeter;
-      tile.lastZScale = zScale;
+      tile.lastZScale = unitsPerMeter;
+
+      const ground = resolveEndureGroundRelief(tile.tile, frame.groundPlacements, relief, frame.tileZoomLevel);
+      if (ground !== undefined && relief !== undefined && relief.isActive) {
+        const sizeM = tileSizeMetres(tile.tile);
+        let liftCount = 0;
+        let storageBuf = this.fallbackBuildingLiftsBuffer;
+        if (tile.buildingAnchors !== undefined && tile.buildingAnchors.length >= 6) {
+          const lifts = this.buildingReliefLifts.getOrCompute(tile, tile.tile, tile.buildingAnchors, ground);
+          liftCount = lifts.count;
+          const neededFloats = Math.max(2, lifts.pairs.length);
+          if (tile.liftStorageBuffer === null || tile.liftStorageCapacityFloats < neededFloats) {
+            const oldSize = tile.liftStorageBuffer?.size ?? 0;
+            tile.liftStorageBuffer?.destroy();
+            const nextCapFloats = nextPow2(neededFloats);
+            tile.liftStorageBuffer = this.device.createBuffer({
+              label: `endure bldg lifts ${tile.key}`,
+              size: Math.max(ENDURE_BUILDING_LIFT_PAIR_BYTES, nextCapFloats * 4),
+              usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            });
+            tile.liftStorageCapacityFloats = nextCapFloats;
+            tile.liftUploadedKey = null;
+            tile.gpuBytes += tile.liftStorageBuffer.size - oldSize;
+          }
+          if (tile.liftUploadedKey !== lifts && lifts.pairs.length > 0) {
+            this.device.queue.writeBuffer(tile.liftStorageBuffer, 0, lifts.pairs as Float32Array<ArrayBuffer>);
+            tile.liftUploadedKey = lifts;
+          }
+          storageBuf = tile.liftStorageBuffer;
+          tile.lastLifts = lifts;
+          tile.lastLiftMinWorldZ = reliefLiftWorldZ(relief, lifts.minLiftM);
+          tile.lastLiftMaxWorldZ = reliefLiftWorldZ(relief, lifts.maxLiftM);
+        } else {
+          const centerLiftZ = reliefLiftWorldZ(relief, ground.metresAtTileUV(0.5, 0.5));
+          tile.lastLifts = null;
+          tile.lastLiftMinWorldZ = centerLiftZ;
+          tile.lastLiftMaxWorldZ = centerLiftZ;
+        }
+        // EndureReliefLiftUniform: frame = (worldUnitsPerMetre, datumMetres, strength, liftCount),
+        // displacementSubrect = (originX, originY, scale, tileSizeM).
+        this.reliefUniformStaging[0] = relief.worldUnitsPerMetre;
+        this.reliefUniformStaging[1] = relief.datumMetres;
+        this.reliefUniformStaging[2] = relief.strength;
+        this.reliefUniformStaging[3] = liftCount;
+        this.reliefUniformStaging[4] = ground.originX;
+        this.reliefUniformStaging[5] = ground.originY;
+        this.reliefUniformStaging[6] = ground.scale;
+        this.reliefUniformStaging[7] = sizeM;
+        this.device.queue.writeBuffer(tile.reliefUniformBuffer, 0, this.reliefUniformStaging);
+
+        const texId = ground.terrain.texture.id;
+        if (tile.reliefGroup === null || tile.reliefTextureId !== texId || tile.reliefStorageBufferBound !== storageBuf) {
+          const view = (ground.terrain.texture as GpuReliefTexture).view ?? this.fallbackReliefView;
+          tile.reliefGroup = this.device.createBindGroup({
+            label: `endure bldg relief ${tile.key}`,
+            layout: this.pipelines.buildingReliefLayout,
+            entries: [
+              { binding: 0, resource: { buffer: storageBuf } },
+              { binding: 1, resource: { buffer: tile.reliefUniformBuffer } },
+              { binding: 2, resource: view },
+              { binding: 3, resource: this.pipelines.linearSampler },
+            ],
+          });
+          tile.reliefTextureId = texId;
+          tile.reliefStorageBufferBound = storageBuf;
+        }
+        tile.activeReliefGroup = tile.reliefGroup;
+      } else {
+        tile.activeReliefGroup = this.fallbackBuildingReliefGroup;
+        tile.lastLifts = null;
+        tile.lastLiftMinWorldZ = 0;
+        tile.lastLiftMaxWorldZ = 0;
+      }
+
       const minX = x + tile.aabb.minX * unitsPerMeter;
       const minY = y + tile.aabb.minY * unitsPerMeter;
-      const minZ = originZ + tile.aabb.minZ * zScale;
+      const minZ = tile.aabb.minZ * unitsPerMeter + tile.lastLiftMinWorldZ;
       const maxX = x + tile.aabb.maxX * unitsPerMeter;
       const maxY = y + tile.aabb.maxY * unitsPerMeter;
-      const maxZ = originZ + tile.aabb.maxZ * zScale;
+      const maxZ = tile.aabb.maxZ * unitsPerMeter + tile.lastLiftMaxWorldZ;
       if (this.frustum.isBoxVisibleXYZ(minX, minY, minZ, maxX, maxY, maxZ)) {
         tile.lastUsedFrame = this.frameCounter;
       }
-      writeTileModelUniform(this.buildingTileStaging, x, y, originZ, unitsPerMeter, x, y, originZ, unitsPerMeter, zScale);
+      writeTileModelUniform(this.buildingTileStaging, x, y, 0, unitsPerMeter, x, y, 0, unitsPerMeter, unitsPerMeter);
       this.device.queue.writeBuffer(tile.uniformBuffer, 0, this.buildingTileStaging);
       if (tile.opaqueIndexCount > 0) this.activeHasShadowCasters = true;
     }
@@ -658,7 +810,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       flatRenderState.renderMapSize,
       cameraEye,
       camMetersPerUnit,
-      (unitsPerMeter) => this.reliefDatumZAndScale(frame, unitsPerMeter),
+      frame.relief,
+      frame.groundPlacements,
+      frame.tileZoomLevel,
     );
     if (kitTilesChanged) {
       this.shadowGeometryRevision += 1;
@@ -668,7 +822,16 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       this.activeHasShadowCasters = true;
     }
 
-    // 6. Shadow reuse sentinel
+    // 6. Shadow reuse sentinel (invalidates whenever terrain version / datum / strength / scale changes)
+    const shadowReliefSig =
+      relief !== undefined && relief.isActive
+        ? `${relief.version}|${relief.datumMetres.toFixed(4)}|${relief.strength.toFixed(4)}|${relief.worldUnitsPerMetre.toPrecision(8)}`
+        : "flat";
+    if (shadowReliefSig !== this.lastShadowReliefSignature) {
+      this.lastShadowReliefSignature = shadowReliefSig;
+      this.shadowGeometryRevision += 1;
+      this.shadowSentinel = null;
+    }
     if (this.activeHasShadowCasters && this.shadowSentinel === null) {
       this.shadowSentinel = {
         resident: { endureShadowRevision: this.shadowGeometryRevision },
@@ -858,27 +1021,63 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       };
     }
 
-    // 2. Procedural buildings
+    // 2. Procedural buildings (offset each span by cached GPU upperLiftM in world Z)
     let bestBuilding: { tile: GpuBuildingTile; span: EndureBuildingPickSpan; tWorld: number } | null = null;
     for (const tile of this.buildingTiles.values()) {
       if (tile.buildingSpans.length === 0 || !(tile.lastUnitsPerMeter > 0)) continue;
       const invXY = 1 / tile.lastUnitsPerMeter;
-      const invZ = 1 / (tile.lastZScale > 0 ? tile.lastZScale : tile.lastUnitsPerMeter);
+      const invZ = invXY;
       const lox = (ray.origin[0] - tile.lastOriginX) * invXY;
       const loy = (ray.origin[1] - tile.lastOriginY) * invXY;
       const loz = (ray.origin[2] - tile.lastOriginZ) * invZ;
       const ldx = ray.dir[0] * invXY;
       const ldy = ray.dir[1] * invXY;
       const ldz = ray.dir[2] * invZ;
-      // Coarse tile AABB reject
+      const tileMinLiftLocalZ = tile.lastLiftMinWorldZ * invZ;
+      const tileMaxLiftLocalZ = tile.lastLiftMaxWorldZ * invZ;
+      // Coarse tile AABB reject (expanded by min/max building lifts)
       if (
         tile.aabb.radius > 0 &&
-        rayIntersectAabb(lox, loy, loz, ldx, ldy, ldz, tile.aabb.minX, tile.aabb.minY, tile.aabb.minZ, tile.aabb.maxX, tile.aabb.maxY, tile.aabb.maxZ) === null
+        rayIntersectAabb(
+          lox,
+          loy,
+          loz,
+          ldx,
+          ldy,
+          ldz,
+          tile.aabb.minX,
+          tile.aabb.minY,
+          tile.aabb.minZ + tileMinLiftLocalZ,
+          tile.aabb.maxX,
+          tile.aabb.maxY,
+          tile.aabb.maxZ + tileMaxLiftLocalZ,
+        ) === null
       ) {
         continue;
       }
-      for (const span of tile.buildingSpans) {
-        const tWorld = rayIntersectAabb(lox, loy, loz, ldx, ldy, ldz, span.minX, span.minY, span.minZ, span.maxX, span.maxY, span.maxZ);
+      const lifts = tile.lastLifts;
+      for (let spanIdx = 0; spanIdx < tile.buildingSpans.length; spanIdx++) {
+        const span = tile.buildingSpans[spanIdx]!;
+        let spanLiftLocalZ = 0;
+        if (lifts !== null && spanIdx < lifts.count && frame.relief?.isActive === true) {
+          spanLiftLocalZ = reliefLiftWorldZ(frame.relief, lifts.pairs[spanIdx * 2]!) * invZ;
+        } else if (frame.relief?.isActive === true) {
+          spanLiftLocalZ = tileMaxLiftLocalZ;
+        }
+        const tWorld = rayIntersectAabb(
+          lox,
+          loy,
+          loz,
+          ldx,
+          ldy,
+          ldz,
+          span.minX,
+          span.minY,
+          span.minZ + spanLiftLocalZ,
+          span.maxX,
+          span.maxY,
+          span.maxZ + spanLiftLocalZ,
+        );
         if (tWorld === null) continue;
         if (bestBuilding === null || tWorld < bestBuilding.tWorld) {
           bestBuilding = { tile, span, tWorld };
@@ -910,10 +1109,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       for (const tile of map.values()) {
         if (tile.indexCount < 3 || !(tile.lastUnitsPerMeter > 0)) continue;
         const invXY = 1 / tile.lastUnitsPerMeter;
-        const invZ = 1 / (tile.lastZScale > 0 ? tile.lastZScale : tile.lastUnitsPerMeter);
+        const invZ = invXY;
         const lox = (ray.origin[0] - tile.lastOriginX) * invXY;
         const loy = (ray.origin[1] - tile.lastOriginY) * invXY;
-        const loz = (ray.origin[2] - tile.lastOriginZ) * invZ;
+        const loz = (ray.origin[2] - (tile.lastOriginZ + tile.lastLiftWorldZ)) * invZ;
         const ldx = ray.dir[0] * invXY;
         const ldy = ray.dir[1] * invXY;
         const ldz = ray.dir[2] * invZ;
@@ -1053,6 +1252,137 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     };
   }
 
+  /**
+   * Computes per-object `|objectBaseZ - drawnGroundZ|` across loaded procedural
+   * buildings and `relativeToGround` instanced props against the active covering
+   * `placement.displacement` terrain.
+   */
+  debugGroundContactError(): EndureGroundContactErrorReport {
+    const frame = this.lastInput;
+    const relief = frame?.relief;
+    const reliefActive = relief !== undefined && relief.isActive;
+    const samples: EndureGroundContactSample[] = [];
+    let buildingCount = 0;
+    let propCount = 0;
+    let maxBuildingErrorMeters = 0;
+    let maxPropErrorMeters = 0;
+
+    if (frame === null || frame.renderSurfaceMode !== "flat") {
+      return {
+        reliefActive: false,
+        buildingCount: 0,
+        propCount: 0,
+        maxBuildingErrorMeters: 0,
+        maxPropErrorMeters: 0,
+        maxErrorMeters: 0,
+        samples,
+      };
+    }
+
+    const scaleWorldPerMetre =
+      reliefActive && relief.strength > 0 && relief.worldUnitsPerMetre > 0
+        ? relief.strength * relief.worldUnitsPerMetre
+        : ImmersiveMapProjection.worldUnitsPerMeter(
+            ImmersiveMapProjection.latitudeFromNormalizedWorldY(frame.centerWorldMercator[1]),
+            frame.flatRenderState.renderMapSize,
+          );
+    const invWorldPerMetre = scaleWorldPerMetre > 1e-12 ? 1 / scaleWorldPerMetre : 1;
+
+    // Procedural buildings
+    for (const tile of this.buildingTiles.values()) {
+      const anchors = tile.buildingAnchors;
+      if (anchors === undefined || anchors.length < 6) continue;
+      const ground = resolveEndureGroundRelief(tile.tile, frame.groundPlacements, relief, frame.tileZoomLevel);
+      const count = Math.floor(anchors.length / 6);
+      const sizeM = tileSizeMetres(tile.tile);
+      const invSize = sizeM > 0 ? 1 / sizeM : 0;
+      const lifts = tile.lastLifts;
+
+      for (let i = 0; i < count; i++) {
+        let drawnGroundZ = 0;
+        let objectBaseZ = 0;
+        if (reliefActive && ground !== undefined) {
+          const b = i * 6;
+          const cx = anchors[b]!;
+          const cy = anchors[b + 1]!;
+          const minE = anchors[b + 2]!;
+          const minN = anchors[b + 3]!;
+          const maxE = anchors[b + 4]!;
+          const maxN = anchors[b + 5]!;
+          const sample = (e: number, n: number) =>
+            ground.metresAtTileUV(Math.min(Math.max(e * invSize, 0), 1), Math.min(Math.max(1 - n * invSize, 0), 1));
+          const centroidM = sample(cx, cy);
+          const swM = sample(minE, minN);
+          const seM = sample(maxE, minN);
+          const nwM = sample(minE, maxN);
+          const neM = sample(maxE, maxN);
+          const minCorner = Math.min(swM, seM, nwM, neM);
+          const maxCorner = Math.max(swM, seM, nwM, neM);
+          const expectedUpperM = maxCorner - minCorner > 0.5 ? maxCorner : centroidM;
+          drawnGroundZ = reliefLiftWorldZ(relief, expectedUpperM);
+          const actualUpperM = lifts !== null && i < lifts.count ? lifts.pairs[i * 2]! : 0;
+          objectBaseZ = reliefLiftWorldZ(relief, actualUpperM);
+        }
+        const absErrorWorld = Math.abs(objectBaseZ - drawnGroundZ);
+        const absErrorMeters = absErrorWorld * invWorldPerMetre;
+        buildingCount += 1;
+        if (absErrorMeters > maxBuildingErrorMeters) maxBuildingErrorMeters = absErrorMeters;
+        samples.push({
+          kind: "building",
+          id: `${tile.key}#${i}`,
+          objectBaseZ,
+          drawnGroundZ,
+          absErrorWorld,
+          absErrorMeters,
+        });
+      }
+    }
+
+    // Grounded instanced props
+    for (const [batchKey, stored] of this.controller.instancedBatches) {
+      for (let i = 0; i < stored.instances.length; i++) {
+        const inst = stored.instances[i]!;
+        if (inst.relativeToGround !== true && inst.altitudeMeters !== undefined) continue;
+        let drawnGroundZ = 0;
+        let objectBaseZ = 0;
+        if (reliefActive) {
+          const groundM = sampleEndureGroundMetresAtGeo(inst.lng, inst.lat, frame.groundPlacements, relief, frame.tileZoomLevel);
+          const cachedM = this.propGroundCache.sample(inst, inst.lng, inst.lat, frame.groundPlacements, relief, frame.tileZoomLevel);
+          if (groundM !== undefined) {
+            const clampedGround = inst.clampSeaLevel === true ? Math.max(0, groundM) : groundM;
+            drawnGroundZ = reliefLiftWorldZ(relief, clampedGround);
+          }
+          if (cachedM !== undefined) {
+            const clampedCached = inst.clampSeaLevel === true ? Math.max(0, cachedM) : cachedM;
+            objectBaseZ = reliefLiftWorldZ(relief, clampedCached);
+          }
+        }
+        const absErrorWorld = Math.abs(objectBaseZ - drawnGroundZ);
+        const absErrorMeters = absErrorWorld * invWorldPerMetre;
+        propCount += 1;
+        if (absErrorMeters > maxPropErrorMeters) maxPropErrorMeters = absErrorMeters;
+        samples.push({
+          kind: "prop",
+          id: `${batchKey}:${inst.id ?? i}`,
+          objectBaseZ,
+          drawnGroundZ,
+          absErrorWorld,
+          absErrorMeters,
+        });
+      }
+    }
+
+    return {
+      reliefActive,
+      buildingCount,
+      propCount,
+      maxBuildingErrorMeters,
+      maxPropErrorMeters,
+      maxErrorMeters: Math.max(maxBuildingErrorMeters, maxPropErrorMeters),
+      samples,
+    };
+  }
+
   destroy(): void {
     this.rasterOverlays.destroy();
     this.mvtRouteOverlays.destroy();
@@ -1081,6 +1411,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.bloomTexB?.destroy();
     this.defaultWhiteTex.destroy();
     this.defaultBlackTex.destroy();
+    this.fallbackReliefTex.destroy();
+    this.fallbackReliefUniformBuffer.destroy();
+    this.fallbackBuildingLiftsBuffer.destroy();
+    this.buildingReliefLifts.evict();
     this.paletteTex?.destroy();
     this.facadeAtlasTex?.destroy();
     for (const tile of this.buildingTiles.values()) destroyBuildingTile(tile);
@@ -1121,6 +1455,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     let changed = false;
     for (const [key, gpu] of this.buildingTiles) {
       if (!desired.has(key)) {
+        this.buildingReliefLifts.delete(gpu);
         destroyBuildingTile(gpu);
         this.buildingTiles.delete(key);
         changed = true;
@@ -1129,7 +1464,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     for (const [key, stored] of desired) {
       const existing = this.buildingTiles.get(key);
       if (existing !== undefined && existing.revision === stored.revision) continue;
-      if (existing !== undefined) destroyBuildingTile(existing);
+      if (existing !== undefined) {
+        this.buildingReliefLifts.delete(existing);
+        destroyBuildingTile(existing);
+      }
       const { input } = stored;
       if (input.vertices.length === 0) {
         this.buildingTiles.delete(key);
@@ -1140,15 +1478,17 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       const opaqueIndexBuffer = input.opaqueIndices.length > 0 ? createDataBuffer(this.device, `endure bldg ib ${key}`, input.opaqueIndices, GPUBufferUsage.INDEX) : null;
       const contactIndexBuffer = input.contactIndices.length > 0 ? createDataBuffer(this.device, `endure bldg contact ib ${key}`, input.contactIndices, GPUBufferUsage.INDEX) : null;
       const uniformBuffer = createUniform(this.device, `endure bldg tile ubo ${key}`, ENDURE_BUILDING_TILE_BYTES);
+      const reliefUniformBuffer = createUniform(this.device, `endure bldg relief ubo ${key}`, ENDURE_BUILDING_RELIEF_UNIFORM_BYTES);
       const uniformGroup = this.device.createBindGroup({
         label: `endure bldg tile ${key}`,
         layout: this.pipelines.buildingTileLayout,
         entries: [{ binding: 0, resource: { buffer: uniformBuffer } }],
       });
       const gpuBytes =
-        vertexBuffer.size + (opaqueIndexBuffer?.size ?? 0) + (contactIndexBuffer?.size ?? 0) + uniformBuffer.size;
+        vertexBuffer.size + (opaqueIndexBuffer?.size ?? 0) + (contactIndexBuffer?.size ?? 0) + uniformBuffer.size + reliefUniformBuffer.size;
       this.buildingTiles.set(key, {
         key,
+        tile: { z: input.z, x: input.x, y: input.y },
         revision: stored.revision,
         tileLat: input.tileLat,
         tileLng: input.tileLng,
@@ -1159,6 +1499,18 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         contactIndexCount: input.contactIndices.length,
         uniformBuffer,
         uniformGroup,
+        reliefUniformBuffer,
+        buildingAnchors: input.buildingAnchors,
+        liftStorageBuffer: null,
+        liftStorageCapacityFloats: 0,
+        liftUploadedKey: null,
+        reliefGroup: null,
+        reliefTextureId: -1,
+        reliefStorageBufferBound: null,
+        activeReliefGroup: this.fallbackBuildingReliefGroup,
+        lastLifts: null,
+        lastLiftMinWorldZ: 0,
+        lastLiftMaxWorldZ: 0,
         aabb: computeVertexAabb(input.vertices, 14),
         buildingSpans: input.buildingSpans ?? [],
         gpuBytes,
@@ -1194,9 +1546,13 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         this.waterTiles.delete(key);
         continue;
       }
+      const tile: Tile =
+        input.z !== undefined && input.x !== undefined && input.y !== undefined
+          ? { z: input.z, x: input.x, y: input.y }
+          : parseSlippyTileKey(key) ?? tileFromGeo(input.tileLng, input.tileLat, 15);
       this.waterTiles.set(
         key,
-        this.uploadWaterMesh(key, stored.revision, input.tileLat, input.tileLng, input.vertices, input.indices, input.bodyTypes ?? []),
+        this.uploadWaterMesh(key, tile, stored.revision, input.tileLat, input.tileLng, input.vertices, input.indices, input.bodyTypes ?? []),
       );
     }
   }
@@ -1215,13 +1571,14 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       if (existing !== undefined) destroyWaterTile(existing);
       this.dynamicWaterTiles.set(
         key,
-        this.uploadWaterMesh(key, stored.revision, stored.originLat, stored.originLng, stored.vertices, stored.indices, ["dynamic"]),
+        this.uploadWaterMesh(key, parseSlippyTileKey(key), stored.revision, stored.originLat, stored.originLng, stored.vertices, stored.indices, ["dynamic"]),
       );
     }
   }
 
   private uploadWaterMesh(
     key: string,
+    tile: Tile | null,
     revision: number,
     tileLat: number,
     tileLng: number,
@@ -1232,6 +1589,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     const vertexBuffer = createDataBuffer(this.device, `endure water vb ${key}`, vertices, GPUBufferUsage.VERTEX);
     const indexBuffer = createDataBuffer(this.device, `endure water ib ${key}`, indices, GPUBufferUsage.INDEX);
     const uniformBuffer = createUniform(this.device, `endure water ubo ${key}`, ENDURE_WATER_TILE_BYTES);
+    const reliefUniformBuffer = createUniform(this.device, `endure water relief ubo ${key}`, ENDURE_RELIEF_UNIFORM_BYTES);
     const uniformGroup = this.device.createBindGroup({
       label: `endure water tile ${key}`,
       layout: this.pipelines.waterTileLayout,
@@ -1239,6 +1597,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     });
     return {
       key,
+      tile,
       revision,
       tileLat,
       tileLng,
@@ -1250,8 +1609,13 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       indexCount: indices.length,
       uniformBuffer,
       uniformGroup,
+      reliefUniformBuffer,
+      reliefGroup: null,
+      reliefTextureId: -1,
+      activeReliefGroup: this.fallbackReliefSubrectGroup,
+      lastLiftWorldZ: 0,
       aabb: computeVertexAabb(vertices, 10),
-      gpuBytes: vertexBuffer.size + indexBuffer.size + uniformBuffer.size,
+      gpuBytes: vertexBuffer.size + indexBuffer.size + uniformBuffer.size + reliefUniformBuffer.size,
       lastOriginX: 0,
       lastOriginY: 0,
       lastOriginZ: 0,
@@ -1261,23 +1625,59 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   }
 
   private updateWaterTileUniforms(frame: EndureWorldFrameInput, map: ReadonlyMap<string, GpuWaterTile>): void {
-    const { flatRenderState } = frame;
+    const { flatRenderState, relief } = frame;
     const anchor = this.waterAnchorMercator ?? [0.5, 0.5];
     const circum = ImmersiveMapProjection.earthCircumferenceMeters;
     for (const tile of map.values()) {
       const { x, y, unitsPerMeter } = geoToFlatWorld(tile.tileLng, tile.tileLat, flatRenderState.pan, flatRenderState.renderMapSize);
-      const { originZ, zScale } = this.reliefDatumZAndScale(frame, unitsPerMeter);
       tile.lastOriginX = x;
       tile.lastOriginY = y;
-      tile.lastOriginZ = originZ;
+      tile.lastOriginZ = 0;
       tile.lastUnitsPerMeter = unitsPerMeter;
-      tile.lastZScale = zScale;
+      tile.lastZScale = unitsPerMeter;
       const [mx, my] = ImmersiveMapProjection.worldMercator(tile.tileLat * DEG2RAD, tile.tileLng * DEG2RAD);
       const cosLat = Math.max(0.08, Math.cos(tile.tileLat * DEG2RAD));
       const originMetreX = (mx - anchor[0]) * circum * cosLat;
       const originMetreY = (anchor[1] - my) * circum * cosLat;
-      writeTileModelUniform(this.waterTileStaging, x, y, originZ, unitsPerMeter, originMetreX, originMetreY, unitsPerMeter, 0, zScale);
+      // originMetres.z carries tile_u (`unitsPerMeter`) for clearanceM * tile.originMetres.z in endure-water.wgsl.
+      writeTileModelUniform(this.waterTileStaging, x, y, 0, unitsPerMeter, originMetreX, originMetreY, unitsPerMeter, 0, unitsPerMeter);
       this.device.queue.writeBuffer(tile.uniformBuffer, 0, this.waterTileStaging);
+
+      const ground = tile.tile !== null ? resolveEndureGroundRelief(tile.tile, frame.groundPlacements, relief, frame.tileZoomLevel) : undefined;
+      if (ground !== undefined && relief !== undefined && relief.isActive) {
+        const sizeM = tileSizeMetres(tile.tile!);
+        // EndureWaterReliefUniform: subrect = (originX, originY, scale, tileSizeM),
+        // frame = (worldUnitsPerMetre, datumMetres, strength, 0).
+        this.reliefUniformStaging[0] = ground.originX;
+        this.reliefUniformStaging[1] = ground.originY;
+        this.reliefUniformStaging[2] = ground.scale;
+        this.reliefUniformStaging[3] = sizeM;
+        this.reliefUniformStaging[4] = relief.worldUnitsPerMetre;
+        this.reliefUniformStaging[5] = relief.datumMetres;
+        this.reliefUniformStaging[6] = relief.strength;
+        this.reliefUniformStaging[7] = 0;
+        this.device.queue.writeBuffer(tile.reliefUniformBuffer, 0, this.reliefUniformStaging);
+
+        const texId = ground.terrain.texture.id;
+        if (tile.reliefGroup === null || tile.reliefTextureId !== texId) {
+          const view = (ground.terrain.texture as GpuReliefTexture).view ?? this.fallbackReliefView;
+          tile.reliefGroup = this.device.createBindGroup({
+            label: `endure water relief ${tile.key}`,
+            layout: this.pipelines.reliefSubrectLayout,
+            entries: [
+              { binding: 0, resource: { buffer: tile.reliefUniformBuffer } },
+              { binding: 1, resource: view },
+              { binding: 2, resource: this.pipelines.linearSampler },
+            ],
+          });
+          tile.reliefTextureId = texId;
+        }
+        tile.activeReliefGroup = tile.reliefGroup;
+        tile.lastLiftWorldZ = reliefLiftWorldZ(relief, ground.metresAtTileUV(0.5, 0.5));
+      } else {
+        tile.activeReliefGroup = this.fallbackReliefSubrectGroup;
+        tile.lastLiftWorldZ = 0;
+      }
     }
   }
 
@@ -1379,10 +1779,18 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       for (let i = 0; i < maxCount; i++) {
         const inst = stored.instances[i]!;
         const { x, y, unitsPerMeter } = geoToFlatWorld(inst.lng, inst.lat, flatRenderState.pan, flatRenderState.renderMapSize);
-        const z =
-          inst.altitudeMeters !== undefined
-            ? this.reliefZFromMetres(frame, inst.altitudeMeters, unitsPerMeter)
-            : this.reliefZAt(frame, inst.lng, inst.lat);
+        let z: number;
+        if (inst.relativeToGround === true || inst.altitudeMeters === undefined) {
+          const groundM = this.propGroundCache.sample(inst, inst.lng, inst.lat, frame.groundPlacements, frame.relief, frame.tileZoomLevel);
+          const liftWorldZ =
+            groundM !== undefined && frame.relief?.isActive === true
+              ? reliefLiftWorldZ(frame.relief, inst.clampSeaLevel === true ? Math.max(0, groundM) : groundM)
+              : 0;
+          z = liftWorldZ + (inst.altitudeMeters ?? 0) * unitsPerMeter;
+        } else {
+          const altM = inst.clampSeaLevel === true ? Math.max(0, inst.altitudeMeters) : inst.altitudeMeters;
+          z = this.reliefZFromMetres(frame, altM, unitsPerMeter);
+        }
 
         const distWorld = Math.hypot(x - cameraEye[0], y - cameraEye[1], z - cameraEye[2]);
         const distMeters = distWorld * camMetersPerUnit;
@@ -1611,6 +2019,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         bound = true;
       }
       pass.setBindGroup(1, tile.uniformGroup);
+      pass.setBindGroup(2, tile.activeReliefGroup);
       pass.setVertexBuffer(0, tile.vertexBuffer);
       pass.setIndexBuffer(tile.opaqueIndexBuffer, "uint32");
       pass.drawIndexed(tile.opaqueIndexCount);
@@ -1628,6 +2037,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         bound = true;
       }
       pass.setBindGroup(1, tile.uniformGroup);
+      pass.setBindGroup(2, tile.activeReliefGroup);
       pass.setVertexBuffer(0, tile.vertexBuffer);
       pass.setIndexBuffer(tile.contactIndexBuffer, "uint32");
       pass.drawIndexed(tile.contactIndexCount);
@@ -1646,6 +2056,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           bound = true;
         }
         pass.setBindGroup(1, tile.uniformGroup);
+        pass.setBindGroup(2, tile.activeReliefGroup);
         pass.setVertexBuffer(0, tile.vertexBuffer);
         pass.setIndexBuffer(tile.indexBuffer, "uint32");
         pass.drawIndexed(tile.indexCount);
@@ -1690,6 +2101,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           bound = true;
         }
         pass.setBindGroup(1, tile.uniformGroup);
+        pass.setBindGroup(2, tile.activeReliefGroup);
         pass.setVertexBuffer(0, tile.vertexBuffer);
         pass.setIndexBuffer(tile.opaqueIndexBuffer, "uint32");
         pass.drawIndexed(tile.opaqueIndexCount);
@@ -1914,10 +2326,6 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
   // MARK: Helpers
 
-  private reliefDatumZAndScale(frame: EndureWorldFrameInput, unitsPerMeter: number): { readonly originZ: number; readonly zScale: number } {
-    return reliefDatumZAndScale(frame.relief, unitsPerMeter);
-  }
-
   private reliefZFromMetres(frame: EndureWorldFrameInput, metres: number, unitsPerMeter: number): number {
     return reliefZFromMetres(frame.relief, metres, unitsPerMeter);
   }
@@ -1925,9 +2333,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private reliefZAt(frame: EndureWorldFrameInput, lngDeg: number, latDeg: number): number {
     const relief = frame.relief;
     if (relief === undefined || !relief.isActive) return 0;
-    const [nx, ny] = ImmersiveMapProjection.worldMercator(latDeg * DEG2RAD, lngDeg * DEG2RAD);
-    const terrainZoom = relief.terrainZoom(frame.tileZoomLevel);
-    const metres = relief.elevation([nx, ny], terrainZoom) ?? relief.elevation([nx, ny], relief.cameraTerrainZoom);
+    const metres = sampleEndureGroundMetresAtGeo(lngDeg, latDeg, frame.groundPlacements, relief, frame.tileZoomLevel);
     if (metres === undefined) return 0;
     return (metres - relief.datumMetres) * relief.strength * relief.worldUnitsPerMetre;
   }
@@ -2010,6 +2416,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     for (const tile of candidates) {
       if (totalBytes <= budget) break;
       totalBytes -= tile.gpuBytes;
+      this.buildingReliefLifts.delete(tile);
       destroyBuildingTile(tile);
       this.buildingTiles.delete(tile.key);
       this.controller.evictProceduralBuildingTile(tile.key);
@@ -2229,17 +2636,31 @@ function createSolidTexture(device: GPUDevice, label: string, rgba: readonly [nu
   return texture;
 }
 
+function createZeroR16FloatTexture(device: GPUDevice, label: string): GPUTexture {
+  const texture = device.createTexture({
+    label,
+    size: [1, 1],
+    format: "r16float",
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  device.queue.writeTexture({ texture }, new Uint16Array([0]), { bytesPerRow: 2, rowsPerImage: 1 }, [1, 1]);
+  return texture;
+}
+
 function destroyBuildingTile(tile: GpuBuildingTile): void {
   tile.vertexBuffer.destroy();
   tile.opaqueIndexBuffer?.destroy();
   tile.contactIndexBuffer?.destroy();
   tile.uniformBuffer.destroy();
+  tile.reliefUniformBuffer.destroy();
+  tile.liftStorageBuffer?.destroy();
 }
 
 function destroyWaterTile(tile: GpuWaterTile): void {
   tile.vertexBuffer.destroy();
   tile.indexBuffer.destroy();
   tile.uniformBuffer.destroy();
+  tile.reliefUniformBuffer.destroy();
 }
 
 function destroyInstancedAsset(asset: GpuInstancedAsset): void {

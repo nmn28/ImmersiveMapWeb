@@ -134,6 +134,12 @@ export interface EndureProceduralBuildingTileInput {
   readonly opaqueIndices: Uint32Array;
   readonly contactIndices: Uint32Array;
   readonly buildingSpans?: readonly EndureBuildingPickSpan[];
+  /**
+   * Per-building footprint anchors in tile-local ground-relative metres, 6 floats per building:
+   * `[centroidEastM, centroidNorthM, minEastM, minNorthM, maxEastM, maxNorthM]`,
+   * indexed by each vertex's `seed_facade.w` ordinal for GPU `EndureReliefLifts`.
+   */
+  readonly buildingAnchors?: Float32Array;
   /** Optional GPU memory budget in bytes for LRU eviction of oldest off-screen procedural building tiles. */
   readonly byteBudgetBytes?: number;
 }
@@ -141,6 +147,9 @@ export interface EndureProceduralBuildingTileInput {
 /** Input payload for `map.endure.upsertGroundWaterTile(...)`. */
 export interface EndureGroundWaterTileInput {
   readonly key: string;
+  readonly z?: number;
+  readonly x?: number;
+  readonly y?: number;
   readonly tileLat: number;
   readonly tileLng: number;
   /** Interleaved 10-float (40-byte) vertices matching `WaterVertexIn` in `endure-water.wgsl`. */
@@ -169,8 +178,12 @@ export interface EndureInstanceInput {
   readonly id?: string | number;
   readonly lng: number;
   readonly lat: number;
-  /** Altitude above terrain/ground in metres (default `0`). */
+  /** Altitude above terrain/ground in metres (default `0`, or sea-level elevation when `relativeToGround` is false). */
   readonly altitudeMeters?: number;
+  /** When `true`, grounds the instance on the active covering `placement.displacement` terrain and adds `altitudeMeters ?? 0` in local metres. */
+  readonly relativeToGround?: boolean;
+  /** When `true`, clamps sampled terrain height to `>= 0` (sea level) before applying relief lift. */
+  readonly clampSeaLevel?: boolean;
   /** Heading/yaw clockwise from north in degrees (default `0`). */
   readonly yawDeg?: number;
   /** Pitch in degrees (default `0`). */
@@ -430,6 +443,9 @@ export interface EndureKitTileRange {
 
 /** Per-tile pack-building kit instance payload matching `endure-kit-tiles.wgsl` slot-1 (64B/instance). */
 export interface EndureKitTileInstancesInput {
+  readonly z?: number;
+  readonly x?: number;
+  readonly y?: number;
   readonly tileLat: number;
   readonly tileLng: number;
   /** Interleaved 16-float (64-byte) instances: `row0_4 + row1_4 + row2_4 + meta_4 (flags, seed, 0, 0)`. */
@@ -485,4 +501,25 @@ export interface EndureGpuStats {
   readonly kitModuleRefcountedCount: number;
   readonly propsAndOtherBytes: number;
   readonly totalBytes: number;
+}
+
+/** Per-object ground contact diagnostic sample reported by `endure.debugGroundContactError()`. */
+export interface EndureGroundContactSample {
+  readonly kind: "building" | "prop";
+  readonly id: string;
+  readonly objectBaseZ: number;
+  readonly drawnGroundZ: number;
+  readonly absErrorWorld: number;
+  readonly absErrorMeters: number;
+}
+
+/** Ground contact accuracy summary returned by `map.endure.debugGroundContactError()`. */
+export interface EndureGroundContactErrorReport {
+  readonly reliefActive: boolean;
+  readonly buildingCount: number;
+  readonly propCount: number;
+  readonly maxBuildingErrorMeters: number;
+  readonly maxPropErrorMeters: number;
+  readonly maxErrorMeters: number;
+  readonly samples: readonly EndureGroundContactSample[];
 }

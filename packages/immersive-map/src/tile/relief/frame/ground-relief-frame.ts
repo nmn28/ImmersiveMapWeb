@@ -93,6 +93,11 @@ export class GroundReliefFrame implements GroundReliefFrameValues {
     return this.store.terrainZoom(forTargetZoom);
   }
 
+  /** The terrain tile a source drawn in a ring of `targetZoom` displaces its grid by (`PlaceTile.displacement`). */
+  displacementSource(tile: Tile, targetZoom: number): Tile {
+    return this.store.displacementSource(tile, targetZoom);
+  }
+
   /** What the mountains' shadow is drawn from, `undefined` while they cast nothing. */
   get shadowSignature(): GroundReliefShadowSignature | undefined {
     if (!this.castsShadows) return undefined;

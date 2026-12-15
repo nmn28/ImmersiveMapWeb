@@ -51,7 +51,20 @@ export {
   writeEndureEnvironmentUniform,
 } from "./endure-uniform.ts";
 export type { ResolvedEndureEnvironment } from "./endure-uniform.ts";
-export { ENDURE_DEFAULT_CULL_DISTANCE_METERS } from "./endure-math.ts";
+export { ENDURE_DEFAULT_CULL_DISTANCE_METERS, reliefLiftWorldZ } from "./endure-math.ts";
+export {
+  ENDURE_RELIEF_UNIFORM_BYTES,
+  EndureBuildingReliefLifts,
+  EndurePropGroundCache,
+  parseSlippyTileKey,
+  resolveEndureDisplacement,
+  resolveEndureGroundAtGeo,
+  resolveEndureGroundRelief,
+  sampleEndureGroundMetresAtGeo,
+  tileFromGeo,
+  tileSizeMetres,
+} from "./endure-relief-lifts.ts";
+export type { EndureBuildingTileLifts, ResolvedGeoGround } from "./endure-relief-lifts.ts";
 export type {
   EndureAvatarCutout,
   EndureBuildingPickSpan,
@@ -59,6 +72,8 @@ export type {
   EndureDrapedRoutePoint,
   EndureEnvironmentConfig,
   EndureGpuStats,
+  EndureGroundContactErrorReport,
+  EndureGroundContactSample,
   EndureGroundWaterTileInput,
   EndureInstanceCategory,
   EndureInstanceInput,

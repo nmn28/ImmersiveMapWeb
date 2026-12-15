@@ -954,6 +954,7 @@ export class ImmersiveMapRenderer {
       getGpuBytes: () => this.endureWorld.getGpuBytes(),
       getGpuStats: () => this.endureWorld.getGpuStats(),
       getBuildingAndWaterGpuBytes: () => this.endureWorld.getBuildingAndWaterGpuBytes(),
+      debugGroundContactError: () => this.endureWorld.debugGroundContactError(),
       onBeforeFrame: (cb) => this.loop.onBeforeFrame(cb),
     };
     this.endure.attachHost(this.endureHost);
@@ -1726,6 +1727,8 @@ export class ImmersiveMapRenderer {
       centerLatDeg: modelCenterLatDeg,
       centerLonDeg: modelCenterLonDeg,
       nightFactor: this.endure.environment.night,
+      relief: reliefFrame,
+      groundPlacements: placement.placeTilesContext.tilePlacements,
     };
     this.endureFrame = {
       renderSurfaceMode: presentation.renderSurfaceMode,
@@ -1743,6 +1746,7 @@ export class ImmersiveMapRenderer {
       pixelsPerPoint,
       planningZoom: cameraFrame.planningZoom,
       visibleTiles: visibleContent.visibleTiles,
+      groundPlacements: placement.placeTilesContext.tilePlacements,
       timeSeconds: now,
       tileZoomLevel: visibleContent.tileZoomLevel,
       relief: reliefFrame,

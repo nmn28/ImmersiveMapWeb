@@ -8,10 +8,10 @@
 // as a silently misplaced model.
 
 import { describe, expect, test } from "vitest";
-import { DRAW_RECORD_BYTES } from "../render/core/draw-parameters.ts";
 import { TileSourceStencilPriority } from "../tile/drawers/depth-rank.ts";
 import { SceneModelSkinnedVertexLayout as AssetSkinnedVertexLayout, SceneModelVertexLayout as AssetVertexLayout } from "./asset/scene-model-asset-data.ts";
 import {
+  MODEL_TILE_DRAW_BYTES,
   MODEL_TILE_VERTEX_STRIDE,
   SCENE_MODEL_DRAW_BYTES,
   SKINNED_SCENE_MODEL_DRAW_BYTES,
@@ -35,15 +35,19 @@ function structFields(source: string, name: string): string[] {
 }
 
 describe("the models' GPU contracts", () => {
-  test("a model tile draw is the shared record: the matrix, depth bias, and landmark lighting", () => {
+  test("a model tile draw is 96 bytes: the matrix, depth bias, landmark lighting, and groundZ", () => {
     expect(structFields(modelTileSource, "ModelTileDraw")).toEqual([
       "model: mat4x4f",
       "depthBias: f32",
       "nightFactor: f32",
       "landmarkUplight: f32",
       "isLandmark: f32",
+      "groundZ: f32",
+      "padding0: f32",
+      "padding1: f32",
+      "padding2: f32",
     ]);
-    expect(64 + 4 * 4).toBe(DRAW_RECORD_BYTES);
+    expect(64 + 8 * 4).toBe(MODEL_TILE_DRAW_BYTES);
   });
 
   test("a scene model draw is a matrix, the ground plane, the base colour and padding", () => {
