@@ -98,6 +98,11 @@ export class HorizonPipeline {
     device.queue.writeBuffer(this.indexBuffer, 0, mesh.indices);
     this.indexCount = mesh.indices.length;
   }
+
+  destroy(): void {
+    this.vertexBuffer.destroy();
+    this.indexBuffer.destroy();
+  }
 }
 
 /**
@@ -177,5 +182,11 @@ export class HorizonRenderSubsystem implements RenderSubsystem {
       pass.setPipeline(pipeline.sky);
       pass.drawIndexed(pipeline.indexCount);
     }
+  }
+
+  destroy(): void {
+    this.uniformBuffer.destroy();
+    this.pipeline.destroy();
+    this.haze = undefined;
   }
 }

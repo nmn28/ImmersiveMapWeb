@@ -198,4 +198,12 @@ export class StarfieldRenderSubsystem implements RenderSubsystem {
     pass.setVertexBuffer(0, this.starBuffer);
     pass.draw(6, this.starCount);
   }
+
+  destroy(): void {
+    this.starBuffer?.destroy();
+    this.starBuffer = undefined;
+    this.starCount = 0;
+    this.paramsBuffer.destroy();
+    this.drawsThisFrame = false;
+  }
 }

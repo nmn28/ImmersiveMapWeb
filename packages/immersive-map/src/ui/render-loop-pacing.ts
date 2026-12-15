@@ -46,7 +46,11 @@ export type RenderLoopActivity =
   | "extrusionRise"
   | "animatedZoom"
   | "externalCameraDrive"
-  | "endureAnimation";
+  | "endureAnimation"
+  | "ambientAnimation";
+
+/** Active render-loop pacing tier. */
+export type RenderLoopTier = "paused" | "ambient" | "active";
 
 /** Every activity, in the order the reason description lists them. */
 export const renderLoopActivities: readonly RenderLoopActivity[] = Object.freeze([
@@ -59,6 +63,7 @@ export const renderLoopActivities: readonly RenderLoopActivity[] = Object.freeze
   "animatedZoom",
   "externalCameraDrive",
   "endureAnimation",
+  "ambientAnimation",
 ]);
 
 const activityDescriptions: Readonly<Record<RenderLoopActivity, string>> = {
@@ -71,11 +76,12 @@ const activityDescriptions: Readonly<Record<RenderLoopActivity, string>> = {
   animatedZoom: "animated zoom",
   externalCameraDrive: "external camera drive",
   endureAnimation: "endure animation",
+  ambientAnimation: "ambient animation",
 };
 
-/** Whether an activity runs at the interaction frame rate (all but the label fade). */
+/** Whether an activity runs at the interaction frame rate (all except label fade and idle ambient effects). */
 export function usesInteractionFrameRate(activity: RenderLoopActivity): boolean {
-  return activity !== "labelFade";
+  return activity !== "labelFade" && activity !== "ambientAnimation";
 }
 
 /** How hot the device runs, as Swift's `ProcessInfo.ThermalState` names it. */
@@ -135,12 +141,18 @@ export class RenderLoopPacing {
    * about a dozen identical frames at 120 Hz before the loop sleeps again.
    */
   static readonly externalCameraDriveGraceSeconds = 0.1;
+  /** Target frame rate for idle ambient animated effects (water, clouds, wind): 20 fps (50 ms interval). */
+  static readonly ambientFramesPerSecond = 20;
+  /** Idle duration (in seconds) after which ambient animated effects auto-pause to 0 fps. */
+  static readonly ambientIdleTimeoutSeconds = 10;
 
   private configuration: RenderLoopSettings;
   private powerConstraints: PowerConstraintState = PowerConstraintState.unconstrained;
   private requestedFrameReason: RenderInvalidationReason | null = null;
   private readonly activeRenderingActivities = new Set<RenderLoopActivity>();
   private externalCameraDriveDeadline: number | null = null;
+  private lastActivityTime: number | null = null;
+  private isAmbientIdlePaused = false;
   /**
    * A parked map has nothing to present into: rendering is fully gated off
    * regardless of pending requests or activities, which stops the loop.
@@ -161,11 +173,37 @@ export class RenderLoopPacing {
     this.powerConstraints = constraints;
   }
 
+  get isParkedState(): boolean {
+    return this.isParked;
+  }
+
+  get isIdlePaused(): boolean {
+    return this.isAmbientIdlePaused;
+  }
+
+  get hasPendingFrameRequest(): boolean {
+    return this.requestedFrameReason !== null;
+  }
+
   get needsFrameRendering(): boolean {
     if (this.isParked) {
       return false;
     }
-    return this.configuration.forceContinuousRendering || this.requestedFrameReason !== null || this.activeRenderingActivities.size > 0;
+    if (this.configuration.forceContinuousRendering || this.requestedFrameReason !== null || this.hasNonAmbientActivity()) {
+      return true;
+    }
+    return this.activeRenderingActivities.has("ambientAnimation") && !this.isAmbientIdlePaused;
+  }
+
+  /** Active 3-tier render-on-demand state: `"active"`, `"ambient"` (~20 fps), or `"paused"` (0 fps). */
+  get renderTier(): RenderLoopTier {
+    if (!this.needsFrameRendering) {
+      return "paused";
+    }
+    if (this.configuration.forceContinuousRendering || this.requestedFrameReason !== null || this.hasNonAmbientActivity()) {
+      return "active";
+    }
+    return "ambient";
   }
 
   setParked(parked: boolean): void {
@@ -180,13 +218,19 @@ export class RenderLoopPacing {
     return !this.needsFrameRendering;
   }
 
-  /** The frame rate the loop runs at now, 0 when only one-shot frames are due. */
+  /** The frame rate the loop runs at now, 0 when paused or only one-shot frames are due. */
   get targetFramesPerSecond(): number {
+    if (this.isParked) {
+      return 0;
+    }
     if (this.configuration.forceContinuousRendering || this.hasInteractionClassActivity()) {
       return this.powerConstrained(this.configuration.interactionFramesPerSecond);
     }
     if (this.activeRenderingActivities.has("labelFade")) {
       return this.powerConstrained(this.configuration.labelFadeFramesPerSecond);
+    }
+    if (this.activeRenderingActivities.has("ambientAnimation") && !this.isAmbientIdlePaused) {
+      return this.powerConstrained(RenderLoopPacing.ambientFramesPerSecond);
     }
     return 0;
   }
@@ -195,8 +239,8 @@ export class RenderLoopPacing {
    * True when the current target rate comes from an interaction-class
    * activity (or forced continuous rendering): the configured rate is a floor
    * there and the loop may ride up to the display's maximum on a
-   * high-refresh display. The label fade keeps its deliberately low cadence
-   * and gets no headroom, and power constraints revoke it globally.
+   * high-refresh display. Label fades (30 fps) and idle ambient effects (20 fps)
+   * get no headroom, and power constraints revoke it globally.
    */
   get allowsFrameRateHeadroom(): boolean {
     if (!this.powerConstraints.allowsProMotionHeadroom) {
@@ -207,18 +251,65 @@ export class RenderLoopPacing {
 
   requestOneFrame(reason: RenderInvalidationReason): void {
     this.requestedFrameReason = reason;
+    this.isAmbientIdlePaused = false;
   }
 
-  setRenderingActivity(activity: RenderLoopActivity, isActive: boolean): void {
+  setRenderingActivity(activity: RenderLoopActivity, isActive: boolean): boolean {
+    const wasActive = this.activeRenderingActivities.has(activity);
     if (isActive) {
       this.activeRenderingActivities.add(activity);
+      if (activity !== "ambientAnimation" || !wasActive) {
+        this.isAmbientIdlePaused = false;
+      }
     } else {
       this.activeRenderingActivities.delete(activity);
+      if (activity === "ambientAnimation") {
+        this.isAmbientIdlePaused = false;
+      }
     }
+    return wasActive !== isActive;
   }
 
   consumeOneFrameRequest(): void {
     this.requestedFrameReason = null;
+  }
+
+  /** Records user input, camera movement, tile arrival, or visibility wake, resetting the 10 s idle timer. */
+  noteActivity(now: number): void {
+    this.lastActivityTime = now;
+    this.isAmbientIdlePaused = false;
+  }
+
+  /**
+   * Evaluates the 10-second idle timeout on each tick: active interactions/animations
+   * keep `lastActivityTime` fresh, while idle ambient-only rendering pauses after
+   * `ambientIdleTimeoutSeconds` (10 s) until woken by input, camera move, tile arrival,
+   * explicit `requestFrame()`, or tab visibility change.
+   */
+  updateIdleState(now: number): void {
+    if (this.configuration.forceContinuousRendering || this.hasNonAmbientActivity()) {
+      this.lastActivityTime = now;
+      this.isAmbientIdlePaused = false;
+      return;
+    }
+    if (this.requestedFrameReason !== null) {
+      this.isAmbientIdlePaused = false;
+      if (this.lastActivityTime === null) {
+        this.lastActivityTime = now;
+      }
+      return;
+    }
+    if (!this.activeRenderingActivities.has("ambientAnimation")) {
+      this.isAmbientIdlePaused = false;
+      return;
+    }
+    if (this.lastActivityTime === null) {
+      this.lastActivityTime = now;
+      return;
+    }
+    if (now - this.lastActivityTime >= RenderLoopPacing.ambientIdleTimeoutSeconds - 1e-6) {
+      this.isAmbientIdlePaused = true;
+    }
   }
 
   /**
@@ -229,6 +320,7 @@ export class RenderLoopPacing {
   noteExternalCameraDrive(now: number): void {
     this.externalCameraDriveDeadline = now + RenderLoopPacing.externalCameraDriveGraceSeconds;
     this.activeRenderingActivities.add("externalCameraDrive");
+    this.noteActivity(now);
   }
 
   /**
@@ -254,11 +346,23 @@ export class RenderLoopPacing {
       reasons.push(`pending frame: ${invalidationReasonDescriptions[this.requestedFrameReason]}`);
     }
     for (const activity of renderLoopActivities) {
+      if (activity === "ambientAnimation" && this.isAmbientIdlePaused) {
+        continue;
+      }
       if (this.activeRenderingActivities.has(activity)) {
         reasons.push(activityDescriptions[activity]);
       }
     }
     return reasons.length === 0 ? null : reasons.join(", ");
+  }
+
+  private hasNonAmbientActivity(): boolean {
+    for (const activity of this.activeRenderingActivities) {
+      if (activity !== "ambientAnimation") {
+        return true;
+      }
+    }
+    return false;
   }
 
   private hasInteractionClassActivity(): boolean {
@@ -346,6 +450,7 @@ export class RenderLoopDriver implements CameraRenderRequests {
   private lastFrameTime: number | null = null;
   private lastBeforeFrameTime: number | null = null;
   private readonly beforeFrameListeners = new Set<(dtSec: number, nowSec: number) => void>();
+  private frameCountValue = 0;
   private isStopped = false;
 
   constructor(options: RenderLoopDriverOptions) {
@@ -365,14 +470,23 @@ export class RenderLoopDriver implements CameraRenderRequests {
     return this.scheduledHandle !== null;
   }
 
+  /** Total frames submitted by this driver. */
+  get frameCount(): number {
+    return this.frameCountValue;
+  }
+
   requestFrame(reason: RenderInvalidationReason = "externalStateChanged"): void {
+    this.pacing.noteActivity(this.clock());
     this.pacing.requestOneFrame(reason);
     this.onFrameRequested?.(reason);
     this.wake();
   }
 
   setRenderingActivity(activity: RenderLoopActivity, isActive: boolean): void {
-    this.pacing.setRenderingActivity(activity, isActive);
+    const changed = this.pacing.setRenderingActivity(activity, isActive);
+    if (isActive && (activity !== "ambientAnimation" || changed)) {
+      this.pacing.noteActivity(this.clock());
+    }
     this.wake();
   }
 
@@ -384,9 +498,24 @@ export class RenderLoopDriver implements CameraRenderRequests {
     this.setRenderingActivity("interaction", isActive);
   }
 
-  /** Enables or disables continuous rAF driven by Endure weather, water, or custom animation loops. */
+  /** Enables or disables full-rate continuous rAF driven by explicit app/avatar animation loops. */
   setContinuousRendering(enabled: boolean): void {
     this.setRenderingActivity("endureAnimation", enabled);
+  }
+
+  /**
+   * Enables or disables idle ambient animated effects (water, clouds, wind, weather):
+   * runs at ~20 fps (50 ms interval) when otherwise idle and auto-pauses to 0 fps
+   * after 10 seconds with no user input, camera change, or tile arrival.
+   */
+  setAmbientRendering(enabled: boolean): void {
+    this.setRenderingActivity("ambientAnimation", enabled);
+  }
+
+  /** Records user input on the map surface, resetting the 10-second idle pause timer. */
+  noteUserActivity(): void {
+    this.pacing.noteActivity(this.clock());
+    this.wake();
   }
 
   /**
@@ -424,9 +553,22 @@ export class RenderLoopDriver implements CameraRenderRequests {
     this.pacing.applyPowerConstraintState(constraints);
   }
 
-  /** A hidden map (a background tab, a detached canvas) parks the loop. Showing it again resumes what accumulated. */
+  /** A hidden map (a background tab, a detached canvas) parks the loop immediately (0 fps). Showing it again resumes what accumulated. */
   setParked(parked: boolean): void {
+    const wasParked = this.pacing.isParkedState;
     this.pacing.setParked(parked);
+    if (parked) {
+      if (this.scheduledHandle !== null) {
+        this.scheduler.cancelAnimationFrame(this.scheduledHandle);
+        this.scheduledHandle = null;
+      }
+      this.lastFrameTime = null;
+      this.lastBeforeFrameTime = null;
+      return;
+    }
+    if (wasParked) {
+      this.pacing.noteActivity(this.clock());
+    }
     this.wake();
   }
 
@@ -443,6 +585,14 @@ export class RenderLoopDriver implements CameraRenderRequests {
       this.scheduler.cancelAnimationFrame(this.scheduledHandle);
       this.scheduledHandle = null;
     }
+    this.lastFrameTime = null;
+    this.lastBeforeFrameTime = null;
+  }
+
+  /** Permanently tears down the loop and clears all before-frame listeners. */
+  destroy(): void {
+    this.stop();
+    this.beforeFrameListeners.clear();
   }
 
   private wake(): void {
@@ -465,6 +615,7 @@ export class RenderLoopDriver implements CameraRenderRequests {
     this.scheduledHandle = null;
     const now = this.usesFrameTimestamps && timestamp !== undefined && Number.isFinite(timestamp) ? timestamp / 1000 : this.clock();
     this.pacing.expireExternalCameraDrive(now);
+    this.pacing.updateIdleState(now);
     if (!this.pacing.needsFrameRendering) {
       this.lastFrameTime = null;
       this.lastBeforeFrameTime = null;
@@ -474,6 +625,7 @@ export class RenderLoopDriver implements CameraRenderRequests {
       this.lastFrameTime = now;
       this.invokeBeforeFrame(now);
       if (this.renderFrame(now)) {
+        this.frameCountValue += 1;
         this.pacing.consumeOneFrameRequest();
       }
     }
@@ -481,6 +633,9 @@ export class RenderLoopDriver implements CameraRenderRequests {
   }
 
   private isFrameDue(now: number): boolean {
+    if (this.pacing.hasPendingFrameRequest) {
+      return true;
+    }
     const target = this.pacing.targetFramesPerSecond;
     if (this.lastFrameTime === null || target <= 0 || this.pacing.allowsFrameRateHeadroom) {
       return true;

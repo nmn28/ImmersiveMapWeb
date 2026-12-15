@@ -378,6 +378,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private activeCloudCover = 0;
   private activeLightningFlash = 0;
   private baseGpuBytes = 0;
+  private destroyed = false;
 
   constructor(
     context: TilePipelineContext,
@@ -525,8 +526,56 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     return total;
   }
 
+  /** Exact live GPU buffer, texture, and tile counts owned by Endure world subsystems (`0` after `destroy()`). */
+  getGpuResourceCounts(): { readonly bufferCount: number; readonly textureCount: number; readonly tileCount: number } {
+    if (this.destroyed) {
+      return { bufferCount: 0, textureCount: 0, tileCount: 0 };
+    }
+    const kitCounts = this.kitTilesRenderer.getGpuResourceCounts();
+    const rasterCounts = this.rasterOverlays.getGpuResourceCounts();
+    const mvtCounts = this.mvtRouteOverlays.getGpuResourceCounts();
+    const userLocCounts = this.userLocationOverlay.getGpuResourceCounts();
+
+    // 18 base buffers created in constructor (env + 3 bldg cam + 3 kit cam + water + weather + volume + 4 post + 2 relief fallback + 2 cloud dome)
+    let bufferCount = 18 + kitCounts.bufferCount + rasterCounts.bufferCount + mvtCounts.bufferCount + userLocCounts.bufferCount;
+    if (this.lightningVertexBuffer !== null) bufferCount += 1;
+    if (this.volumeVertexBuffer !== null) bufferCount += 1;
+    if (this.volumeIndexBuffer !== null) bufferCount += 1;
+    bufferCount += this.routeDraws.length * 3;
+    for (const tile of this.buildingTiles.values()) {
+      bufferCount +=
+        3 + // vertexBuffer + uniformBuffer + reliefUniformBuffer
+        (tile.opaqueIndexBuffer !== null ? 1 : 0) +
+        (tile.contactIndexBuffer !== null ? 1 : 0) +
+        (tile.liftStorageBuffer !== null ? 1 : 0);
+    }
+    bufferCount += (this.waterTiles.size + this.dynamicWaterTiles.size) * 4;
+    bufferCount += this.instancedAssets.size * 2;
+    bufferCount += this.instancedBatches.size * 2;
+
+    // 3 fallback textures created in constructor (defaultWhiteTex + defaultBlackTex + fallbackReliefTex)
+    let textureCount = 3 + kitCounts.textureCount + rasterCounts.textureCount + mvtCounts.textureCount + userLocCounts.textureCount;
+    if (this.paletteTex !== null) textureCount += 1;
+    if (this.facadeAtlasTex !== null) textureCount += 1;
+    if (this.bloomTexA !== null) textureCount += 1;
+    if (this.bloomTexB !== null) textureCount += 1;
+    for (const asset of this.instancedAssets.values()) {
+      if (asset.texture !== null) textureCount += 1;
+    }
+
+    const tileCount =
+      this.buildingTiles.size +
+      this.waterTiles.size +
+      this.dynamicWaterTiles.size +
+      kitCounts.tileCount +
+      rasterCounts.tileCount;
+
+    return { bufferCount, textureCount, tileCount };
+  }
+
   /** Separate-category resident GPU memory and pack-building kit LRU telemetry. */
   getGpuStats(): EndureGpuStats {
+    const counts = this.getGpuResourceCounts();
     const buildingAndWaterBytes = this.getBuildingAndWaterGpuBytes();
     const kitPaletteBytes = this.kitTilesRenderer.kitPaletteBytes;
     const kitPaletteCount = this.kitTilesRenderer.kitPaletteCount;
@@ -541,6 +590,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     const kitModuleRefcountedCount = this.controller.kitTiles.kitModuleRefcountedCount;
     let propsAndOtherBytes =
       this.baseGpuBytes +
+      this.kitTilesRenderer.tileUniformBufferBytes +
       this.lightningGpuBytes +
       this.volumeGpuBytes +
       this.postGpuBytes +
@@ -566,6 +616,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       kitModuleRefcountedCount,
       propsAndOtherBytes,
       totalBytes,
+      bufferCount: counts.bufferCount,
+      textureCount: counts.textureCount,
     };
   }
 
@@ -1510,6 +1562,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.rasterOverlays.destroy();
     this.mvtRouteOverlays.destroy();
     this.userLocationOverlay.destroy();
@@ -1535,6 +1589,11 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.bloomCompUniformBuffer.destroy();
     this.bloomTexA?.destroy();
     this.bloomTexB?.destroy();
+    this.bloomTexA = null;
+    this.bloomTexB = null;
+    this.bloomWidth = 0;
+    this.bloomHeight = 0;
+    this.postGpuBytes = 0;
     this.defaultWhiteTex.destroy();
     this.defaultBlackTex.destroy();
     this.fallbackReliefTex.destroy();
@@ -1543,6 +1602,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.buildingReliefLifts.evict();
     this.paletteTex?.destroy();
     this.facadeAtlasTex?.destroy();
+    this.paletteTex = null;
+    this.facadeAtlasTex = null;
+    this.buildingTexturesBytes = 0;
+    this.buildingTexturesRevision = -1;
     for (const tile of this.buildingTiles.values()) destroyBuildingTile(tile);
     this.buildingTiles.clear();
     for (const tile of this.waterTiles.values()) destroyWaterTile(tile);
@@ -1556,6 +1619,11 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       batch.casterBuffer.destroy();
     }
     this.instancedBatches.clear();
+    this.visiblePickProps = [];
+    this.lastInput = null;
+    this.shadowSentinel = null;
+    this.baseGpuBytes = 0;
+    this.frameCounter = 0;
   }
 
   // MARK: Sync & Resource Management

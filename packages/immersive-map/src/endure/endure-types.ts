@@ -505,6 +505,10 @@ export interface EndureGpuStats {
   readonly kitModuleRefcountedCount: number;
   readonly propsAndOtherBytes: number;
   readonly totalBytes: number;
+  /** Number of resident GPU buffers owned by Endure subsystems (`0` after `destroy()`). */
+  readonly bufferCount: number;
+  /** Number of resident GPU textures owned by Endure subsystems (`0` after `destroy()`). */
+  readonly textureCount: number;
 }
 
 /** Per-object ground contact diagnostic sample reported by `endure.debugGroundContactError()`. */

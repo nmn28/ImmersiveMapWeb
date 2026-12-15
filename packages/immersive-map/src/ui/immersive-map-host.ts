@@ -46,7 +46,13 @@ import { tileSourceDepth } from "../tile/loading/tile-source.ts";
 import type { ImmersiveMapTerrainSurroundings } from "../tile/relief/lifts/terrain-surroundings.ts";
 import { ImmersiveMapCameraController } from "./camera/immersive-map-camera-controller.ts";
 import { ImmersiveMapDebugRuntimeSlot, type ImmersiveMapDebugPanel } from "./immersive-map-debug-panel.ts";
-import { ImmersiveMapRenderer, type ImmersiveMapLongPressEvent, type ImmersiveMapOptions as ImmersiveMapRendererAppOptions, type TileLoadedEvent } from "./immersive-map.ts";
+import {
+  ImmersiveMapRenderer,
+  type ImmersiveMapLongPressEvent,
+  type ImmersiveMapOptions as ImmersiveMapRendererAppOptions,
+  type ImmersiveMapRenderStats,
+  type TileLoadedEvent,
+} from "./immersive-map.ts";
 import { stylesPrepareAlike } from "../tile/palette/tile-palette.ts";
 import { resolveSettingsRebuild } from "./immersive-map-settings-rebuild.ts";
 import { LoadingIndicator } from "./loading-indicator.ts";
@@ -65,6 +71,8 @@ export interface ImmersiveMapOptions extends ImmersiveMapRendererAppOptions {
   readonly debugPanel?: ImmersiveMapDebugPanel;
   /** The panel's zoom badge, as `ImmersiveMapSettings.debugPanel(_, { zoomBadge })` says, the settings' when left out. */
   readonly debugZoomBadge?: boolean;
+  /** Optional listener invoked whenever the browser loses the map's WebGPU device (`onDeviceLost`). */
+  readonly onDeviceLost?: (event: ImmersiveMapDeviceLostEvent) => void;
 }
 
 /** A listener the map keeps and hands every renderer it builds. */
@@ -121,6 +129,8 @@ export class ImmersiveMap {
   private readonly deviceRecovery = new DeviceRecovery();
   private readonly deviceLostListeners = new Set<(event: ImmersiveMapDeviceLostEvent) => void>();
   private readonly deviceRestoredListeners = new Set<() => void>();
+  private readonly abort = new AbortController();
+  private deviceRestoreTimer: ReturnType<typeof setTimeout> | null = null;
   /** The sign that the map has no renderer that drew a frame yet, none when the app shows its own. */
   private readonly loadingIndicator: LoadingIndicator | null;
 
@@ -197,6 +207,7 @@ export class ImmersiveMap {
       applySettings: (settings) => this.applySettings(settings),
     });
     if (options.debugPanel !== undefined) this.debug.install(options.debugPanel, this.currentSettings);
+    if (options.onDeviceLost !== undefined) this.deviceLostListeners.add(options.onDeviceLost);
     if (options.tourVideoRecorder) this.tourVideoRecorder = options.tourVideoRecorder;
   }
 
@@ -399,8 +410,16 @@ export class ImmersiveMap {
       });
     };
     const whenShown = (): void => {
-      if (!document.hidden) setTimeout(restore, wait);
-      else document.addEventListener("visibilitychange", whenShown, { once: true });
+      if (this.destroyed || this.renderer !== lost) return;
+      if (!document.hidden) {
+        if (this.deviceRestoreTimer !== null) clearTimeout(this.deviceRestoreTimer);
+        this.deviceRestoreTimer = setTimeout(() => {
+          this.deviceRestoreTimer = null;
+          restore();
+        }, wait);
+      } else {
+        document.addEventListener("visibilitychange", whenShown, { once: true, signal: this.abort.signal });
+      }
     };
     whenShown();
   }
@@ -632,10 +651,58 @@ export class ImmersiveMap {
     if (!this.destroyed) this.renderer?.requestFrame();
   }
 
+  /** Alias for `requestFrame()`: wakes the render loop and resets the 10-second idle pause timer. */
+  requestRender(): void {
+    this.requestFrame();
+  }
+
+  /** Lightweight render-loop pacing and resident GPU memory/resource counters (`0` after `destroy()`). */
+  getRenderStats(): ImmersiveMapRenderStats {
+    if (this.destroyed || this.renderer === null) {
+      return {
+        frameCount: 0,
+        renderTier: "paused",
+        targetFramesPerSecond: 0,
+        isLoopRunning: false,
+        isParked: true,
+        isIdlePaused: false,
+        gpuMemoryBytes: 0,
+        endureGpuBytes: 0,
+        tileGpuBytes: 0,
+        bufferCount: 0,
+        textureCount: 0,
+        tileCount: 0,
+        listenerCount: 0,
+      };
+    }
+    return this.renderer.getRenderStats();
+  }
+
+  /**
+   * Triggers a real WebGPU device loss (`device.destroy()`) on the active renderer
+   * so apps and tests can verify `onDeviceLost` -> `DeviceRecovery` -> `onDeviceRestored`.
+   */
+  debugTriggerDeviceLoss(): boolean {
+    if (this.destroyed || this.renderer === null) return false;
+    return this.renderer.debugTriggerDeviceLoss();
+  }
+
+  /** Alias for `destroy()`. */
+  dispose(): void {
+    this.destroy();
+  }
+
   /** Tears everything down: the renderer, the listeners, the debug panel, the annotations and the canvas. */
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.abort.abort();
+    if (this.deviceRestoreTimer !== null) {
+      clearTimeout(this.deviceRestoreTimer);
+      this.deviceRestoreTimer = null;
+    }
+    this.deviceLostListeners.clear();
+    this.deviceRestoredListeners.clear();
     this.attachedTourVideoRecorder?.detachRuntime(this);
     for (const events of this.allEvents()) {
       for (const unsubscribe of events.listeners.values()) unsubscribe();

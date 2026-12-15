@@ -248,9 +248,16 @@ export class EndureRasterOverlayRenderer {
   }
 
   getGpuBytes(): number {
+    if (this.destroyed) return 0;
     let total = this.overlays.size * RASTER_UNIFORM_BYTES + this.vertexCapacityBytes + this.indexCapacityBytes;
     for (const tile of this.tiles.values()) total += tile.byteSize;
     return total;
+  }
+
+  getGpuResourceCounts(): { readonly bufferCount: number; readonly textureCount: number; readonly tileCount: number } {
+    if (this.destroyed) return { bufferCount: 0, textureCount: 0, tileCount: 0 };
+    const bufferCount = this.overlays.size + (this.vertexBuffer !== null ? 1 : 0) + (this.indexBuffer !== null ? 1 : 0);
+    return { bufferCount, textureCount: this.tiles.size, tileCount: this.tiles.size };
   }
 
   update(
@@ -363,6 +370,7 @@ export class EndureRasterOverlayRenderer {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
     for (const controller of this.inFlight.values()) controller.abort();
     this.inFlight.clear();

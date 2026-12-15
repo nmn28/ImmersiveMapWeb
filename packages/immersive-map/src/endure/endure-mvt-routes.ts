@@ -458,7 +458,14 @@ export class EndureMvtRouteOverlayRenderer {
   }
 
   getGpuBytes(): number {
+    if (this.destroyed) return 0;
     return OVERLAY_2D_UNIFORM_BYTES + this.vertexCapacityBytes + this.indexCapacityBytes;
+  }
+
+  getGpuResourceCounts(): { readonly bufferCount: number; readonly textureCount: number } {
+    if (this.destroyed) return { bufferCount: 0, textureCount: 0 };
+    const bufferCount = 1 + (this.vertexBuffer !== null ? 1 : 0) + (this.indexBuffer !== null ? 1 : 0);
+    return { bufferCount, textureCount: 0 };
   }
 
   /**
@@ -614,6 +621,7 @@ export class EndureMvtRouteOverlayRenderer {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
     for (const controller of this.inFlight.values()) controller.abort();
     this.inFlight.clear();
@@ -621,6 +629,7 @@ export class EndureMvtRouteOverlayRenderer {
     this.overlays.clear();
     this.failedAt.clear();
     this.visibleEntries = [];
+    this.lastProjection = null;
     this.uniformBuffer.destroy();
     this.vertexBuffer?.destroy();
     this.vertexBuffer = null;

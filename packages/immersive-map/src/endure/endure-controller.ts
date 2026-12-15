@@ -91,6 +91,7 @@ export interface EndureControllerRuntimeHost {
   readonly syncEngineEnvironment: (env: ResolvedEndureEnvironment) => void;
   readonly syncHiddenBuildings: (hiddenIds: ReadonlySet<bigint | number>, coveredTiles: ReadonlySet<string>) => void;
   readonly syncContinuousRendering: (active: boolean) => void;
+  readonly syncAmbientRendering?: (active: boolean) => void;
   readonly pick: (screenX: number, screenY: number) => EndurePickResult | null;
   readonly pickMvtRoutes?: (screenX: number, screenY: number, radiusPx: number) => EndureMvtRouteHit[];
   readonly setStylePreset?: (preset: EndureStylePreset) => Promise<void>;
@@ -156,6 +157,7 @@ export class ImmersiveMapEndureController {
     }
     host.syncHiddenBuildings(this.hiddenBuildingIdsSet, this.proceduralCoveredTilesSet);
     host.syncContinuousRendering(this.needsContinuousRendering);
+    host.syncAmbientRendering?.(this.needsAmbientRendering);
     host.requestFrame();
   }
 
@@ -255,11 +257,23 @@ export class ImmersiveMapEndureController {
   }
 
   /**
-   * True when weather, animated water, wind-swaying props, animated routes, or
-   * explicit continuous rendering requires continuous rAF; false drops the map to 0 FPS.
+   * True ONLY when full-rate continuous rendering is explicitly requested
+   * (e.g. active avatar / live animation loop via `setContinuousRendering(true)`).
+   * Ambient animated effects (water, clouds, wind, weather, pulsing routes/GPS)
+   * are reported via `needsAmbientRendering` so the loop ticks them at ~20 fps
+   * when idle and auto-pauses to 0 fps after 10 seconds idle.
    */
   get needsContinuousRendering(): boolean {
-    if (this.explicitContinuousRendering) return true;
+    return this.explicitContinuousRendering;
+  }
+
+  /**
+   * True when passive ambient animated effects exist (water tiles, `cloudCover > 0.01`,
+   * wind-swaying instanced batches, weather particles/lightning, pulsing routes, or
+   * pulsing GPS accuracy ring). Rendered at ~20 fps (50 ms interval) when idle and
+   * auto-paused to 0 fps after 10 s idle or when `document.hidden === true`.
+   */
+  get needsAmbientRendering(): boolean {
     const w = this.weatherConfig;
     const hasPrecip = w.species !== undefined && w.species !== "none" && (w.intensity ?? 0) > 0.001;
     const hasClouds = (w.cloudCover ?? this.env.cloudCover) > 0.01;
@@ -276,6 +290,13 @@ export class ImmersiveMapEndureController {
       return true;
     }
     return false;
+  }
+
+  /** Resolved Endure render tier: `"continuous"` (full rate), `"ambient"` (20 fps idle / 10 s auto-pause), or `"paused"` (0 fps). */
+  get renderMode(): "paused" | "ambient" | "continuous" {
+    if (this.needsContinuousRendering) return "continuous";
+    if (this.needsAmbientRendering) return "ambient";
+    return "paused";
   }
 
   // MARK: No Double Buildings
@@ -745,6 +766,8 @@ export class ImmersiveMapEndureController {
       kitModuleRefcountedCount: this.kitTileState.kitModuleRefcountedCount,
       propsAndOtherBytes: 0,
       totalBytes: kitModuleBytes + kitTileInstanceBytes,
+      bufferCount: 0,
+      textureCount: 0,
     };
   }
 
@@ -768,15 +791,33 @@ export class ImmersiveMapEndureController {
     );
   }
 
-  /** Tears down listeners when the map is destroyed. */
+  /** Tears down listeners and releases all retained world state when the map is permanently destroyed. */
   destroy(): void {
     this.attachHost(null);
     this.replacedListeners.clear();
     this.beforeFrameListeners.clear();
+    this.buildingTextures = null;
+    this.buildingTilesMap.clear();
+    this.waterTilesMap.clear();
+    this.dynamicWaterMap.clear();
+    this.instancedAssetsMap.clear();
+    this.instancedBatchesMap.clear();
+    this.kitTileState.destroy();
+    this.weatherConfig = {};
+    this.drapedRoutesList = [];
+    this.overlayVolumesList = [];
+    this.rasterOverlaysMap.clear();
+    this.mvtRouteOverlaysMap.clear();
+    this.userLocationState = null;
+    this.hiddenBuildingIdsSet = new Set();
+    this.proceduralCoveredTilesSet = new Set();
+    this.modelArchiveReplacedIds = [];
+    this.explicitContinuousRendering = false;
   }
 
   private syncContinuousState(): void {
     this.host?.syncContinuousRendering(this.needsContinuousRendering);
+    this.host?.syncAmbientRendering?.(this.needsAmbientRendering);
   }
 }
 

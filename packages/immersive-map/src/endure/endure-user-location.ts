@@ -35,6 +35,7 @@ export class EndureUserLocationRenderer {
   private readonly instanceStaging = new Float32Array(MAX_USER_LOCATION_INSTANCES * PIN_2D_INSTANCE_FLOATS);
   private pipeline: GPURenderPipeline | undefined;
   private activeInstances = 0;
+  private destroyed = false;
 
   constructor(context: TilePipelineContext) {
     this.device = context.device;
@@ -97,7 +98,12 @@ export class EndureUserLocationRenderer {
   }
 
   getGpuBytes(): number {
+    if (this.destroyed) return 0;
     return PINS_2D_UNIFORM_BYTES + MAX_USER_LOCATION_INSTANCES * PIN_2D_INSTANCE_BYTES;
+  }
+
+  getGpuResourceCounts(): { readonly bufferCount: number; readonly textureCount: number } {
+    return { bufferCount: this.destroyed ? 0 : 2, textureCount: 0 };
   }
 
   update(
@@ -199,6 +205,8 @@ export class EndureUserLocationRenderer {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.uniformBuffer.destroy();
     this.instanceBuffer.destroy();
     this.activeInstances = 0;

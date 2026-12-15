@@ -342,10 +342,12 @@ describe("Raster Overlay Opacity & Endure Controller 2D State", () => {
     expect(controller.removeMvtRouteOverlay("routes")).toBe(true);
 
     expect(controller.needsContinuousRendering).toBe(false);
+    expect(controller.needsAmbientRendering).toBe(false);
     controller.setUserLocation({ lng: -122.42, lat: 37.77, accuracyM: 25, headingDeg: 90, visible: true });
-    expect(controller.needsContinuousRendering).toBe(true);
-    controller.setUserLocation({ lng: -122.42, lat: 37.77, accuracyM: 0, visible: true });
     expect(controller.needsContinuousRendering).toBe(false);
+    expect(controller.needsAmbientRendering).toBe(true);
+    controller.setUserLocation({ lng: -122.42, lat: 37.77, accuracyM: 0, visible: true });
+    expect(controller.needsAmbientRendering).toBe(false);
 
     await controller.setStylePreset("ancient-dark");
     expect(setPresetSpy).toHaveBeenCalledWith("ancient-dark");

@@ -250,9 +250,10 @@ describe("Endure math, meshes, culling, and picking", () => {
 });
 
 describe("ImmersiveMapEndureController & RenderLoopDriver", () => {
-  test("continuous rendering activates for weather/water/explicit and drops to idle (0 FPS) when cleared", () => {
+  test("3-tier render policy routes weather/water to ambient (20 fps idle / 10 s pause) and explicit to continuous", () => {
     const ctrl = new ImmersiveMapEndureController();
     const continuousHistory: boolean[] = [];
+    const ambientHistory: boolean[] = [];
     const replacedHistory: (readonly number[])[] = [];
     ctrl.onReplacedBuildingIdsChanged((ids) => replacedHistory.push([...ids]));
 
@@ -261,29 +262,39 @@ describe("ImmersiveMapEndureController & RenderLoopDriver", () => {
       syncEngineEnvironment: () => undefined,
       syncHiddenBuildings: () => undefined,
       syncContinuousRendering: (active) => continuousHistory.push(active),
+      syncAmbientRendering: (active) => ambientHistory.push(active),
       pick: () => null,
       getGpuBytes: () => 4096,
       onBeforeFrame: () => () => undefined,
     });
 
     expect(ctrl.needsContinuousRendering).toBe(false);
+    expect(ctrl.needsAmbientRendering).toBe(false);
+    expect(ctrl.renderMode).toBe("paused");
     expect(ctrl.getGpuBytes()).toBe(4096);
 
     ctrl.setWeather({ species: "rain", intensity: 0.7 });
-    expect(ctrl.needsContinuousRendering).toBe(true);
-    ctrl.setWeather({ species: "none", intensity: 0, cloudCover: 0 });
     expect(ctrl.needsContinuousRendering).toBe(false);
+    expect(ctrl.needsAmbientRendering).toBe(true);
+    expect(ctrl.renderMode).toBe("ambient");
+    ctrl.setWeather({ species: "none", intensity: 0, cloudCover: 0 });
+    expect(ctrl.needsAmbientRendering).toBe(false);
+    expect(ctrl.renderMode).toBe("paused");
 
     ctrl.setDynamicWaterMesh("ocean", 37.7, -122.4, new Float32Array(30), new Uint32Array([0, 1, 2]));
-    expect(ctrl.needsContinuousRendering).toBe(true);
-    ctrl.setDynamicWaterMesh("ocean", 37.7, -122.4, new Float32Array(0), new Uint32Array(0));
     expect(ctrl.needsContinuousRendering).toBe(false);
+    expect(ctrl.needsAmbientRendering).toBe(true);
+    ctrl.setDynamicWaterMesh("ocean", 37.7, -122.4, new Float32Array(0), new Uint32Array(0));
+    expect(ctrl.needsAmbientRendering).toBe(false);
 
     ctrl.setContinuousRendering(true);
     expect(ctrl.needsContinuousRendering).toBe(true);
+    expect(ctrl.renderMode).toBe("continuous");
     ctrl.setContinuousRendering(false);
     expect(ctrl.needsContinuousRendering).toBe(false);
+    expect(ctrl.renderMode).toBe("paused");
     expect(continuousHistory.at(-1)).toBe(false);
+    expect(ambientHistory.at(-1)).toBe(false);
 
     ctrl.publishModelArchiveReplacedOsmIds([101, 202]);
     ctrl.publishModelArchiveReplacedOsmIds([101, 202]);

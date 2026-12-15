@@ -163,6 +163,7 @@ export class FrameEngine {
   private profiling: { querySet: GPUQuerySet; resolve: GPUBuffer; read: GPUBuffer; reading: boolean } | undefined;
 
   private alphaMode: GPUCanvasAlphaMode | undefined;
+  private destroyed = false;
 
   constructor(
     readonly gpu: GpuContext,
@@ -448,17 +449,57 @@ export class FrameEngine {
     this.context.unconfigure();
   }
 
+  /** Number of resident attachment textures owned by the frame engine (`0` after `destroy()`). */
+  get textureCount(): number {
+    if (this.destroyed) return 0;
+    let count = 0;
+    if (this.colorTexture !== undefined) count += 1;
+    if (this.depthTexture !== undefined) count += 1;
+    if (this.sceneDepthTexture !== undefined) count += 1;
+    if (this.overlayDepthTexture !== undefined) count += 1;
+    if (this.postProcessingTexture !== undefined) count += 1;
+    if (this.endurePostOutputTexture !== undefined) count += 1;
+    return count;
+  }
+
+  /** Number of resident GPU buffers owned by the frame engine (`0` after `destroy()`). */
+  get bufferCount(): number {
+    if (this.destroyed) return 0;
+    let count = 1; // drawParameters backing buffer
+    if (this.timing !== undefined) count += 2;
+    if (this.profiling !== undefined) count += 2;
+    return count;
+  }
+
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.colorTexture?.destroy();
+    this.colorTexture = undefined;
     this.depthTexture?.destroy();
+    this.depthTexture = undefined;
     this.sceneDepthTexture?.destroy();
+    this.sceneDepthTexture = undefined;
+    this.sceneDepthViewOfFrame = undefined;
+    this.sceneDepthResolve = undefined;
     this.overlayDepthTexture?.destroy();
+    this.overlayDepthTexture = undefined;
     this.postProcessingTexture?.destroy();
+    this.postProcessingTexture = undefined;
     this.endurePostOutputTexture?.destroy();
+    this.endurePostOutputTexture = undefined;
+    this.fxaaInputTexture = undefined;
     this.drawParameters.destroy();
+    this.timing?.querySet.destroy();
+    this.timing?.resolve.destroy();
+    this.timing?.read.destroy();
     this.profiling?.querySet.destroy();
     this.profiling?.resolve.destroy();
     this.profiling?.read.destroy();
+    this.profiling = undefined;
+    this.subsystems.length = 0;
+    this.flushes.length = 0;
+    this.cachedPlan = undefined;
   }
 
   /** The frame's layers, planned again only when the availability changed (it changes rarely, a frame asks every time). */

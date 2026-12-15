@@ -570,6 +570,16 @@ export class EndureKitTileState {
     this.evictOverBudget();
   }
 
+  /** Releases all retained palettes, modules, tiles, refcounts, and v1 pack byte buffers. */
+  destroy(): void {
+    this.gpuSink = null;
+    this.palettesMap.clear();
+    this.modulesMap.clear();
+    this.tilesMap.clear();
+    this.moduleRefcounts.clear();
+    this.immkitV1Packs.clear();
+  }
+
   /** Marks `frameId` as current and touches modules drawn this frame so they cannot be evicted mid-frame. */
   beginFrame(frameId: number): void {
     this.currentFrame = frameId;
@@ -733,8 +743,10 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
   private readonly reliefStaging = new Float32Array(ENDURE_RELIEF_UNIFORM_BYTES / 4);
   private tileUniformBuffer: GPUBuffer;
   private tileUniformGroup: GPUBindGroup;
+  private tileUniformBytes = 0;
   private scheduled: ScheduledKitTile[] = [];
   private drawnInstancesLastFrame = 0;
+  private destroyed = false;
 
   constructor(
     private readonly device: GPUDevice,
@@ -792,6 +804,20 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     let total = 0;
     for (const t of this.gpuTiles.values()) total += t.instanceCount;
     return total;
+  }
+
+  get tileUniformBufferBytes(): number {
+    return this.destroyed ? 0 : this.tileUniformBytes;
+  }
+
+  getGpuResourceCounts(): { readonly bufferCount: number; readonly textureCount: number; readonly tileCount: number } {
+    if (this.destroyed) return { bufferCount: 0, textureCount: 0, tileCount: 0 };
+    let bufferCount = 1; // tileUniformBuffer
+    for (const m of this.gpuModules.values()) {
+      bufferCount += 1 + (m.stdIndexBuffer !== null ? 1 : 0) + (m.nightIndexBuffer !== null ? 1 : 0);
+    }
+    bufferCount += this.gpuTiles.size * 2; // instanceBuffer + reliefUniformBuffer
+    return { bufferCount, textureCount: this.gpuPalettes.size, tileCount: this.gpuTiles.size };
   }
 
   uploadModuleDirect(mod: StoredKitModule): void {
@@ -1043,8 +1069,11 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.state.attachGpuSink(null);
     this.tileUniformBuffer.destroy();
+    this.tileUniformBytes = 0;
     for (const p of this.gpuPalettes.values()) p.texture.destroy();
     this.gpuPalettes.clear();
     for (const m of this.gpuModules.values()) destroyGpuKitModule(m);
@@ -1054,6 +1083,8 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
       t.reliefUniformBuffer.destroy();
     }
     this.gpuTiles.clear();
+    this.scheduled = [];
+    this.drawnInstancesLastFrame = 0;
   }
 
   private syncPalettes(): void {
@@ -1154,11 +1185,13 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
   }
 
   private makeTileUniformBuffer(slots: number): [GPUBuffer, GPUBindGroup] {
+    const size = slots * ENDURE_KIT_TILE_SLOT_BYTES;
     const buffer = this.device.createBuffer({
       label: "endure kit tiles",
-      size: slots * ENDURE_KIT_TILE_SLOT_BYTES,
+      size,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.tileUniformBytes = size;
     const group = this.device.createBindGroup({
       label: "endure kit tiles",
       layout: this.pipelines.kitTileLayout,

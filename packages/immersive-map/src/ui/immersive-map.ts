@@ -69,7 +69,7 @@ import { createImmersiveMapCameraRuntimes, type ImmersiveMapCameraRuntimes } fro
 import { ControlZones } from "./control-zone/control-zones.ts";
 import { MapGestureController } from "./gestures/map-gesture-controller.ts";
 import { cameraPositionFromOption, type FrameEvent, type ImmersiveMapCameraOption, makeFrameEvent, type MapView, viewFromCameraPosition } from "./immersive-map-view.ts";
-import { RenderLoopDriver } from "./render-loop-pacing.ts";
+import { RenderLoopDriver, type RenderLoopTier } from "./render-loop-pacing.ts";
 import type { CameraFrameState } from "../camera/frame-camera-state-resolver.ts";
 import { LabelGpu } from "../labels/drawers/label-gpu.ts";
 import { SYSTEM_GLYPH_DISTANCE_RANGE, SYSTEM_GLYPH_EM_TEXELS } from "../labels/glyphs/system-glyph.ts";
@@ -258,6 +258,36 @@ export interface ImmersiveMapRendererOptions extends ImmersiveMapOptions {
 
 type ImmersiveMapBuildOptions = ImmersiveMapRendererOptions & { readonly offscreen?: OffscreenMapRendering };
 
+/** Lightweight render-loop pacing and resident GPU resource stats (`map.getRenderStats()`). */
+export interface ImmersiveMapRenderStats {
+  /** Total frames rendered since this map/renderer started. */
+  readonly frameCount: number;
+  /** Active 3-tier render-on-demand state: `"active"`, `"ambient"` (~20 fps), or `"paused"` (0 fps). */
+  readonly renderTier: RenderLoopTier;
+  /** Current target frame rate (`0` when paused). */
+  readonly targetFramesPerSecond: number;
+  /** Whether a `requestAnimationFrame` callback is currently scheduled. */
+  readonly isLoopRunning: boolean;
+  /** Whether rendering is parked (e.g. `document.hidden === true`). */
+  readonly isParked: boolean;
+  /** Whether idle ambient effects are currently auto-paused after the 10 s idle timeout. */
+  readonly isIdlePaused: boolean;
+  /** Total resident GPU memory in bytes across map tiles and Endure subsystems (`0` after `destroy()`). */
+  readonly gpuMemoryBytes: number;
+  /** Resident Endure GPU memory in bytes (`0` after `destroy()`). */
+  readonly endureGpuBytes: number;
+  /** Resident base map tile GPU memory in bytes (`0` after `destroy()`). */
+  readonly tileGpuBytes: number;
+  /** Resident GPU buffer count tracked across map & Endure resources (`0` after `destroy()`). */
+  readonly bufferCount: number;
+  /** Resident GPU texture count tracked across map & Endure resources (`0` after `destroy()`). */
+  readonly textureCount: number;
+  /** Total resident map + Endure tile count (`0` after `destroy()`). */
+  readonly tileCount: number;
+  /** Active DOM / window / canvas listeners registered by this map (`0` after `destroy()`). */
+  readonly listenerCount: number;
+}
+
 /** A tile that landed on the GPU, as `ImmersiveMap.onTileLoaded` reports it. */
 export interface TileLoadedEvent {
   readonly tile: Tile;
@@ -342,6 +372,8 @@ export class ImmersiveMapRenderer {
   private readonly buildings: BuildingExtrusionSubsystem;
   private readonly trees: TreeSubsystem;
   private readonly treeModels: TreeModelStore;
+  private readonly starfield: StarfieldRenderSubsystem;
+  private readonly horizon: HorizonRenderSubsystem;
   private readonly postProcessing: PostProcessingSubsystem;
   /** What the buildings and the trees read of the frame being drawn. */
   private standingState: StandingFrameState;
@@ -667,7 +699,8 @@ export class ImmersiveMapRenderer {
     const standingState = (): StandingFrameState => this.standingState;
     const sceneState = (): SceneFrameState | undefined => this.sceneState;
     const sceneGpu = { device, colorFormat: gpu.colorFormat, depthStencilFormat: gpu.depthStencilFormat, sampleCount };
-    this.engine.register(new StarfieldRenderSubsystem(sceneGpu, settings.scene.starfield, sceneState));
+    this.starfield = new StarfieldRenderSubsystem(sceneGpu, settings.scene.starfield, sceneState);
+    this.engine.register(this.starfield);
     // The ground's shadow mask, in its own pass after the shadow map's.
     this.engine.register(new GroundShadowMaskSubsystem(device, this.shadows.resources));
     // What stands on the flat map: the buildings, then the trees in their
@@ -744,7 +777,8 @@ export class ImmersiveMapRenderer {
     this.engine.register(this.layerRuntime.subsystem);
     this.globeCaps = new GlobeCapSubsystem(pipelineContextOf(gpu, sampleCount), pipelines, tileState, () => themeBaseColors(this.settings.data.mapStyle.theme));
     this.engine.register(this.globeCaps);
-    this.engine.register(new HorizonRenderSubsystem(sceneGpu, sceneState));
+    this.horizon = new HorizonRenderSubsystem(sceneGpu, sceneState);
+    this.engine.register(this.horizon);
     this.endure = options.endure ?? new ImmersiveMapEndureController();
     this.endureWorld = new EndureWorldSubsystem(
       pipelineContextOf(gpu, sampleCount),
@@ -908,7 +942,11 @@ export class ImmersiveMapRenderer {
     });
     // An export's canvas keeps the export's size: a detached element reports a zero box.
     if (options.offscreen === undefined) observeDrawableSize(this.resizeObserver, canvas);
-    // A hidden page parks the loop, and showing it again draws what accumulated.
+    // Any click/touch on the canvas resets the 10-second idle pause timer.
+    canvas.addEventListener("pointerdown", () => {
+      if (!this.destroyed) this.loop.noteUserActivity();
+    }, { signal: this.abort.signal, passive: true });
+    // A hidden page parks the loop immediately (0 fps), and showing it again resumes what accumulated.
     document.addEventListener("visibilitychange", () => this.loop.setParked(document.hidden), { signal: this.abort.signal });
     this.loop.setParked(document.hidden);
     // A load that failed waits out a pause that grows with each failure, up to a minute offline:
@@ -940,6 +978,9 @@ export class ImmersiveMapRenderer {
       },
       syncContinuousRendering: (active) => {
         if (!this.destroyed) this.loop.setContinuousRendering(active);
+      },
+      syncAmbientRendering: (active) => {
+        if (!this.destroyed) this.loop.setAmbientRendering(active);
       },
       pick: (screenX, screenY) => this.endureWorld.pick(screenX, screenY),
       pickMvtRoutes: (screenX, screenY, radiusPx) => this.endureWorld.pickMvtRoutes(screenX, screenY, radiusPx),
@@ -1480,6 +1521,72 @@ export class ImmersiveMapRenderer {
     if (!this.destroyed) this.loop.requestFrame("externalStateChanged");
   }
 
+  /** Alias for `requestFrame()`: wakes the render loop and resets the 10-second idle pause timer. */
+  requestRender(): void {
+    this.requestFrame();
+  }
+
+  /** Lightweight render-loop pacing and resident GPU memory/resource counters (`0` after `destroy()`). */
+  getRenderStats(): ImmersiveMapRenderStats {
+    if (this.destroyed) {
+      return {
+        frameCount: this.frameNumber,
+        renderTier: "paused",
+        targetFramesPerSecond: 0,
+        isLoopRunning: false,
+        isParked: true,
+        isIdlePaused: false,
+        gpuMemoryBytes: 0,
+        endureGpuBytes: 0,
+        tileGpuBytes: 0,
+        bufferCount: 0,
+        textureCount: 0,
+        tileCount: 0,
+        listenerCount: 0,
+      };
+    }
+    let tileGpuBytes = 0;
+    for (const tile of this.gpuTiles.values()) tileGpuBytes += tile.gpu.byteLength;
+    const endureGpuBytes = this.endureWorld.getGpuBytes();
+    const endureCounts = this.endureWorld.getGpuResourceCounts();
+    // 4 frame uniform buffers + palette buffer + starfield/horizon buffers + frameEngine + tile buffers + Endure buffers
+    const bufferCount = 4 + 1 + 4 + this.engine.bufferCount + this.gpuTiles.size + endureCounts.bufferCount;
+    const textureCount = this.engine.textureCount + endureCounts.textureCount;
+    const tileCount = this.gpuTiles.size + endureCounts.tileCount;
+    // visibilitychange + online + pointerdown + 9 gesture listeners on canvas
+    const listenerCount = 3 + 9;
+    return {
+      frameCount: this.frameNumber,
+      renderTier: this.loop.pacing.renderTier,
+      targetFramesPerSecond: this.loop.pacing.targetFramesPerSecond,
+      isLoopRunning: this.loop.isRunning,
+      isParked: this.loop.pacing.isParkedState,
+      isIdlePaused: this.loop.pacing.isIdlePaused,
+      gpuMemoryBytes: tileGpuBytes + endureGpuBytes,
+      endureGpuBytes,
+      tileGpuBytes,
+      bufferCount,
+      textureCount,
+      tileCount,
+      listenerCount,
+    };
+  }
+
+  /**
+   * @internal Destroys the active WebGPU device without marking the renderer destroyed,
+   * exercising the real `device.lost` -> `loop.stop()` -> `onDeviceLost` path for testing.
+   */
+  debugTriggerDeviceLoss(): boolean {
+    if (this.destroyed) return false;
+    this.gpu.device.destroy();
+    return true;
+  }
+
+  /** Alias for `destroy()`. */
+  dispose(): void {
+    this.destroy();
+  }
+
   /** Tears everything down: the loop, the listeners, the workers, the GPU resources and the canvas. */
   /** The network is back after being away: the tiles, the terrain and the models that failed without it are asked again. */
   private networkDidReturn(): void {
@@ -1495,7 +1602,7 @@ export class ImmersiveMapRenderer {
     this.destroyed = true;
     this.cameraControlPanel?.destroy();
     this.attachedTourVideoRecorder?.detachRuntime(this);
-    this.loop.stop();
+    this.loop.destroy();
     this.abort.abort();
     this.resizeObserver.disconnect();
     this.gestures.detach();
@@ -1514,12 +1621,14 @@ export class ImmersiveMapRenderer {
     this.reliefCasters?.destroy();
     this.occlusionGpu?.destroy();
     this.reliefGpu.destroy();
+    this.loader.cancelAll();
     this.workingSet.evict();
     this.workers.destroy();
     for (const tile of this.gpuTiles.values()) this.destroyTile(tile);
     this.gpuTiles.clear();
     this.parseTimes.clear();
     this.tileState = { ...this.tileState, placements: [] };
+    this.frameBindGroupState = undefined;
     this.cameraBuffer.destroy();
     this.overviewFadeBuffer.destroy();
     this.groundFogBuffer.destroy();
@@ -1530,6 +1639,8 @@ export class ImmersiveMapRenderer {
     this.standingFrame.destroy();
     this.trees.destroy();
     this.treeModels.destroy();
+    this.starfield.destroy();
+    this.horizon.destroy();
     this.rasterTiles.destroy();
     this.placementStencil.destroy();
     this.globeCaps.destroy();
@@ -1543,6 +1654,19 @@ export class ImmersiveMapRenderer {
     this.models.destroy();
     this.sceneModelTapListeners.clear();
     this.longPressListeners.clear();
+    this.selectableFeatures.length = 0;
+    this.pickDataProviders.length = 0;
+    this.endureFrame = undefined;
+    this.sceneModelFrame = undefined;
+    this.modelTileFrame = undefined;
+    this.labelInput = undefined;
+    this.labelDraw = undefined;
+    this.surfaceLabelFrame = undefined;
+    this.pinFrame = undefined;
+    this.layerFrame = undefined;
+    this.tileGridFrame = undefined;
+    this.sceneState = undefined;
+    this.lastSurroundings = null;
     this.engine.destroy();
     // A canvas the map keeps is handed to the next renderer's device.
     if (!this.ownsCanvas) this.engine.unconfigure();

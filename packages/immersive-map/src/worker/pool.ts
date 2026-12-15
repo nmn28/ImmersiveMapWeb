@@ -66,6 +66,7 @@ export class WorkerTilePipeline implements TileLoadPipeline<DownloadHandle> {
   private readonly directories = new ArchiveDirectoryCache();
   private nextId = 1;
   private nextGlyphWorker = 0;
+  private destroyed = false;
 
   /** `setup` may still be on its way: the workers start on the archives and take it when it comes. */
   constructor(
@@ -134,11 +135,13 @@ export class WorkerTilePipeline implements TileLoadPipeline<DownloadHandle> {
       : this.directories.read(source.url, source.headers, message.offset, message.length, message.expectedETag, message.allowShort);
     range.then(
       ({ bytes, etag }) => {
+        if (this.destroyed) return;
         // A view into a longer body (a server that ignored the range) is sent as its own bytes.
         const own = bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
         worker.postMessage({ type: "directory", request, bytes: own, etag } satisfies ToWorker);
       },
       (error: unknown) => {
+        if (this.destroyed) return;
         const failure: ArchiveFailure["failure"] = error instanceof ArchiveFailure ? error.failure : { kind: "network", description: String(error) };
         worker.postMessage({ type: "directoryError", request, failure } satisfies ToWorker);
       },
@@ -146,10 +149,16 @@ export class WorkerTilePipeline implements TileLoadPipeline<DownloadHandle> {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     for (const worker of this.workers) worker.terminate();
     this.workers.length = 0;
     for (const pending of this.pending.values()) pending.reject(new Error("the tile workers stopped"));
     this.pending.clear();
+    this.available.clear();
+    this.failures.clear();
+    this.onParsed = undefined;
+    this.onArchiveDepth = undefined;
   }
 
   isPreparedOnDisk(tile: Tile): boolean {

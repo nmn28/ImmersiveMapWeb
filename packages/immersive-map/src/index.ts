@@ -6,7 +6,8 @@
 export { ImmersiveMap } from "./ui/immersive-map-host.ts";
 export type { ImmersiveMapDeviceLostEvent } from "./ui/device-recovery.ts";
 export type { ImmersiveMapOptions } from "./ui/immersive-map-host.ts";
-export type { ImmersiveMapLongPressEvent, TileLoadedEvent } from "./ui/immersive-map.ts";
+export type { ImmersiveMapLongPressEvent, ImmersiveMapRenderStats, TileLoadedEvent } from "./ui/immersive-map.ts";
+export type { RenderLoopTier } from "./ui/render-loop-pacing.ts";
 export type { ImmersiveMapDebugPanel } from "./ui/immersive-map-debug-panel.ts";
 export type { FrameEvent, ImmersiveMapCameraOption, MapView } from "./ui/immersive-map-view.ts";
 export { ImmersiveMapCameraController, ImmersiveMapCameraJumpOptions } from "./ui/camera/immersive-map-camera-controller.ts";
