@@ -41,6 +41,7 @@ export {
   KIT_MAX_DRAW_DISTANCE_METRES,
   KIT_MINIMUM_ZOOM,
   kitTileAabbWithinDistance,
+  resolveKitTileSpanLiftsM,
 } from "./endure-kit-tiles.ts";
 export {
   ENDURE_ENVIRONMENT_UNIFORM_BYTES,

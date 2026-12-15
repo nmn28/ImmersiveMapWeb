@@ -1752,6 +1752,7 @@ export class ImmersiveMapRenderer {
       relief: reliefFrame,
       elevation: (lng, lat) => this.elevation(lng, lat),
       sceneModelsPickData: () => this.models.sceneModels.selectionSnapshot,
+      modelTilesPickData: () => this.models.modelTiles.pickSnapshot(),
     };
     this.prepareLabelFrame(now, cameraFrame, presentation, placement.placeTilesContext.tilePlacements, visibleContent, pixelsPerPoint);
 

@@ -47,6 +47,7 @@
  */
 
 import { Frustum } from "../../camera/frustum.ts";
+import { mat4Invert } from "../../math/mat4-invert.ts";
 import { type Mat4, mat4Multiply } from "../../math/matrix.ts";
 import type { RenderLayer } from "../../render/core/render-layer.ts";
 import type { SceneModelFrameState } from "../../render/core/scene-model-frame-state.ts";
@@ -65,7 +66,7 @@ import type { FlatRenderState } from "../../presentation/resolved-presentation-s
 import type { ViewMode } from "../../camera/view-mode.ts";
 import { resolveEndureGroundRelief } from "../../endure/endure-relief-lifts.ts";
 import { MODEL_TILE_DRAW_BYTES, type ModelPipelines } from "../pipelines/model-pipelines.ts";
-import type { ModelTileMesh, ModelTileUploader } from "./model-tile-mesh.ts";
+import type { ModelTileMesh, ModelTilePickableModel, ModelTileUploader } from "./model-tile-mesh.ts";
 import type { ModelTileDetail } from "./model-tile-detail.ts";
 import { modelTilePlacement, wantedModelTiles } from "./model-tile-placement.ts";
 import {
@@ -138,6 +139,23 @@ interface DrawItem {
   triangleCount: number;
 }
 
+/** One drawn model tile captured for CPU ray-picking in `EndureWorldSubsystem.pick()`. */
+export interface DrawnModelTilePickEntry {
+  readonly tileKey: string;
+  /** Tile-space (`0..4096`, Z up) to render-world matrix, including `liftWorldZ - depth`. */
+  readonly modelMatrix: Mat4;
+  /** Inverse of `modelMatrix` (render-world to tile space) for `SceneModelPickMath.intersectionDistance`. */
+  readonly inverseModelMatrix: Mat4;
+  /** When `true` (distant landmark horizon tile), only `isLandmark` models are pickable. */
+  readonly landmarksOnly: boolean;
+  readonly pickableModels: readonly ModelTilePickableModel[];
+}
+
+/** Snapshot of model tiles drawn in the most recent frame for CPU ray-picking. */
+export interface ModelTilePickSnapshot {
+  readonly tiles: readonly DrawnModelTilePickEntry[];
+}
+
 const MODEL_TILE_RECORD_FLOATS = MODEL_TILE_DRAW_BYTES / 4;
 
 export class ModelTileRenderSubsystem implements RenderSubsystem {
@@ -169,6 +187,8 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
   private detail: ModelTileDetail | undefined;
   /** The tiles the last frame drew, which stay on screen while the tiles of another level load (`planModelTiles`). */
   private shownTiles: VisibleTile[] = [];
+  /** Drawn model tiles captured each frame for CPU ray-picking (`pickSnapshot()`). */
+  private lastDrawnTiles: DrawnModelTilePickEntry[] = [];
 
   constructor(
     private readonly device: GPUDevice,
@@ -195,9 +215,15 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     return this.rise.isAnimating || (this.uploader?.isUploading ?? false) || (this.horizonUploader?.isUploading ?? false);
   }
 
+  /** Returns the model tiles drawn in the last frame for CPU ray-picking. */
+  pickSnapshot(): ModelTilePickSnapshot {
+    return { tiles: this.lastDrawnTiles };
+  }
+
   update(context: FrameContext): void {
     this.drawItems = [];
     this.casterItems = [];
+    this.lastDrawnTiles = [];
     this.records = [];
     this.usedRecords = 0;
     this.pendingCount = 0;
@@ -423,6 +449,7 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
       }
       if (!this.frustum.isSphereVisible(center, radius)) continue;
 
+      const drawCountBefore = this.drawItems.length;
       if (hasRegular) {
         const regItem: DrawItem = { mesh, model, groundZ: liftWorldZ, isRising, isLandmark: false, caster: casterItem.caster, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
         this.addDrawItem(regItem, input.projectionView, context, grid, culledMeshes, hasLandmarks ? mesh.regularModels : mesh.models);
@@ -430,6 +457,20 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
       if (hasLandmarks) {
         const lmkItem: DrawItem = { mesh, model, groundZ: liftWorldZ, isRising, isLandmark: true, caster: casterItem.caster, footprint, runs: [], drawsCulled: false, triangleCount: 0 };
         this.addDrawItem(lmkItem, input.projectionView, context, grid, culledMeshes, mesh.landmarkModels);
+      }
+      if (this.drawItems.length > drawCountBefore && mesh.pickableModels.length > 0) {
+        const tileModelMatrix = Float64Array.from(placement.modelMatrix);
+        tileModelMatrix[14] = tileModelMatrix[14]! + liftWorldZ - depth;
+        const inverseModelMatrix = new Float64Array(16);
+        if (mat4Invert(inverseModelMatrix, tileModelMatrix)) {
+          this.lastDrawnTiles.push({
+            tileKey: tileKey(mesh.tile),
+            modelMatrix: tileModelMatrix,
+            inverseModelMatrix,
+            landmarksOnly,
+            pickableModels: mesh.pickableModels,
+          });
+        }
       }
     }
     state.replacedBuildings = replaced;
@@ -635,6 +676,7 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     this.store = store;
     this.uploader = uploader;
     this.drawItems = [];
+    this.lastDrawnTiles = [];
     this.rise.reset();
   }
 
@@ -645,10 +687,12 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     this.horizonStore = store;
     this.horizonUploader = uploader;
     this.drawItems = [];
+    this.lastDrawnTiles = [];
   }
 
   /** Lets go of every loaded tile and restarts the rise. */
   destroy(): void {
+    this.lastDrawnTiles = [];
     this.frameCommitted();
     this.recordBuffer.destroy();
     this.culler?.destroy();

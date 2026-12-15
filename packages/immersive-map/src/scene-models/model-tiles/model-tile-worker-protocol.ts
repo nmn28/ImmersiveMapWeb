@@ -68,6 +68,7 @@ export interface ModelTileMeta {
     readonly latitude: number;
     readonly longitude: number;
     readonly altitudeMeters: number;
+    readonly primaryOsmId?: number | null;
   }[];
   /** The map's tile feature ids the tile's models stand in for, by the zoom of the map tiles each list is for. */
   readonly replacedBuildingIds: Readonly<Record<string, readonly number[]>>;

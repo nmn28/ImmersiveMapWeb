@@ -320,6 +320,8 @@ export type EndurePickResult =
       readonly tileKey: string;
       readonly seed: number;
       readonly osmId?: number;
+      readonly modelId?: string;
+      readonly landmarkSlug?: string;
       readonly name?: string;
       readonly buildingKind?: string;
       readonly lng: number;
@@ -453,6 +455,8 @@ export interface EndureKitTileInstancesInput {
   readonly ranges: readonly EndureKitTileRange[];
   readonly aabbMin?: readonly [number, number, number];
   readonly aabbMax?: readonly [number, number, number];
+  /** Optional per-building local Z-up metre AABB spans for CPU ray-picking (`map.endure.pick(...)`). */
+  readonly buildingSpans?: readonly EndureBuildingPickSpan[];
 }
 
 /** Parsed 32-byte `.immkit` v2 pack header. */

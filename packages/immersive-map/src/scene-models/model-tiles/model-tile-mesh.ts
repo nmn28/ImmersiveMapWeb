@@ -24,6 +24,22 @@ import type { ModelTileCullModel } from "./model-tile-culling.ts";
 import type { ModelTileStoreMesh } from "./model-tile-store.ts";
 import type { DecodedModelTile, ModelTileMeta, ModelTileTextureMode } from "./model-tile-worker-protocol.ts";
 
+const PHOTO_OSM_ID_RE = /^photo_osm_(?:way|relation|node)_(\d+)$/;
+
+/** Pickable archive/landmark model metadata retained on a loaded `ModelTileMesh`. */
+export interface ModelTilePickableModel {
+  readonly id: string;
+  readonly isLandmark: boolean;
+  readonly latitude: number;
+  readonly longitude: number;
+  readonly altitudeMeters: number;
+  /** Model AABB in tile space (`0..4096`, Z up). */
+  readonly boundsMin: readonly [number, number, number];
+  readonly boundsMax: readonly [number, number, number];
+  /** Primary OSM building ID from the archive metadata or parsed from `photo_osm_{way|relation|node}_<id>`. */
+  readonly primaryOsmId?: number;
+}
+
 export class ModelTileMesh implements ModelTileStoreMesh {
   readonly tile: Tile;
   /** Every index of the tile: what one draw of the tile takes. */
@@ -43,6 +59,8 @@ export class ModelTileMesh implements ModelTileStoreMesh {
   readonly regularModels: readonly ModelTileCullModel[];
   /** Endure landmark (`id.startsWith("lmk_")`) models in the tile (uplighted + 55% fog penetration). */
   readonly landmarkModels: readonly ModelTileCullModel[];
+  /** Pickable archive/landmark metadata built from `meta.models` for CPU ray-picking. */
+  readonly pickableModels: readonly ModelTilePickableModel[];
   /** The vertices' stored positions into tile space: the first matrix a vertex of the tile takes, column-major. */
   readonly positionMatrix: Float64Array;
   /** What the tile holds on the GPU, the cost the store budgets by. */
@@ -68,6 +86,7 @@ export class ModelTileMesh implements ModelTileStoreMesh {
     this.models = cullModels(meta);
     this.regularModels = cullModelsByFilter(meta, (id) => !isLandmarkModelId(id));
     this.landmarkModels = cullModelsByFilter(meta, isLandmarkModelId);
+    this.pickableModels = buildModelTilePickableModels(meta);
     this.costInBytes = vertexBuffer.size + indexBuffer.size + culledIndexBuffer.size + textureByteCount;
     const replaced = new Map<number, Set<number>>();
     for (const [zoom, ids] of Object.entries(meta.replacedBuildingIds)) replaced.set(Number(zoom), new Set(ids));
@@ -91,6 +110,34 @@ export class ModelTileMesh implements ModelTileStoreMesh {
 /** Returns whether a baked model ID identifies an Endure landmark (`lmk_*`). */
 export function isLandmarkModelId(id: string): boolean {
   return id.startsWith("lmk_");
+}
+
+/** Parses an OSM numeric ID from `photo_osm_{way|relation|node}_<id>`, or `undefined`. */
+export function parsePhotoModelOsmId(id: string): number | undefined {
+  const match = PHOTO_OSM_ID_RE.exec(id);
+  if (match === null) return undefined;
+  const parsed = Number(match[1]);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/** Builds pickable archive/landmark metadata entries from decoded `ModelTileMeta.models`. */
+export function buildModelTilePickableModels(meta: Pick<ModelTileMeta, "models">): ModelTilePickableModel[] {
+  return meta.models.map((m) => {
+    const primaryOsmId =
+      typeof m.primaryOsmId === "number" && Number.isFinite(m.primaryOsmId) && m.primaryOsmId > 0
+        ? m.primaryOsmId
+        : parsePhotoModelOsmId(m.id);
+    return {
+      id: m.id,
+      isLandmark: isLandmarkModelId(m.id),
+      latitude: m.latitude,
+      longitude: m.longitude,
+      altitudeMeters: m.altitudeMeters,
+      boundsMin: m.boundsMinimum,
+      boundsMax: m.boundsMaximum,
+      ...(primaryOsmId === undefined ? {} : { primaryOsmId }),
+    };
+  });
 }
 
 function cullModelsByFilter(meta: Pick<ModelTileMeta, "indexCount" | "models">, predicate: (id: string) => boolean): ModelTileCullModel[] {

@@ -13,6 +13,9 @@ import type { FlatRenderState, ResolvedPresentationState } from "../presentation
 import type { RenderLayer, RenderPassAvailability } from "../render/core/render-layer.ts";
 import type { FrameContext, FrameSetup, RenderSubsystem } from "../render/frame-engine.ts";
 import { decodePngRgba } from "../scene-models/model-wasm.ts";
+import type { ModelTilePickableModel } from "../scene-models/model-tiles/model-tile-mesh.ts";
+import type { ModelTilePickSnapshot } from "../scene-models/model-tiles/model-tile-render-subsystem.ts";
+import { SceneModelPickMath } from "../scene-models/selection/scene-model-pick-math.ts";
 import type { SceneModelSelectionSnapshot } from "../scene-models/selection/scene-model-selection-snapshot.ts";
 import mipSource from "../scene-models/shaders/scene-model-mip.wgsl?raw";
 import { ShadowCascadeAtlas, type ShadowCascadeSlot } from "../shadows/shadow-cascade-atlas.ts";
@@ -31,7 +34,13 @@ import type {
   StoredInstancedAsset,
   StoredInstancedBatch,
 } from "./endure-controller.ts";
-import { EndureKitTileRenderer } from "./endure-kit-tiles.ts";
+import {
+  EndureKitTileRenderer,
+  KIT_MAX_DRAW_DISTANCE_METRES,
+  KIT_MINIMUM_ZOOM,
+  kitTileAabbWithinDistance,
+  resolveKitTileSpanLiftsM,
+} from "./endure-kit-tiles.ts";
 import { EndureMvtRouteOverlayRenderer } from "./endure-mvt-routes.ts";
 import { EndureRasterOverlayRenderer, type EndureVisibleTileTarget } from "./endure-raster-overlay.ts";
 import { EndureUserLocationRenderer } from "./endure-user-location.ts";
@@ -118,6 +127,7 @@ export interface EndureWorldFrameInput {
   readonly resolvedShadowFrameState: ShadowFrameState | undefined;
   readonly elevation: (lng: number, lat: number) => number | undefined;
   readonly sceneModelsPickData: () => SceneModelSelectionSnapshot | null;
+  readonly modelTilesPickData?: () => ModelTilePickSnapshot | null;
 }
 
 interface GpuBuildingTile {
@@ -945,7 +955,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
   /**
    * Priority ray-pick at canvas CSS pixel `(screenX, screenY)`:
-   * props → procedural buildings → water → scene models → ground `{ lng, lat, elevation }`.
+   * instanced props → nearest 3D building across {kit buildings, model-archive/landmark models, procedural buildings} → water → scene models → ground `{ lng, lat, elevation }`.
    */
   pick(screenX: number, screenY: number): EndurePickResult | null {
     const frame = this.lastInput;
@@ -1021,8 +1031,105 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       };
     }
 
-    // 2. Procedural buildings (offset each span by cached GPU upperLiftM in world Z)
-    let bestBuilding: { tile: GpuBuildingTile; span: EndureBuildingPickSpan; tWorld: number } | null = null;
+    // 2. Nearest 3D building across {kit buildings, model-archive/landmark models, procedural buildings}
+    type BuildingHitCandidate =
+      | { readonly source: "span"; readonly tileKey: string; readonly span: EndureBuildingPickSpan; readonly tWorld: number }
+      | { readonly source: "modelTile"; readonly tileKey: string; readonly model: ModelTilePickableModel; readonly tWorld: number };
+    let bestBuilding: BuildingHitCandidate | null = null;
+
+    // 2a. Pack-building kit tiles (lifted via cached spanLiftsM, skipping tiles outside KIT_MAX_DRAW_DISTANCE_METRES or below KIT_MINIMUM_ZOOM)
+    if (frame.planningZoom >= KIT_MINIMUM_ZOOM) {
+      const relief = frame.relief;
+      const reliefActive = relief !== undefined && relief.isActive;
+      for (const tile of this.controller.kitTiles.tiles.values()) {
+        if (tile.buildingSpans.length === 0) continue;
+        const { x: originX, y: originY, unitsPerMeter } = geoToFlatWorld(
+          tile.tileLng,
+          tile.tileLat,
+          flatRenderState.pan,
+          flatRenderState.renderMapSize,
+        );
+        if (!(unitsPerMeter > 0)) continue;
+        const ground = reliefActive
+          ? resolveEndureGroundRelief(tile.tile, frame.groundPlacements, relief, frame.tileZoomLevel)
+          : undefined;
+        const aabbLiftWorldZ =
+          ground !== undefined && reliefActive ? reliefLiftWorldZ(relief, ground.metresAtTileUV(0.5, 0.5)) : 0;
+        if (
+          !kitTileAabbWithinDistance(
+            originX,
+            originY,
+            aabbLiftWorldZ,
+            unitsPerMeter,
+            tile.aabbMin,
+            tile.aabbMax,
+            frame.cameraEye[0],
+            frame.cameraEye[1],
+            frame.cameraEye[2],
+            metersPerUnit,
+            KIT_MAX_DRAW_DISTANCE_METRES,
+            unitsPerMeter,
+          )
+        ) {
+          continue;
+        }
+        const spanLiftsM = reliefActive ? resolveKitTileSpanLiftsM(tile, ground) : null;
+        const invXY = 1 / unitsPerMeter;
+        const invZ = invXY;
+        const lox = (ray.origin[0] - originX) * invXY;
+        const loy = (ray.origin[1] - originY) * invXY;
+        const loz = ray.origin[2] * invZ;
+        const ldx = ray.dir[0] * invXY;
+        const ldy = ray.dir[1] * invXY;
+        const ldz = ray.dir[2] * invZ;
+        for (let spanIdx = 0; spanIdx < tile.buildingSpans.length; spanIdx++) {
+          const span = tile.buildingSpans[spanIdx]!;
+          const spanLiftLocalZ =
+            spanLiftsM !== null && reliefActive ? reliefLiftWorldZ(relief, spanLiftsM[spanIdx]!) * invZ : 0;
+          const tWorld = rayIntersectAabb(
+            lox,
+            loy,
+            loz,
+            ldx,
+            ldy,
+            ldz,
+            span.minX,
+            span.minY,
+            span.minZ + spanLiftLocalZ,
+            span.maxX,
+            span.maxY,
+            span.maxZ + spanLiftLocalZ,
+          );
+          if (tWorld === null || !(tWorld > 0) || !Number.isFinite(tWorld)) continue;
+          if (bestBuilding === null || tWorld < bestBuilding.tWorld) {
+            bestBuilding = { source: "span", tileKey: tile.tileKey, span, tWorld };
+          }
+        }
+      }
+    }
+
+    // 2b. Model-archive / landmark models (via SceneModelPickMath.intersectionDistance, respecting landmarksOnly)
+    const modelTileSnap = frame.modelTilesPickData?.() ?? null;
+    if (modelTileSnap !== null && modelTileSnap.tiles.length > 0) {
+      const pickRay = { origin: ray.origin, direction: ray.dir };
+      for (const drawnTile of modelTileSnap.tiles) {
+        for (const model of drawnTile.pickableModels) {
+          if (drawnTile.landmarksOnly && !model.isLandmark) continue;
+          const tWorld = SceneModelPickMath.intersectionDistance(
+            pickRay,
+            model.boundsMin,
+            model.boundsMax,
+            drawnTile.inverseModelMatrix,
+          );
+          if (tWorld === null || !(tWorld > 0) || !Number.isFinite(tWorld)) continue;
+          if (bestBuilding === null || tWorld < bestBuilding.tWorld) {
+            bestBuilding = { source: "modelTile", tileKey: drawnTile.tileKey, model, tWorld };
+          }
+        }
+      }
+    }
+
+    // 2c. Procedural buildings (offset each span by cached GPU upperLiftM in world Z)
     for (const tile of this.buildingTiles.values()) {
       if (tile.buildingSpans.length === 0 || !(tile.lastUnitsPerMeter > 0)) continue;
       const invXY = 1 / tile.lastUnitsPerMeter;
@@ -1078,20 +1185,35 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           span.maxY,
           span.maxZ + spanLiftLocalZ,
         );
-        if (tWorld === null) continue;
+        if (tWorld === null || !(tWorld > 0) || !Number.isFinite(tWorld)) continue;
         if (bestBuilding === null || tWorld < bestBuilding.tWorld) {
-          bestBuilding = { tile, span, tWorld };
+          bestBuilding = { source: "span", tileKey: tile.key, span, tWorld };
         }
       }
     }
     if (bestBuilding !== null) {
+      if (bestBuilding.source === "modelTile") {
+        const { model } = bestBuilding;
+        return {
+          kind: "building",
+          tileKey: bestBuilding.tileKey,
+          seed: 0,
+          ...(model.primaryOsmId === undefined ? {} : { osmId: model.primaryOsmId }),
+          modelId: model.id,
+          ...(model.isLandmark ? { landmarkSlug: model.id } : {}),
+          lng: model.longitude,
+          lat: model.latitude,
+          elevation: model.altitudeMeters,
+          distanceMeters: bestBuilding.tWorld * metersPerUnit,
+        };
+      }
       const hitX = ray.origin[0] + ray.dir[0] * bestBuilding.tWorld;
       const hitY = ray.origin[1] + ray.dir[1] * bestBuilding.tWorld;
       const geo = flatWorldToGeo(hitX, hitY, flatRenderState.pan, flatRenderState.renderMapSize);
       const elev = frame.elevation(geo.lng, geo.lat) ?? 0;
       return {
         kind: "building",
-        tileKey: bestBuilding.tile.key,
+        tileKey: bestBuilding.tileKey,
         seed: bestBuilding.span.seed,
         ...(bestBuilding.span.osmId === undefined ? {} : { osmId: bestBuilding.span.osmId }),
         ...(bestBuilding.span.name === undefined ? {} : { name: bestBuilding.span.name }),

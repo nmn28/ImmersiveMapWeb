@@ -22,6 +22,7 @@ import { treeInstanceRanges } from "../tile/drawers/tree-instance-ranges.ts";
 import type { PlaceTile, ResidentTile } from "../tile/placement/place-tile.ts";
 import type { GroundReliefFrame } from "../tile/relief/frame/ground-relief-frame.ts";
 import type { GpuReliefTexture } from "../tile/relief/frame/ground-relief-gpu.ts";
+import type { GroundRelief } from "../tile/relief/lifts/ground-relief.ts";
 import { quartersAll } from "../tile/tile-quarters.ts";
 import type { Tile } from "../tile/tile.ts";
 import { geoToFlatWorld, reliefLiftWorldZ, writeTileModelUniform } from "./endure-math.ts";
@@ -34,6 +35,7 @@ import {
   tileSizeMetres,
 } from "./endure-relief-lifts.ts";
 import type {
+  EndureBuildingPickSpan,
   EndureKitModuleMesh,
   EndureKitTileInstancesInput,
   EndureKitTileRange,
@@ -161,7 +163,58 @@ export interface StoredKitTile {
   readonly ranges: readonly EndureKitTileRange[];
   readonly aabbMin: readonly [number, number, number];
   readonly aabbMax: readonly [number, number, number];
+  readonly buildingSpans: readonly EndureBuildingPickSpan[];
   readonly revision: number;
+  /** Cached per-span ground lifts in metres from `resolveEndureGroundRelief` (matches `kitReliefWorldLiftZ`). */
+  spanLiftsM: Float32Array | null;
+  spanLiftsTerrainId: number;
+  spanLiftsTerrainRevision: number;
+  spanLiftsOriginX: number;
+  spanLiftsOriginY: number;
+  spanLiftsScale: number;
+}
+
+/**
+ * Computes and caches per-span terrain lifts (in metres) for `tile.buildingSpans`
+ * against the exact `GroundRelief` displacement terrain that lifts the kit draw
+ * (`kitReliefWorldLiftZ` in `endure-kit-tiles.wgsl`). Reuses the cached buffer
+ * while `(terrain.id, terrain.revision, originX, originY, scale)` is unchanged.
+ */
+export function resolveKitTileSpanLiftsM(
+  tile: StoredKitTile,
+  ground: GroundRelief | undefined,
+): Float32Array | null {
+  const spans = tile.buildingSpans;
+  if (ground === undefined || spans.length === 0) return null;
+  if (
+    tile.spanLiftsM !== null &&
+    tile.spanLiftsM.length === spans.length &&
+    tile.spanLiftsTerrainId === ground.terrain.id &&
+    tile.spanLiftsTerrainRevision === ground.terrain.revision &&
+    tile.spanLiftsOriginX === ground.originX &&
+    tile.spanLiftsOriginY === ground.originY &&
+    tile.spanLiftsScale === ground.scale
+  ) {
+    return tile.spanLiftsM;
+  }
+  const sizeM = tileSizeMetres(tile.tile);
+  const invSize = sizeM > 0 ? 1 / sizeM : 0;
+  const lifts = new Float32Array(spans.length);
+  for (let i = 0; i < spans.length; i++) {
+    const span = spans[i]!;
+    const cx = (span.minX + span.maxX) * 0.5;
+    const cy = (span.minY + span.maxY) * 0.5;
+    const u = Math.min(Math.max(cx * invSize, 0), 1);
+    const v = Math.min(Math.max(1 - cy * invSize, 0), 1);
+    lifts[i] = ground.metresAtTileUV(u, v);
+  }
+  tile.spanLiftsM = lifts;
+  tile.spanLiftsTerrainId = ground.terrain.id;
+  tile.spanLiftsTerrainRevision = ground.terrain.revision;
+  tile.spanLiftsOriginX = ground.originX;
+  tile.spanLiftsOriginY = ground.originY;
+  tile.spanLiftsScale = ground.scale;
+  return lifts;
 }
 
 /** Optional live GPU sink attached by `EndureWorldSubsystem` for immediate upload & eviction. */
@@ -174,14 +227,14 @@ function align4(bytes: number): number {
   return Math.max(4, (bytes + 3) & ~3);
 }
 
-function computeInstanceAabb(instances: Float32Array): {
+function computeInstanceAabb(
+  instances: Float32Array,
+  buildingSpans?: readonly EndureBuildingPickSpan[],
+): {
   readonly aabbMin: [number, number, number];
   readonly aabbMax: [number, number, number];
 } {
   const count = Math.floor(instances.length / ENDURE_KIT_TILE_INSTANCE_FLOATS);
-  if (count === 0) {
-    return { aabbMin: [0, 0, 0], aabbMax: [0, 0, 0] };
-  }
   let minX = Infinity;
   let minY = Infinity;
   let minZ = Infinity;
@@ -201,10 +254,31 @@ function computeInstanceAabb(instances: Float32Array): {
     if (tz > maxZ) maxZ = tz;
   }
   // Inflate slightly by typical kit module half-extent (24m) so border modules aren't clipped early.
-  const pad = 24;
+  if (Number.isFinite(minX)) {
+    const pad = 24;
+    minX -= pad;
+    minY -= pad;
+    minZ -= pad;
+    maxX += pad;
+    maxY += pad;
+    maxZ += pad;
+  }
+  if (buildingSpans !== undefined) {
+    for (const span of buildingSpans) {
+      if (span.minX < minX) minX = span.minX;
+      if (span.minY < minY) minY = span.minY;
+      if (span.minZ < minZ) minZ = span.minZ;
+      if (span.maxX > maxX) maxX = span.maxX;
+      if (span.maxY > maxY) maxY = span.maxY;
+      if (span.maxZ > maxZ) maxZ = span.maxZ;
+    }
+  }
+  if (!Number.isFinite(minX)) {
+    return { aabbMin: [0, 0, 0], aabbMax: [0, 0, 0] };
+  }
   return {
-    aabbMin: [minX - pad, minY - pad, minZ - pad],
-    aabbMax: [maxX + pad, maxY + pad, maxZ + pad],
+    aabbMin: [minX, minY, minZ],
+    aabbMax: [maxX, maxY, maxZ],
   };
 }
 
@@ -449,7 +523,7 @@ export class EndureKitTileState {
     const computed =
       input.aabbMin !== undefined && input.aabbMax !== undefined
         ? { aabbMin: input.aabbMin, aabbMax: input.aabbMax }
-        : computeInstanceAabb(input.instances);
+        : computeInstanceAabb(input.instances, input.buildingSpans);
     const tile: Tile =
       input.z !== undefined && input.x !== undefined && input.y !== undefined
         ? { z: input.z, x: input.x, y: input.y }
@@ -464,7 +538,14 @@ export class EndureKitTileState {
       ranges: sanitizedRanges,
       aabbMin: computed.aabbMin,
       aabbMax: computed.aabbMax,
+      buildingSpans: input.buildingSpans ?? [],
       revision: ++this.revisionCounter,
+      spanLiftsM: null,
+      spanLiftsTerrainId: -1,
+      spanLiftsTerrainRevision: -1,
+      spanLiftsOriginX: Number.NaN,
+      spanLiftsOriginY: Number.NaN,
+      spanLiftsScale: Number.NaN,
     });
     this.adjustTileRefcounts(sanitizedRanges, +1);
     for (const r of sanitizedRanges) {
@@ -785,6 +866,10 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
       let aabbLiftWorldZ = 0;
       let reliefGroup = this.fallbackReliefGroup;
       if (ground !== undefined && relief !== undefined && relief.isActive) {
+        const storedTile = this.state.tiles.get(tile.tileKey);
+        if (storedTile !== undefined) {
+          resolveKitTileSpanLiftsM(storedTile, ground);
+        }
         const sizeM = tileSizeMetres(tile.tile);
         aabbLiftWorldZ = reliefLiftWorldZ(relief, ground.metresAtTileUV(0.5, 0.5));
         this.reliefStaging[0] = ground.originX;
