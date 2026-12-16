@@ -89,8 +89,10 @@ describe("EndureReliefLifts WGSL contracts, cache semantics, and Mountain View n
     expect(waterWgsl).toContain("@group(2) @binding(2) var waterReliefSampler: sampler;");
     expect(waterWgsl).toContain("worldPos4.z += liftWorldZ + clearanceM * tile.originMetres.z;");
 
-    // Model-tile landmarks (96B ModelTileDraw with groundZ)
+    // Model-tile landmarks (112B ModelTileDraw with groundZ, modelSeed, tileOriginAndScale)
     expect(modelTileWgsl).toContain("groundZ: f32,");
+    expect(modelTileWgsl).toContain("modelSeed: u32,");
+    expect(modelTileWgsl).toContain("tileOriginAndScale: vec4f,");
     expect(modelTileWgsl).toContain("out.lightingParams = vec4f(draw.nightFactor, draw.landmarkUplight, draw.isLandmark, draw.groundZ);");
   });
 

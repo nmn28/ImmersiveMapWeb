@@ -11,10 +11,109 @@
  * into the other.
  */
 
+import { ImmersiveMapProjection } from "../../geo/immersive-map-projection.ts";
 import type { ShadowCasterKeyPlacement } from "../../shadows/shadow-map-reuse-controller.ts";
 import { modelTileDetails, modelTileDetailZoom } from "../../scene-models/model-tiles/model-tile-detail.ts";
 import { quarterChild } from "../../tile/tile-quarters.ts";
 import { type Tile, tileCovers, tileFromKey, tileKey, tileParentAt } from "../../tile/tile.ts";
+
+/**
+ * Geographic 3D AABB of one currently drawn archive model:
+ * `minX..=maxX`, `minY..=maxY` in normalized Web Mercator `[0, 1]`,
+ * and `minZM..=maxZM` in metres above the model's ground datum.
+ */
+export interface ArchiveModelFootprint {
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly minZM: number;
+  readonly maxZM: number;
+}
+
+const MODEL_TILE_EXTENT = 4096;
+
+/**
+ * Converts a model's tile-space AABB (`boundsMin`, `boundsMax`, `0..4096` units,
+ * X east, Y north, Z up) in slippy tile `(z, x, y)` into normalized Web Mercator `[0, 1]`
+ * XY bounds and vertical height range in metres (matches Core `ArchiveModelFootprint::from_model_tile_bounds`).
+ */
+export function archiveModelFootprintFromTileBounds(
+  z: number,
+  x: number,
+  y: number,
+  boundsMin: readonly [number, number, number],
+  boundsMax: readonly [number, number, number],
+): ArchiveModelFootprint | null {
+  if (z < 0 || z > 24) return null;
+  const tilesPerAxis = 2 ** z;
+  const x0 = (x + boundsMin[0] / MODEL_TILE_EXTENT) / tilesPerAxis;
+  const x1 = (x + boundsMax[0] / MODEL_TILE_EXTENT) / tilesPerAxis;
+  // Tile space Y is north-up (0 = south edge, 4096 = north edge);
+  // Web Mercator Y is south-down (y / 2^z = north edge, (y + 1) / 2^z = south edge).
+  const y0 = (y + 1 - boundsMax[1] / MODEL_TILE_EXTENT) / tilesPerAxis;
+  const y1 = (y + 1 - boundsMin[1] / MODEL_TILE_EXTENT) / tilesPerAxis;
+  const minX = Math.min(x0, x1);
+  const maxX = Math.max(x0, x1);
+  const minY = Math.min(y0, y1);
+  const maxY = Math.max(y0, y1);
+  if (!(Number.isFinite(minX) && Number.isFinite(maxX) && Number.isFinite(minY) && Number.isFinite(maxY) && maxX > minX && maxY > minY)) {
+    return null;
+  }
+  const tileLatRad = ImmersiveMapProjection.latitudeFromNormalizedWorldY((y + 0.5) / tilesPerAxis);
+  const tileSizeM = 1 / Math.max(ImmersiveMapProjection.worldUnitsPerMeter(tileLatRad, tilesPerAxis), 1e-12);
+  const unitM = tileSizeM / MODEL_TILE_EXTENT;
+  const z0 = boundsMin[2] * unitM;
+  const z1 = boundsMax[2] * unitM;
+  if (!(Number.isFinite(z0) && Number.isFinite(z1))) return null;
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    minZM: Math.min(z0, z1),
+    maxZM: Math.max(z0, z1),
+  };
+}
+
+/** Returns `true` if normalized Web Mercator `(nx, ny)` lies inside this footprint's XY bounds. */
+export function footprintContainsMercatorXY(fp: ArchiveModelFootprint, nx: number, ny: number): boolean {
+  return nx >= fp.minX && nx <= fp.maxX && ny >= fp.minY && ny <= fp.maxY;
+}
+
+/**
+ * Returns `true` if normalized Web Mercator `(nx, ny)` at relative elevation `elevM`
+ * lies inside this footprint's XY bounds and at or below its 3D AABB top (`maxZM`).
+ */
+export function footprintContainsMercatorXYZ(fp: ArchiveModelFootprint, nx: number, ny: number, elevM: number): boolean {
+  return footprintContainsMercatorXY(fp, nx, ny) && elevM <= fp.maxZM;
+}
+
+/** Returns `true` if this footprint's XY bounds intersect the given normalized Mercator rect. */
+export function footprintOverlapsMercatorRect(fp: ArchiveModelFootprint, minX: number, minY: number, maxX: number, maxY: number): boolean {
+  return fp.maxX >= minX && fp.minX <= maxX && fp.maxY >= minY && fp.minY <= maxY;
+}
+
+/** Returns `true` when two footprint lists are element-for-element identical. */
+export function archiveModelFootprintsEqual(a: readonly ArchiveModelFootprint[], b: readonly ArchiveModelFootprint[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const fa = a[i]!;
+    const fb = b[i]!;
+    if (
+      fa.minX !== fb.minX ||
+      fa.minY !== fb.minY ||
+      fa.maxX !== fb.maxX ||
+      fa.maxY !== fb.maxY ||
+      fa.minZM !== fb.minZM ||
+      fa.maxZM !== fb.maxZM
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /**
  * The map's own buildings a frame leaves out, by tile feature id: a model
@@ -195,6 +294,53 @@ export class SceneModelFrameState {
    * Persistent across per-frame `reset()`.
    */
   proceduralCoveredTiles: ReadonlySet<string> = new Set();
+  /**
+   * Geographic 3D footprints of currently drawn archive models (used to suppress
+   * overlapping instanced trees and Endure environment props). Updated atomically
+   * each frame by `ModelTileRenderSubsystem.update()`; preserved across `reset()`
+   * so `footprintsVersion` only bumps when the active footprint set changes.
+   */
+  private modelFootprintsList: readonly ArchiveModelFootprint[] = [];
+  private footprintsVersionCounter = 0;
+
+  /** Geographic AABBs of currently drawn archive models. */
+  get modelFootprints(): readonly ArchiveModelFootprint[] {
+    return this.modelFootprintsList;
+  }
+
+  /** Monotonic revision bumped whenever `modelFootprints` changes. */
+  get footprintsVersion(): number {
+    return this.footprintsVersionCounter;
+  }
+
+  /**
+   * Replaces the active drawn archive-model footprints, bumping `footprintsVersion`
+   * only when the footprint set actually changes.
+   */
+  setModelFootprints(footprints: readonly ArchiveModelFootprint[]): void {
+    if (archiveModelFootprintsEqual(this.modelFootprintsList, footprints)) return;
+    this.modelFootprintsList = footprints.length === 0 ? [] : [...footprints];
+    this.footprintsVersionCounter += 1;
+  }
+
+  /** Returns `true` if normalized Web Mercator `(nx, ny)` falls inside any drawn archive model footprint. */
+  isMercatorXYInsideModel(nx: number, ny: number): boolean {
+    for (const fp of this.modelFootprintsList) {
+      if (footprintContainsMercatorXY(fp, nx, ny)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Returns `true` if normalized Web Mercator `(nx, ny)` at relative elevation `elevM`
+   * falls inside any drawn archive model footprint/AABB.
+   */
+  isMercatorXYZInsideModel(nx: number, ny: number, elevM: number): boolean {
+    for (const fp of this.modelFootprintsList) {
+      if (footprintContainsMercatorXYZ(fp, nx, ny, elevM)) return true;
+    }
+    return false;
+  }
 
   /** Effective replaced buildings combining ModelArchive replacements and `appHiddenOsmIds`. */
   replacedBuildingsWithAppHidden(): ReplacedBuildings {

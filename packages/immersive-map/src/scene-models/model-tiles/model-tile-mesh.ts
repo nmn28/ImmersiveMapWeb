@@ -25,6 +25,9 @@ import type { ModelTileStoreMesh } from "./model-tile-store.ts";
 import type { DecodedModelTile, ModelTileMeta, ModelTileTextureMode } from "./model-tile-worker-protocol.ts";
 
 const PHOTO_OSM_ID_RE = /^photo_osm_(?:way|relation|node)_(\d+)$/;
+const MODEL_OSM_ID_RE = /^(?:osm_(?:way|relation|node)_|(?:way|relation|node)[/_])(\d+)/;
+const PURE_NUMERIC_ID_RE = /^(\d+)$/;
+const PROTOMAPS_OSM_ID_MASK = (1n << 44n) - 1n;
 
 /** Pickable archive/landmark model metadata retained on a loaded `ModelTileMesh`. */
 export interface ModelTilePickableModel {
@@ -120,13 +123,64 @@ export function parsePhotoModelOsmId(id: string): number | undefined {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+/**
+ * Extracts a numeric OSM ID from additional OSM-encoded model IDs (`photo_osm_{way|relation|node}_<id>`,
+ * `osm_{way|relation|node}_<id>`, `{way|relation|node}[/_]<id>`, or pure numeric `"<id>"`),
+ * matching Core `model_tile::Model::primary_osm_id`.
+ */
+export function parseModelIdOsmId(id: string): number | undefined {
+  const photo = parsePhotoModelOsmId(id);
+  if (photo !== undefined) return photo;
+  const trimmed = id.trim();
+  if (trimmed.length === 0) return undefined;
+  const numeric = PURE_NUMERIC_ID_RE.exec(trimmed);
+  if (numeric !== null) {
+    const parsed = Number(numeric[1]);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  const prefixed = MODEL_OSM_ID_RE.exec(trimmed);
+  if (prefixed !== null) {
+    const parsed = Number(prefixed[1]);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+/** Extracts the raw 44-bit OSM element ID from a Protomaps basemap tile feature ID. */
+export function extractProtomapsOsmId(featureId: number): number | undefined {
+  if (!Number.isSafeInteger(featureId) || featureId <= 0) return undefined;
+  const raw = Number(BigInt(featureId) & PROTOMAPS_OSM_ID_MASK);
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : undefined;
+}
+
+function firstReplacedOsmId(replacedBuildingIds: ModelTileMeta["replacedBuildingIds"] | undefined): number | undefined {
+  if (replacedBuildingIds === undefined) return undefined;
+  const z15 = replacedBuildingIds["15"];
+  if (z15 !== undefined) {
+    for (const id of z15) {
+      const osmId = extractProtomapsOsmId(id);
+      if (osmId !== undefined) return osmId;
+    }
+  }
+  for (const ids of Object.values(replacedBuildingIds)) {
+    for (const id of ids) {
+      const osmId = extractProtomapsOsmId(id);
+      if (osmId !== undefined) return osmId;
+    }
+  }
+  return undefined;
+}
+
 /** Builds pickable archive/landmark metadata entries from decoded `ModelTileMeta.models`. */
-export function buildModelTilePickableModels(meta: Pick<ModelTileMeta, "models">): ModelTilePickableModel[] {
+export function buildModelTilePickableModels(
+  meta: Pick<ModelTileMeta, "models"> & Partial<Pick<ModelTileMeta, "replacedBuildingIds">>,
+): ModelTilePickableModel[] {
+  const singleModelFallbackOsmId = meta.models.length === 1 ? firstReplacedOsmId(meta.replacedBuildingIds) : undefined;
   return meta.models.map((m) => {
     const primaryOsmId =
       typeof m.primaryOsmId === "number" && Number.isFinite(m.primaryOsmId) && m.primaryOsmId > 0
         ? m.primaryOsmId
-        : parsePhotoModelOsmId(m.id);
+        : (parseModelIdOsmId(m.id) ?? singleModelFallbackOsmId);
     return {
       id: m.id,
       isLandmark: isLandmarkModelId(m.id),

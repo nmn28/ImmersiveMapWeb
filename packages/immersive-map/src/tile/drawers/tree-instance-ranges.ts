@@ -1,6 +1,11 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
+import {
+  type ArchiveModelFootprint,
+  footprintContainsMercatorXY,
+  footprintOverlapsMercatorRect,
+} from "../../render/core/scene-model-frame-state.ts";
 import { quarterCount, quartersAll } from "../tile-quarters.ts";
 
 /**
@@ -40,3 +45,109 @@ export const TreeCrown = {
   centreHeightShare: 0.62,
   radiusShare: 0.9,
 } as const;
+
+const TREE_INSTANCE_STRIDE_BYTES = 16;
+
+/** Filtered tree instances for a tile whose trees partially or fully overlap archive model footprints. */
+export interface FilteredTreeInstances {
+  readonly bytes: Uint8Array<ArrayBuffer>;
+  readonly count: number;
+  readonly quarterStarts: readonly number[];
+}
+
+/**
+ * Filters a tile's raw 16-byte `TreeInstance` records (`x_f32, y_f32, height_f32, packed_u32`
+ * in tile coordinates `0..4096`, X east, Y north), suppressing any tree whose normalized Web
+ * Mercator position falls inside any overlapping `ArchiveModelFootprint`. Preserves quarter
+ * boundaries and per-quarter priority ordering.
+ *
+ * Returns `null` when zero trees are suppressed (fast path: draw directly from the tile arena
+ * with zero allocation, automatically restoring all trees when model tiles unload).
+ */
+export function filterTreeInstancesAgainstFootprints(
+  tileZ: number,
+  tileX: number,
+  tileY: number,
+  instanceBytes: Uint8Array,
+  count: number,
+  quarterStarts: readonly number[],
+  footprints: readonly ArchiveModelFootprint[],
+): FilteredTreeInstances | null {
+  if (footprints.length === 0 || count <= 0 || tileZ < 0 || tileZ > 24 || tileX < 0 || tileY < 0) {
+    return null;
+  }
+  const stride = TREE_INSTANCE_STRIDE_BYTES;
+  const total = Math.min(count, Math.floor(instanceBytes.byteLength / stride));
+  if (total === 0) return null;
+
+  const tilesPerAxis = 2 ** tileZ;
+  const tileMinX = tileX / tilesPerAxis;
+  const tileMaxX = (tileX + 1) / tilesPerAxis;
+  const tileMinY = tileY / tilesPerAxis;
+  const tileMaxY = (tileY + 1) / tilesPerAxis;
+
+  const overlapping: ArchiveModelFootprint[] = [];
+  for (const fp of footprints) {
+    if (footprintOverlapsMercatorRect(fp, tileMinX, tileMinY, tileMaxX, tileMaxY)) {
+      overlapping.push(fp);
+    }
+  }
+  if (overlapping.length === 0) return null;
+
+  const view = new DataView(instanceBytes.buffer, instanceBytes.byteOffset, instanceBytes.byteLength);
+  const isSuppressed = (idx: number): boolean => {
+    const base = idx * stride;
+    const tx = view.getFloat32(base, true);
+    const ty = view.getFloat32(base + 4, true);
+    const nx = (tileX + tx / 4096) / tilesPerAxis;
+    const ny = (tileY + 1 - ty / 4096) / tilesPerAxis;
+    for (const fp of overlapping) {
+      if (footprintContainsMercatorXY(fp, nx, ny)) return true;
+    }
+    return false;
+  };
+
+  // Fast check: if no tree in this tile is suppressed, avoid allocating a filtered buffer.
+  let anySuppressed = false;
+  for (let idx = 0; idx < total; idx++) {
+    if (isSuppressed(idx)) {
+      anySuppressed = true;
+      break;
+    }
+  }
+  if (!anySuppressed) return null;
+
+  const byQuarters = quarterStarts.length === quarterCount + 1;
+  const outBuf = new ArrayBuffer(total * stride);
+  const outBytes = new Uint8Array(outBuf);
+  let keptCount = 0;
+  const outQuarters: number[] = [];
+
+  const copyTree = (idx: number): void => {
+    const srcStart = idx * stride;
+    outBytes.set(instanceBytes.subarray(srcStart, srcStart + stride), keptCount * stride);
+    keptCount += 1;
+  };
+
+  if (byQuarters) {
+    outQuarters.push(0);
+    for (let q = 0; q < quarterCount; q++) {
+      const start = Math.min(quarterStarts[q]!, total);
+      const end = Math.min(quarterStarts[q + 1]!, total);
+      for (let idx = start; idx < end; idx++) {
+        if (!isSuppressed(idx)) copyTree(idx);
+      }
+      outQuarters.push(keptCount);
+    }
+  } else {
+    for (let idx = 0; idx < total; idx++) {
+      if (!isSuppressed(idx)) copyTree(idx);
+    }
+  }
+
+  return {
+    bytes: new Uint8Array(outBuf, 0, keptCount * stride),
+    count: keptCount,
+    quarterStarts: outQuarters,
+  };
+}

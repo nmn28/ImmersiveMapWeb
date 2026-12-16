@@ -38,6 +38,51 @@ import type {
   ImmKitV2Header,
 } from "./endure-types.ts";
 
+/** Exact interleaved float count per procedural building vertex (56 bytes: `pos3 + normal3 + uv2 + wall_uv2 + seed_facade4`). */
+export const ENDURE_BUILDING_VERTEX_FLOATS = 14;
+
+/**
+ * Strictly validates that a procedural building tile buffer uses the v2 14-float (56-byte)
+ * layout (`pos3 + normal3 + uv2 + wall_uv2 + seed_facade4`) and that all opaque/contact
+ * indices are in bounds. Throws a loud error on legacy v1 (12-float, 48-byte) or any
+ * wrong-stride buffer — `wall_uv` is never fabricated.
+ */
+export function validateProceduralBuildingBuffer(
+  vertices: Float32Array,
+  opaqueIndices: Uint32Array,
+  contactIndices: Uint32Array,
+  tileKey?: string,
+): void {
+  if (vertices.length === 0 && opaqueIndices.length === 0 && contactIndices.length === 0) {
+    return;
+  }
+  const prefix = tileKey ? `[Endure] procedural building tile '${tileKey}': ` : "[Endure] ";
+  if (vertices.length % ENDURE_BUILDING_VERTEX_FLOATS !== 0) {
+    const v1Hint =
+      vertices.length >= 12 && vertices.length % 12 === 0
+        ? " (looks like unsupported legacy v1 12-float / 48-byte layout without wall_uv; v1 fallback has been removed)"
+        : "";
+    throw new Error(
+      `${prefix}invalid procedural building vertex buffer length ${vertices.length}: must be a multiple of ${ENDURE_BUILDING_VERTEX_FLOATS} floats (56-byte v2 layout with wall_uv)${v1Hint}`,
+    );
+  }
+  const vertexCount = vertices.length / ENDURE_BUILDING_VERTEX_FLOATS;
+  for (const indices of [opaqueIndices, contactIndices]) {
+    for (let i = 0; i < indices.length; i++) {
+      const idx = indices[i]!;
+      if (idx >= vertexCount) {
+        const v1Hint =
+          vertices.length >= 12 && vertices.length % 12 === 0 && idx < vertices.length / 12
+            ? " (index matches legacy v1 12-float vertex count; v1 layout fallback is unsupported)"
+            : "";
+        throw new Error(
+          `${prefix}procedural building index ${idx} out of bounds for ${vertexCount} v2 (${ENDURE_BUILDING_VERTEX_FLOATS}-float) vertices${v1Hint}`,
+        );
+      }
+    }
+  }
+}
+
 /** Internal dynamic water mesh record held by the controller across renderer recreations. */
 export interface StoredDynamicWaterMesh {
   readonly key: string;
@@ -376,8 +421,18 @@ export class ImmersiveMapEndureController {
     return true;
   }
 
-  /** Inserts or replaces a procedural building tile mesh and optional pick spans. */
+  /**
+   * Inserts or replaces a procedural building tile mesh and optional pick spans.
+   * Strictly enforces the 14-float (56-byte) v2 vertex layout and index bounds;
+   * throws loudly on legacy v1 (12-float) or malformed buffers.
+   */
   upsertProceduralBuildingTile(tile: EndureProceduralBuildingTileInput): void {
+    try {
+      validateProceduralBuildingBuffer(tile.vertices, tile.opaqueIndices, tile.contactIndices, tile.key);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      throw error;
+    }
     if (tile.byteBudgetBytes !== undefined && Number.isFinite(tile.byteBudgetBytes) && tile.byteBudgetBytes > 0) {
       this.proceduralBuildingBudgetBytesValue = Math.trunc(tile.byteBudgetBytes);
     }

@@ -1,7 +1,11 @@
 // Copyright (c) 2025-2026 Endure / ImmersiveMapWeb.
 // SPDX-License-Identifier: MIT
 
-export { ImmersiveMapEndureController } from "./endure-controller.ts";
+export {
+  ENDURE_BUILDING_VERTEX_FLOATS,
+  ImmersiveMapEndureController,
+  validateProceduralBuildingBuffer,
+} from "./endure-controller.ts";
 export type { EndureControllerRuntimeHost, StoredMvtRouteOverlay } from "./endure-controller.ts";
 export { EndureWorldSubsystem } from "./endure-world-subsystem.ts";
 export type { EndureWorldFrameInput } from "./endure-world-subsystem.ts";

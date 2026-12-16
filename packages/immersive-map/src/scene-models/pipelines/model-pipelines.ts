@@ -40,8 +40,25 @@ import { stageEntry } from "../../render/core/stage-constants.ts";
 /** The 16-byte vertex of a model tile (`ModelTileContents.vertexStride`). */
 export const MODEL_TILE_VERTEX_STRIDE = 16;
 
-/** One model tile draw's record (model-tile.wgsl `ModelTileDraw`): a matrix, depth bias, lighting params, groundZ, and 3 padding floats (96 bytes). */
-export const MODEL_TILE_DRAW_BYTES = 96;
+/**
+ * One model tile draw's record (model-tile.wgsl `ModelTileDraw`):
+ * `mat4x4f` (64) + `depthBias`, `nightFactor`, `landmarkUplight`, `isLandmark` (16)
+ * + `groundZ`, `modelSeed: u32`, `padding0`, `padding1` (16)
+ * + `tileOriginAndScale: vec4f` (16) = 112 bytes.
+ */
+export const MODEL_TILE_DRAW_BYTES = 112;
+
+/**
+ * Deterministic 32-bit FNV-1a tile hash seed fed into `ModelTileDraw.modelSeed` for the
+ * procedural night window mask (matches Core `model_tile_window_seed` and Swift `ModelTile.metal` bit-for-bit).
+ */
+export function modelTileWindowSeed(z: number, x: number, y: number): number {
+  let h = 2166136261;
+  for (const v of [z >>> 0, x >>> 0, y >>> 0]) {
+    h = Math.imul(h ^ v, 16777619) >>> 0;
+  }
+  return h;
+}
 
 /** The scene models' canonical interleaved vertex: position @0, normal @12, uv @24 (Swift `SceneModelAssetLoader`). */
 export const SceneModelVertexLayout = { stride: 32, normalOffset: 12, uvOffset: 24 } as const;
@@ -157,7 +174,7 @@ type Built = {
 };
 
 export class ModelPipelines {
-  /** A model tile's per-draw records (group 1, 96 bytes each). */
+  /** A model tile's per-draw records (group 1, 112 bytes each). */
   readonly modelTileDrawLayout: GPUBindGroupLayout;
   /** A model tile's texture array and its sampler (group 2). */
   readonly modelTileTextureLayout: GPUBindGroupLayout;

@@ -758,6 +758,13 @@ export class ImmersiveMapRenderer {
       () => this.settings.scene.light,
       () => themeTreePalette(this.settings.data.mapStyle.theme),
       standingState,
+      this.models.state,
+      (gpu) => {
+        for (const resident of this.gpuTiles.values()) {
+          if (resident.gpu === gpu) return true;
+        }
+        return false;
+      },
     );
     this.engine.register(this.trees);
     this.engine.register(new GlobeVectorSurfaceSubsystem(spherePipelines, tileState));
@@ -1877,6 +1884,7 @@ export class ImmersiveMapRenderer {
       elevation: (lng, lat) => this.elevation(lng, lat),
       sceneModelsPickData: () => this.models.sceneModels.selectionSnapshot,
       modelTilesPickData: () => this.models.modelTiles.pickSnapshot(),
+      modelFootprints: () => this.models.state.modelFootprints,
     };
     this.prepareLabelFrame(now, cameraFrame, presentation, placement.placeTilesContext.tilePlacements, visibleContent, pixelsPerPoint);
 

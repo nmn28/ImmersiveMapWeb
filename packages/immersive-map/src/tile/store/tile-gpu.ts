@@ -183,6 +183,12 @@ export interface GpuTile {
   readonly bridgeOverlay: GpuGeometryLayer;
   readonly labels: GpuTileLabels;
   readonly meta: TileArenaMeta;
+  /**
+   * CPU copy of the raw 16-byte `TreeInstance` records from the arena so trees
+   * overlapping drawn archive model footprints can be suppressed dynamically and
+   * restored automatically if model tiles unload.
+   */
+  readonly treeInstanceBytes?: Uint8Array<ArrayBuffer>;
 }
 
 export const roadLayerKey = (structure: RoadStructureKind, role: RoadPassRole) => `${structure}/${role}`;
@@ -315,5 +321,20 @@ export function createGpuTile(device: GPUDevice, stylesLayout: GPUBindGroupLayou
   layerIds.forEach((id, i) => {
     if (id.kind === "road") roads.set(roadLayerKey(id.structure, id.role), layers[i]!);
   });
-  return { buffer, byteLength: size, ground: layers[0]!, roads, bridgeOverlay: layers[layers.length - 1]!, labels, meta };
+  const treeSlotIndex = slots.findIndex((slot) => slot.kind === "treeInstances");
+  const treeSpan = treeSlotIndex >= 0 ? meta.spans[treeSlotIndex] : undefined;
+  const treeInstanceBytes =
+    treeSpan !== undefined && treeSpan.elementCount > 0 && treeSpan.byteCount === treeSpan.elementCount * ArenaStride.treeInstance
+      ? new Uint8Array(arena.slice(treeSpan.byteOffset, treeSpan.byteOffset + treeSpan.byteCount))
+      : undefined;
+  return {
+    buffer,
+    byteLength: size,
+    ground: layers[0]!,
+    roads,
+    bridgeOverlay: layers[layers.length - 1]!,
+    labels,
+    meta,
+    ...(treeInstanceBytes === undefined ? {} : { treeInstanceBytes }),
+  };
 }

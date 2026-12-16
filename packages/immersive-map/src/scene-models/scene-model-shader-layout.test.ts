@@ -14,11 +14,14 @@ import {
   MODEL_TILE_DRAW_BYTES,
   MODEL_TILE_VERTEX_STRIDE,
   modelTileVertexLayout,
+  modelTileWindowSeed,
   SCENE_MODEL_DRAW_BYTES,
   SKINNED_SCENE_MODEL_DRAW_BYTES,
   SceneModelSkinnedVertexLayout,
   SceneModelVertexLayout,
 } from "./pipelines/model-pipelines.ts";
+import { writeModelTileDrawRecord } from "./model-tiles/model-tile-render-subsystem.ts";
+import endureBuildingsSource from "../endure/endure-buildings.wgsl?raw";
 import modelTileSource from "./shaders/model-tile.wgsl?raw";
 import sceneModelSource from "./shaders/scene-model.wgsl?raw";
 import skinnedSceneModelSource from "./shaders/scene-model-skinned.wgsl?raw";
@@ -36,7 +39,7 @@ function structFields(source: string, name: string): string[] {
 }
 
 describe("the models' GPU contracts", () => {
-  test("a model tile draw is 96 bytes: the matrix, depth bias, landmark lighting, and groundZ", () => {
+  test("a model tile draw is 112 bytes: matrix, depth bias, lighting, groundZ, u32 modelSeed, padding, and tileOriginAndScale", () => {
     expect(structFields(modelTileSource, "ModelTileDraw")).toEqual([
       "model: mat4x4f",
       "depthBias: f32",
@@ -44,11 +47,49 @@ describe("the models' GPU contracts", () => {
       "landmarkUplight: f32",
       "isLandmark: f32",
       "groundZ: f32",
+      "modelSeed: u32",
       "padding0: f32",
       "padding1: f32",
-      "padding2: f32",
+      "tileOriginAndScale: vec4f",
     ]);
-    expect(64 + 8 * 4).toBe(MODEL_TILE_DRAW_BYTES);
+    expect(64 + 12 * 4).toBe(MODEL_TILE_DRAW_BYTES);
+    expect(MODEL_TILE_DRAW_BYTES).toBe(112);
+
+    // Deterministic FNV-1a 32-bit hash matching Core `model_tile_window_seed` and Swift `ModelTile.metal`.
+    let expected = 2166136261;
+    for (const v of [14, 8191, 5448]) {
+      expected = Math.imul(expected ^ v, 16777619) >>> 0;
+    }
+    const seed = modelTileWindowSeed(14, 8191, 5448);
+    expect(seed).toBe(expected);
+
+    // Verify byte-for-byte packing, especially u32 modelSeed at byte 84 (word 21) and tileOriginAndScale at bytes 96..112.
+    const f32 = new Float32Array(MODEL_TILE_DRAW_BYTES / 4);
+    const u32 = new Uint32Array(f32.buffer);
+    const mat = new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 20, 30, 1]);
+    writeModelTileDrawRecord(f32, u32, 0, mat, 0.002, 0.85, 0.85, 1.0, 12.5, seed, [100.25, -50.5, 4.75, 1234.5]);
+    expect(f32[16]).toBeCloseTo(0.002, 6);
+    expect(f32[17]).toBeCloseTo(0.85, 6);
+    expect(f32[18]).toBeCloseTo(0.85, 6);
+    expect(f32[19]).toBe(1.0);
+    expect(f32[20]).toBe(12.5);
+    expect(u32[21]).toBe(seed);
+    expect(f32[22]).toBe(0);
+    expect(f32[23]).toBe(0);
+    expect(f32[24]).toBe(100.25);
+    expect(f32[25]).toBe(-50.5);
+    expect(f32[26]).toBe(4.75);
+    expect(f32[27]).toBe(1234.5);
+  });
+
+  test("synced model-tile.wgsl carries emissive classes 0..4 vertical window mask and endure-buildings.wgsl carries dark-tag-colour fix", () => {
+    expect(modelTileSource).toContain("fn windowCellHash(");
+    expect(modelTileSource).toContain("if (emissiveClass == 1u)");
+    expect(modelTileSource).toContain("if (abs(worldN.z) < 0.35)");
+    expect(modelTileSource).toContain("else if (emissiveClass >= 2u && emissiveClass <= 4u)");
+    expect(modelTileSource).toContain("else if (emissiveClass > 4u)");
+    expect(endureBuildingsSource).toContain("vec3f(0.0176, 0.0273, 0.0545)");
+    expect(endureBuildingsSource).toContain("clamp(facadeLum / 0.35, 0.4, 1.8)");
   });
 
   test("a scene model draw is a matrix, the ground plane, the base colour and padding", () => {

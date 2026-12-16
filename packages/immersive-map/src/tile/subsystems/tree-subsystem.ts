@@ -28,22 +28,34 @@
 import type { SceneLightSettings, TreeSettings } from "../../configuration/scene-settings.ts";
 import { ImmersiveMapProjection } from "../../geo/immersive-map-projection.ts";
 import type { RenderLayer } from "../../render/core/render-layer.ts";
+import type { SceneModelFrameState } from "../../render/core/scene-model-frame-state.ts";
 import type { FrameContext, RenderSubsystem } from "../../render/frame-engine.ts";
 import type { ImmersiveMapTreePalette } from "../../style/theme.ts";
 import { ExtrusionRise } from "../../utils/extrusion-rise.ts";
 import { TileSourceStencilPriority } from "../drawers/depth-rank.ts";
 import type { FlatResidentTile } from "../drawers/flat-map-surface-drawer.ts";
-import { TreeCrown, treeInstanceRanges } from "../drawers/tree-instance-ranges.ts";
+import { filterTreeInstancesAgainstFootprints, TreeCrown, treeInstanceRanges } from "../drawers/tree-instance-ranges.ts";
 import { type PlaceTile, visibleTileKey, type VisibleTile } from "../placement/place-tile.ts";
 import { type StandingPipelines, TREE_INSTANCE_STRIDE, TREE_TILE_SLOT_BYTES, TreeFrameUniformLayout, writeTreeFrameUniform } from "../pipelines/standing-pipelines.ts";
 import { standingGeometry, type TreeInstances } from "../store/standing-geometry.ts";
+import type { GpuTile } from "../store/tile-gpu.ts";
 import type { TreeModelStore } from "../trees/tree-model-store.ts";
 import { visibleQuarters } from "../visibility/quarter-frustum.ts";
 import { squaresOverlap, standingCeiling, type StandingFrame, type StandingFrameState } from "./standing-frame.ts";
 
+interface CachedFilteredTrees {
+  readonly filtered: boolean;
+  readonly buffer: GPUBuffer | null;
+  readonly count: number;
+  readonly quarterStarts: readonly number[];
+}
+
 interface TreeItem {
   readonly placement: PlaceTile<FlatResidentTile>;
   readonly trees: TreeInstances;
+  /** Filtered GPU vertex buffer when archive model footprints suppress one or more trees in this tile, else `null`. */
+  readonly filteredBuffer: GPUBuffer | null;
+  readonly count: number;
   /** Half-open runs of the tile's trees this frame. */
   readonly ranges: [number, number][];
   readonly riseScale: number;
@@ -61,6 +73,8 @@ export class TreeSubsystem implements RenderSubsystem {
   private tileBuffer: GPUBuffer;
   private tileGroup: GPUBindGroup;
   private readonly frameStaging = new Float32Array(TreeFrameUniformLayout.byteLength / 4);
+  private readonly filteredTrees = new Map<GpuTile, CachedFilteredTrees>();
+  private filteredTreesVersion = -1;
 
   constructor(
     private readonly device: GPUDevice,
@@ -73,8 +87,19 @@ export class TreeSubsystem implements RenderSubsystem {
     private readonly light: () => SceneLightSettings,
     private readonly palette: () => ImmersiveMapTreePalette,
     private readonly state: () => StandingFrameState,
+    private readonly modelState?: SceneModelFrameState,
+    private readonly isTileLive?: (gpu: GpuTile) => boolean,
   ) {
     [this.tileBuffer, this.tileGroup] = this.makeTileBuffer(16);
+  }
+
+  /** Total built-in tree instances scheduled for drawing in the last frame (after archive-model footprint suppression). */
+  get drawnTreeCount(): number {
+    let total = 0;
+    for (const item of this.items) {
+      for (const [start, end] of item.ranges) total += end - start;
+    }
+    return total;
   }
 
   /** Whether a tile's trees are still rising and the frames have to keep coming. */
@@ -98,19 +123,75 @@ export class TreeSubsystem implements RenderSubsystem {
     const share = Math.min(1, 2 ** (zoom - settings.fullDensityZoom));
     this.level = zoom >= settings.nearDetailZoom ? 0 : 1;
     this.items = [];
+    const footprints = this.modelState?.modelFootprints ?? [];
+    const footprintsVersion = this.modelState?.footprintsVersion ?? 0;
+    if (footprintsVersion !== this.filteredTreesVersion) {
+      this.clearFilteredTrees();
+      this.filteredTreesVersion = footprintsVersion;
+    } else if (this.isTileLive !== undefined && this.filteredTrees.size > 0) {
+      for (const [gpu, entry] of this.filteredTrees) {
+        if (!this.isTileLive(gpu)) {
+          entry.buffer?.destroy();
+          this.filteredTrees.delete(gpu);
+        }
+      }
+    }
     const { flatRenderState, projectionView } = this.state();
     const ceiling = standingCeiling(flatRenderState.renderMapSize);
     for (const placement of drawn) {
       const scale = this.rise.heightScale(placement.placeIn, timeSeconds);
       if (scale <= 0) continue;
-      const trees = standingGeometry(placement.resident.gpu).trees!;
-      // Only the quarters in the camera's view (`visibleQuarters`, not in Swift).
+      const gpu = placement.resident.gpu;
+      const trees = standingGeometry(gpu).trees!;
       const tile = placement.resident.tile;
+
+      let count = trees.count;
+      let quarterStarts = trees.quarterStarts;
+      let filteredBuffer: GPUBuffer | null = null;
+      if (footprints.length > 0 && trees.instanceBytes !== undefined) {
+        let cached = this.filteredTrees.get(gpu);
+        if (cached === undefined) {
+          const result = filterTreeInstancesAgainstFootprints(
+            tile.z,
+            tile.x,
+            tile.y,
+            trees.instanceBytes,
+            trees.count,
+            trees.quarterStarts,
+            footprints,
+          );
+          if (result !== null) {
+            let buffer: GPUBuffer | null = null;
+            if (result.count > 0) {
+              buffer = this.device.createBuffer({
+                label: "filtered tile trees",
+                size: Math.max(TREE_INSTANCE_STRIDE, result.bytes.byteLength),
+                usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+                mappedAtCreation: true,
+              });
+              new Uint8Array(buffer.getMappedRange(), 0, result.bytes.byteLength).set(result.bytes);
+              buffer.unmap();
+            }
+            cached = { filtered: true, buffer, count: result.count, quarterStarts: result.quarterStarts };
+          } else {
+            cached = { filtered: false, buffer: null, count: trees.count, quarterStarts: trees.quarterStarts };
+          }
+          this.filteredTrees.set(gpu, cached);
+        }
+        if (cached.filtered) {
+          count = cached.count;
+          quarterStarts = cached.quarterStarts;
+          filteredBuffer = cached.buffer;
+        }
+      }
+      if (count === 0) continue;
+
+      // Only the quarters in the camera's view (`visibleQuarters`, not in Swift).
       const [ox, oy, size] = ImmersiveMapProjection.flatTileOriginAndSize(tile.x, tile.y, tile.z, placement.placeIn.worldWrap, flatRenderState.pan, flatRenderState.renderMapSize);
-      const quarters = visibleQuarters(projectionView, ox, oy, size, ceiling, placement.quarters, trees.quarterStarts.length === 5);
+      const quarters = visibleQuarters(projectionView, ox, oy, size, ceiling, placement.quarters, quarterStarts.length === 5);
       if (quarters === 0) continue;
-      const ranges = treeInstanceRanges(trees.count, trees.quarterStarts, quarters, share);
-      if (ranges.length > 0) this.items.push({ placement, trees, ranges, riseScale: scale });
+      const ranges = treeInstanceRanges(count, quarterStarts, quarters, share);
+      if (ranges.length > 0) this.items.push({ placement, trees, filteredBuffer, count, ranges, riseScale: scale });
     }
   }
 
@@ -158,7 +239,11 @@ export class TreeSubsystem implements RenderSubsystem {
       pass.setIndexBuffer(mesh.buffer, "uint16", level.indexOffset, level.indexCount * 2);
       this.items.forEach((item, slot) => {
         pass.setBindGroup(1, this.tileGroup, [slot * TREE_TILE_SLOT_BYTES]);
-        pass.setVertexBuffer(1, item.placement.resident.gpu.buffer, item.trees.byteOffset, item.trees.count * TREE_INSTANCE_STRIDE);
+        if (item.filteredBuffer !== null) {
+          pass.setVertexBuffer(1, item.filteredBuffer, 0, item.count * TREE_INSTANCE_STRIDE);
+        } else {
+          pass.setVertexBuffer(1, item.placement.resident.gpu.buffer, item.trees.byteOffset, item.trees.count * TREE_INSTANCE_STRIDE);
+        }
         pass.setStencilReference(TileSourceStencilPriority.reference(item.placement.resident.tile.z) | TileSourceStencilPriority.surfaceMaskBit);
         for (const [start, end] of item.ranges) pass.drawIndexed(level.indexCount, end - start, 0, 0, start);
       });
@@ -170,13 +255,23 @@ export class TreeSubsystem implements RenderSubsystem {
     pass.setBindGroup(0, this.frame.bindGroup());
     this.items.forEach((item, slot) => {
       pass.setBindGroup(1, this.tileGroup, [slot * TREE_TILE_SLOT_BYTES]);
-      pass.setVertexBuffer(0, item.placement.resident.gpu.buffer, item.trees.byteOffset, item.trees.count * TREE_INSTANCE_STRIDE);
+      if (item.filteredBuffer !== null) {
+        pass.setVertexBuffer(0, item.filteredBuffer, 0, item.count * TREE_INSTANCE_STRIDE);
+      } else {
+        pass.setVertexBuffer(0, item.placement.resident.gpu.buffer, item.trees.byteOffset, item.trees.count * TREE_INSTANCE_STRIDE);
+      }
       for (const [start, end] of item.ranges) pass.draw(6, end - start, 0, start);
     });
   }
 
   destroy(): void {
+    this.clearFilteredTrees();
     this.tileBuffer.destroy();
+  }
+
+  private clearFilteredTrees(): void {
+    for (const entry of this.filteredTrees.values()) entry.buffer?.destroy();
+    this.filteredTrees.clear();
   }
 
   private makeTileBuffer(slots: number): [GPUBuffer, GPUBindGroup] {

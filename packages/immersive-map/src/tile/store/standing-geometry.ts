@@ -33,6 +33,8 @@ export interface TreeInstances {
   readonly count: number;
   /** Where each quarter's trees start, the last the count: empty for a tile kept whole. */
   readonly quarterStarts: readonly number[];
+  /** CPU copy of the raw 16-byte `TreeInstance` records for dynamic model-footprint suppression. */
+  readonly instanceBytes?: Uint8Array<ArrayBuffer>;
 }
 
 export interface StandingGeometry {
@@ -79,7 +81,11 @@ const cache = new WeakMap<GpuTile, StandingGeometry>();
 export function standingGeometry(gpu: GpuTile): StandingGeometry {
   let geometry = cache.get(gpu);
   if (!geometry) {
-    geometry = readStandingGeometry(gpu.meta);
+    const read = readStandingGeometry(gpu.meta);
+    geometry =
+      read.trees !== undefined && gpu.treeInstanceBytes !== undefined
+        ? { extruded: read.extruded, trees: { ...read.trees, instanceBytes: gpu.treeInstanceBytes } }
+        : read;
     cache.set(gpu, geometry);
   }
   return geometry;

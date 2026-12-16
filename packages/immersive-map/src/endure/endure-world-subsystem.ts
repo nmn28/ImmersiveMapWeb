@@ -11,6 +11,10 @@ import { mat4Multiply, mat4TransformInto, type Mat4 } from "../math/matrix.ts";
 import type { Vec2, Vec3 } from "../math/vec.ts";
 import type { FlatRenderState, ResolvedPresentationState } from "../presentation/resolved-presentation-state.ts";
 import type { RenderLayer, RenderPassAvailability } from "../render/core/render-layer.ts";
+import {
+  type ArchiveModelFootprint,
+  footprintContainsMercatorXYZ,
+} from "../render/core/scene-model-frame-state.ts";
 import type { FrameContext, FrameSetup, RenderSubsystem } from "../render/frame-engine.ts";
 import { decodePngRgba } from "../scene-models/model-wasm.ts";
 import type { ModelTilePickableModel } from "../scene-models/model-tiles/model-tile-mesh.ts";
@@ -28,11 +32,13 @@ import type { GroundReliefFrame } from "../tile/relief/frame/ground-relief-frame
 import type { GpuReliefTexture } from "../tile/relief/frame/ground-relief-gpu.ts";
 import { quartersAll } from "../tile/tile-quarters.ts";
 import type { Tile } from "../tile/tile.ts";
-import type {
-  ImmersiveMapEndureController,
-  StoredDynamicWaterMesh,
-  StoredInstancedAsset,
-  StoredInstancedBatch,
+import {
+  ENDURE_BUILDING_VERTEX_FLOATS,
+  validateProceduralBuildingBuffer,
+  type ImmersiveMapEndureController,
+  type StoredDynamicWaterMesh,
+  type StoredInstancedAsset,
+  type StoredInstancedBatch,
 } from "./endure-controller.ts";
 import {
   EndureKitTileRenderer,
@@ -128,6 +134,11 @@ export interface EndureWorldFrameInput {
   readonly elevation: (lng: number, lat: number) => number | undefined;
   readonly sceneModelsPickData: () => SceneModelSelectionSnapshot | null;
   readonly modelTilesPickData?: () => ModelTilePickSnapshot | null;
+  /**
+   * Drawn archive-model 3D footprints for dynamic suppression of overlapping non-landmark
+   * instanced props/trees (getter evaluated after `ModelTileRenderSubsystem.update()`, or array).
+   */
+  readonly modelFootprints?: readonly ArchiveModelFootprint[] | (() => readonly ArchiveModelFootprint[]) | undefined;
 }
 
 interface GpuBuildingTile {
@@ -626,6 +637,16 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     return this.getGpuStats().totalBytes;
   }
 
+  /**
+   * Total Endure instanced prop/tree instances actively scheduled for drawing in the last frame
+   * (after distance/frustum culling and archive-model footprint suppression).
+   */
+  drawnInstancedPropCount(): number {
+    let total = 0;
+    for (const batch of this.instancedBatches.values()) total += batch.visibleCount;
+    return total;
+  }
+
   /** Screen-space hit-test against visible filtered secondary MVT routes. */
   pickMvtRoutes(screenX: number, screenY: number, radiusPx = 22): EndureMvtRouteHit[] {
     return this.mvtRouteOverlays.pickRoutes(screenX, screenY, radiusPx);
@@ -1029,11 +1050,13 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       | { readonly source: "modelTile"; readonly tileKey: string; readonly model: ModelTilePickableModel; readonly tWorld: number };
     let bestPrimary: PrimaryHitCandidate | null = null;
 
-    // 1a. Instanced props / kits
+    // 1a. Instanced props / kits (skipping any non-landmark prop suppressed by active archive model footprints)
+    const activeFootprints = resolveModelFootprints(frame.modelFootprints);
     const invModel = new Float64Array(16);
     const localOrig = [0, 0, 0, 0];
     const localDir = [0, 0, 0, 0];
     for (const entry of this.visiblePickProps) {
+      if (isInstanceSuppressedByFootprints(entry.instance, activeFootprints)) continue;
       const sphereT = rayIntersectSphere(
         ray.origin[0],
         ray.origin[1],
@@ -1250,11 +1273,15 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       }
       if (bestPrimary.source === "modelTile") {
         const { model } = bestPrimary;
+        const resolvedOsmId =
+          model.primaryOsmId !== undefined && model.primaryOsmId > 0
+            ? model.primaryOsmId
+            : this.lookupSpanOsmIdAtGeo(model.longitude, model.latitude);
         return {
           kind: "building",
           tileKey: bestPrimary.tileKey,
           seed: 0,
-          ...(model.primaryOsmId === undefined ? {} : { osmId: model.primaryOsmId }),
+          ...(resolvedOsmId === undefined ? {} : { osmId: resolvedOsmId }),
           modelId: model.id,
           ...(model.isLandmark ? { landmarkSlug: model.id } : {}),
           lng: model.longitude,
@@ -1267,11 +1294,12 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       const hitY = ray.origin[1] + ray.dir[1] * bestPrimary.tWorld;
       const geo = flatWorldToGeo(hitX, hitY, flatRenderState.pan, flatRenderState.renderMapSize);
       const elev = frame.elevation(geo.lng, geo.lat) ?? 0;
+      const resolvedSpanOsmId = this.resolveBuildingSpanOsmId(bestPrimary.tileKey, bestPrimary.span);
       return {
         kind: "building",
         tileKey: bestPrimary.tileKey,
         seed: bestPrimary.span.seed,
-        ...(bestPrimary.span.osmId === undefined ? {} : { osmId: bestPrimary.span.osmId }),
+        ...(resolvedSpanOsmId === undefined ? {} : { osmId: resolvedSpanOsmId }),
         ...(bestPrimary.span.name === undefined ? {} : { name: bestPrimary.span.name }),
         ...(bestPrimary.span.kind === undefined ? {} : { buildingKind: bestPrimary.span.kind }),
         lng: bestPrimary.span.centerLng ?? geo.lng,
@@ -1663,6 +1691,12 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         destroyBuildingTile(existing);
       }
       const { input } = stored;
+      if (input.vertices.length === 0 && input.opaqueIndices.length === 0 && input.contactIndices.length === 0) {
+        this.buildingTiles.delete(key);
+        changed = true;
+        continue;
+      }
+      validateProceduralBuildingBuffer(input.vertices, input.opaqueIndices, input.contactIndices, key);
       if (input.vertices.length === 0) {
         this.buildingTiles.delete(key);
         changed = true;
@@ -1705,7 +1739,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         lastLifts: null,
         lastLiftMinWorldZ: 0,
         lastLiftMaxWorldZ: 0,
-        aabb: computeVertexAabb(input.vertices, 14),
+        aabb: computeVertexAabb(input.vertices, ENDURE_BUILDING_VERTEX_FLOATS),
         buildingSpans: input.buildingSpans ?? [],
         gpuBytes,
         lastOriginX: 0,
@@ -1939,11 +1973,13 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     }
 
     const { flatRenderState, cameraEye } = frame;
+    const modelFootprints = resolveModelFootprints(frame.modelFootprints);
     for (const [batchKey, stored] of desired) {
       const asset = this.instancedAssets.get(stored.assetId);
       if (asset === undefined || stored.instances.length === 0) {
         const prev = this.instancedBatches.get(batchKey);
         if (prev !== undefined) {
+          if (prev.casterCount > 0) batchTopologyChanged = true;
           prev.visibleCount = 0;
           prev.casterCount = 0;
         }
@@ -1972,6 +2008,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
       for (let i = 0; i < maxCount; i++) {
         const inst = stored.instances[i]!;
+        if (isInstanceSuppressedByFootprints(inst, modelFootprints)) continue;
         const { x, y, unitsPerMeter } = geoToFlatWorld(inst.lng, inst.lat, flatRenderState.pan, flatRenderState.renderMapSize);
         let z: number;
         if (inst.relativeToGround === true || inst.altitudeMeters === undefined) {
@@ -2053,6 +2090,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         this.activeHasShadowCasters = true;
       }
 
+      if (gpuBatch.casterCount !== casterCount) {
+        batchTopologyChanged = true;
+      }
       gpuBatch.visibleCount = visibleCount;
       gpuBatch.casterCount = casterCount;
     }
@@ -2763,12 +2803,103 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     return false;
   }
 
+  private resolveBuildingSpanOsmId(tileKey: string, span: EndureBuildingPickSpan): number | undefined {
+    if (typeof span.osmId === "number" && Number.isFinite(span.osmId) && span.osmId > 0) {
+      return span.osmId;
+    }
+    const cx = (span.minX + span.maxX) * 0.5;
+    const cy = (span.minY + span.maxY) * 0.5;
+    const lookupIn = (spans: readonly EndureBuildingPickSpan[] | undefined): number | undefined => {
+      if (spans === undefined || spans.length === 0) return undefined;
+      if (span.seed > 0) {
+        for (const s of spans) {
+          if (typeof s.osmId === "number" && s.osmId > 0 && Math.abs(s.seed - span.seed) < 0.001) {
+            return s.osmId;
+          }
+        }
+      }
+      for (const s of spans) {
+        if (
+          typeof s.osmId === "number" &&
+          s.osmId > 0 &&
+          s.maxX > s.minX &&
+          s.maxY > s.minY &&
+          cx >= Math.min(s.minX, s.maxX) &&
+          cx <= Math.max(s.minX, s.maxX) &&
+          cy >= Math.min(s.minY, s.maxY) &&
+          cy <= Math.max(s.minY, s.maxY)
+        ) {
+          return s.osmId;
+        }
+      }
+      return undefined;
+    };
+    return (
+      lookupIn(this.buildingTiles.get(tileKey)?.buildingSpans) ??
+      lookupIn(this.controller.kitTiles.tiles.get(tileKey)?.buildingSpans)
+    );
+  }
+
+  private lookupSpanOsmIdAtGeo(lng: number, lat: number): number | undefined {
+    const lookupIn = (tileLat: number, tileLng: number, spans: readonly EndureBuildingPickSpan[]): number | undefined => {
+      if (spans.length === 0) return undefined;
+      const cosLat = Math.max(0.01, Math.cos(tileLat * DEG2RAD));
+      const localX = (lng - tileLng) * 111_320 * cosLat;
+      const localY = (lat - tileLat) * 111_320;
+      for (const s of spans) {
+        if (
+          typeof s.osmId === "number" &&
+          s.osmId > 0 &&
+          s.maxX > s.minX &&
+          s.maxY > s.minY &&
+          localX >= Math.min(s.minX, s.maxX) &&
+          localX <= Math.max(s.minX, s.maxX) &&
+          localY >= Math.min(s.minY, s.maxY) &&
+          localY <= Math.max(s.minY, s.maxY)
+        ) {
+          return s.osmId;
+        }
+      }
+      return undefined;
+    };
+    for (const kt of this.controller.kitTiles.tiles.values()) {
+      const id = lookupIn(kt.tileLat, kt.tileLng, kt.buildingSpans);
+      if (id !== undefined) return id;
+    }
+    for (const bt of this.buildingTiles.values()) {
+      const id = lookupIn(bt.tileLat, bt.tileLng, bt.buildingSpans);
+      if (id !== undefined) return id;
+    }
+    return undefined;
+  }
+
   private hasAnyVisibleKits(): boolean {
     for (const batch of this.instancedBatches.values()) {
       if (batch.visibleCount > 0) return true;
     }
     return false;
   }
+}
+
+function resolveModelFootprints(
+  source: EndureWorldFrameInput["modelFootprints"],
+): readonly ArchiveModelFootprint[] {
+  if (source === undefined) return [];
+  return typeof source === "function" ? source() : source;
+}
+
+function isInstanceSuppressedByFootprints(
+  inst: EndureInstanceInput,
+  footprints: readonly ArchiveModelFootprint[],
+): boolean {
+  if (footprints.length === 0) return false;
+  if (inst.landmark === true || inst.category === "landmark") return false;
+  const [nx, ny] = ImmersiveMapProjection.worldMercator(inst.lat * DEG2RAD, inst.lng * DEG2RAD);
+  const elevM = inst.altitudeMeters ?? 0;
+  for (const fp of footprints) {
+    if (footprintContainsMercatorXYZ(fp, nx, ny, elevM)) return true;
+  }
+  return false;
 }
 
 function weatherSpeciesIndex(species: EndureWeatherSpecies | undefined): number {
