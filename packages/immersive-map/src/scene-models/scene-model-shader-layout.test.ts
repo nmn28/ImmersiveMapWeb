@@ -13,6 +13,7 @@ import { SceneModelSkinnedVertexLayout as AssetSkinnedVertexLayout, SceneModelVe
 import {
   MODEL_TILE_DRAW_BYTES,
   MODEL_TILE_VERTEX_STRIDE,
+  modelTileVertexLayout,
   SCENE_MODEL_DRAW_BYTES,
   SKINNED_SCENE_MODEL_DRAW_BYTES,
   SceneModelSkinnedVertexLayout,
@@ -85,8 +86,25 @@ describe("the models' GPU contracts", () => {
     expect(AssetSkinnedVertexLayout.weightsOffset).toBe(SceneModelSkinnedVertexLayout.weightsOffset);
   });
 
-  test("a model tile vertex is the format's 16 bytes", () => {
+  test("a model tile vertex is the format's 16 bytes, including @location(5) nightLight at offset 14", () => {
     expect(MODEL_TILE_VERTEX_STRIDE).toBe(16);
+    expect(modelTileVertexLayout.arrayStride).toBe(16);
+    expect([...modelTileVertexLayout.attributes]).toEqual([
+      { shaderLocation: 0, offset: 0, format: "unorm16x4" },
+      { shaderLocation: 1, offset: 4, format: "unorm16x4" },
+      { shaderLocation: 2, offset: 10, format: "snorm8x2" },
+      { shaderLocation: 3, offset: 12, format: "snorm8" },
+      { shaderLocation: 4, offset: 13, format: "uint8" },
+      { shaderLocation: 5, offset: 14, format: "unorm8x2" },
+    ]);
+    expect(structFields(modelTileSource, "ModelTileVertexIn")).toEqual([
+      "@location(0) position: vec4f",
+      "@location(1) shortsFromFour: vec4f",
+      "@location(2) normalXY: vec2f",
+      "@location(3) normalZ: f32",
+      "@location(4) layer: u32",
+      "@location(5) nightLight: vec2f",
+    ]);
   });
 
   test("the ground hole bit sits outside every other stencil use", () => {

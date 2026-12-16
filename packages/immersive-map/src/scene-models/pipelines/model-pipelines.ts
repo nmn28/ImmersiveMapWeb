@@ -60,9 +60,10 @@ export const SKINNED_SCENE_MODEL_DRAW_BYTES = 128;
  * 16-bit format, and an attribute's offset a multiple of four bytes for a
  * format of four or more): the position as the first three of four shorts,
  * the texture coordinate as the middle two of the four from byte 4, the
- * normal as two bytes and one, the layer.
+ * normal as two bytes and one, the layer, and two unsigned normalized bytes
+ * at offset 14 for night emissive & floodlight.
  */
-const modelTileVertexLayout: GPUVertexBufferLayout = {
+export const modelTileVertexLayout: GPUVertexBufferLayout = {
   arrayStride: MODEL_TILE_VERTEX_STRIDE,
   attributes: [
     { shaderLocation: 0, offset: 0, format: "unorm16x4" },
@@ -70,6 +71,7 @@ const modelTileVertexLayout: GPUVertexBufferLayout = {
     { shaderLocation: 2, offset: 10, format: "snorm8x2" },
     { shaderLocation: 3, offset: 12, format: "snorm8" },
     { shaderLocation: 4, offset: 13, format: "uint8" },
+    { shaderLocation: 5, offset: 14, format: "unorm8x2" },
   ],
 };
 
