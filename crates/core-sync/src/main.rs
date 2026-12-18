@@ -4,7 +4,8 @@
 //! What the web and the native renderer both read has one copy, in
 //! ImmersiveMapCore: the shaders (crates/map-shaders) and the assets that are
 //! not code (crates/map-assets: the overview archive of the globe, the label
-//! text atlases with their metrics, and the POI sprites with their layout). This
+//! text atlases with their metrics, the POI sprites with their layout, the tree
+//! models and the table of which trees stand where). This
 //! writes them into packages/immersive-map, the shaders into `src` at the
 //! paths the TypeScript imports them by and the assets into `assets` beside
 //! the package's own, and the schema's table into `src/style-file/schema.ts` (its comments into
@@ -28,8 +29,8 @@
 //! replaces or removes only a copy that is still what it wrote. A copy
 //! changed here, or a `.wgsl` it never wrote, stops it before it writes
 //! anything: the change goes to the core, or `--force` discards it. The
-//! package's other assets (the pin's distance field, the tree model) are the
-//! web's own, and the sync leaves them alone.
+//! package's other asset (the pin's distance field) is the web's own, and the
+//! sync leaves it alone.
 //!
 //! `--check` changes nothing: it fails on a copy that is missing, differs
 //! from the core's or has no source there.

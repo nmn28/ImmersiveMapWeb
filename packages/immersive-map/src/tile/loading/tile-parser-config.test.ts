@@ -13,10 +13,9 @@ import { daySettings, nightSettings } from "../../testing/day-settings.ts";
 const archive = "https://tiles.example.com/planet.pmtiles";
 
 describe("tileParseOptionsConfig", () => {
-  test("the day's values: buildings from zoom 14, the deepest zoom 15, trees from the buildings' zoom", () => {
+  test("the day's values: the deepest zoom 15, trees from zoom 14 though the buildings stand from 13", () => {
     const options = tileParseOptionsConfig(daySettings);
-    expect(options.buildingMinimumSourceZoom).toBe(14);
-    expect(options.buildingDeepestSourceZoom).toBe(15);
+    expect(options.deepestSourceZoom).toBe(15);
     expect(options.labelsEnabled).toBe(true);
     expect(options.addTestBorders).toBe(false);
     expect(options.groundReliefEnabled).toBe(false);
@@ -26,7 +25,7 @@ describe("tileParseOptionsConfig", () => {
   });
 
   test("the parse reads the archive's depth", () => {
-    expect(tileParseOptionsConfig(daySettings.tileMaximumZoomLevel(14)).buildingDeepestSourceZoom).toBe(14);
+    expect(tileParseOptionsConfig(daySettings.tileMaximumZoomLevel(14)).deepestSourceZoom).toBe(14);
   });
 
   test("the trees off place none", () => {

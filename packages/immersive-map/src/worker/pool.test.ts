@@ -97,4 +97,18 @@ describe("WorkerTilePipeline", () => {
     await expect(onTheWay).rejects.toThrow("out of memory");
     await expect(workers.download(tile, signal)).rejects.toThrow("out of memory");
   });
+
+  test("the building source goes to every worker, and a tile's loads to one of them", async () => {
+    const workers = pipeline("ready");
+    await workers.ready;
+    const source = { source: { tileURLTemplate: "https://tiles.example.com/{z}/{x}/{y}.mvt" }, base: "https://example.com/", requestHeaders: {}, identity: "b1", diskCacheSizeInBytes: 0 };
+    workers.setBuildingSource(source);
+    expect(FakeWorker.made.map((made) => made.posted.at(-1))).toEqual([{ type: "buildingSource", source }, { type: "buildingSource", source }]);
+    const loads = [workers.loadBuilding(tile), workers.loadBuilding(tile)];
+    const asked = FakeWorker.made.map((made) => made.posted.filter((message) => message.type === "building"));
+    expect(asked.map((messages) => messages.length).sort()).toEqual([0, 2]);
+    const worker = FakeWorker.made[asked[0]!.length === 2 ? 0 : 1]!;
+    for (const message of asked.flat()) worker.dispatchEvent(new MessageEvent("message", { data: { type: "building", id: (message as { id: number }).id, answer: { kind: "missing" } } }));
+    await expect(Promise.all(loads)).resolves.toEqual([{ kind: "missing" }, { kind: "missing" }]);
+  });
 });

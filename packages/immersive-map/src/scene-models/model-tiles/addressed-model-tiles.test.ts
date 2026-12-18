@@ -7,16 +7,17 @@ import { planSettingsApplication } from "../../configuration/settings-applicatio
 import { daySettings } from "../../testing/day-settings.ts";
 import { ArchiveFailure } from "../../tile/loading/archive-client.ts";
 import { TileAddressClient, type ConditionalOutcome } from "../../tile/loading/tile-address-client.ts";
+import { type VersionedTileCache, VersionedTileSource } from "../../tile/loading/versioned/versioned-tile-source.ts";
 import { tileKey, type Tile } from "../../tile/tile.ts";
 import {
-  type AddressedTileCache,
-  addressedTileBytes,
   cacheNamespaceForURL,
   isAddressedTileURLTemplate,
   resolveModelTileSourceConfig,
 } from "./addressed-model-tiles.ts";
+import { modelTileDetailOfZoom } from "./model-tile-detail.ts";
 
 const tile = { x: 9904, y: 5121, z: 14 };
+const hasModelZoom = (zoom: number): boolean => modelTileDetailOfZoom(zoom) !== undefined;
 
 /** A host with a tile of `bytes` and `etag` (none: HTTP 204), and the ETags it was asked with. */
 function makeHost() {
@@ -36,48 +37,59 @@ function makeHost() {
 }
 
 /** A disk cache in memory. */
-function makeCache(): AddressedTileCache & { entries: Map<string, { arena: ArrayBuffer; sourceETag: string | undefined }> } {
-  const entries = new Map<string, { arena: ArrayBuffer; sourceETag: string | undefined }>();
+function makeCache(): VersionedTileCache<null> & { entries: Map<string, { arena: ArrayBuffer; meta: null; sourceETag: string | undefined }> } {
+  const entries = new Map<string, { arena: ArrayBuffer; meta: null; sourceETag: string | undefined }>();
   return {
     entries,
     get: async (t) => entries.get(tileKey(t)),
-    put: async (t, entry) => void entries.set(tileKey(t), { arena: entry.arena, sourceETag: entry.sourceETag }),
+    put: async (t, entry) => void entries.set(tileKey(t), { arena: entry.arena, meta: null, sourceETag: entry.sourceETag }),
     remove: async (t) => void entries.delete(tileKey(t)),
   };
 }
 
-const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+async function fetchModelTile(
+  addresses: { conditionalTileBytes(tile: Tile, etag: string | undefined): Promise<ConditionalOutcome> },
+  cache: VersionedTileCache<null>,
+  t: Tile,
+  existing?: VersionedTileSource<null>,
+): Promise<{ bytes: Uint8Array; fromDisk: boolean } | "zoomMissing" | undefined> {
+  const source = existing ?? new VersionedTileSource<null>({ addresses, hasZoom: hasModelZoom }, cache);
+  const outcome = await source.tile(t);
+  if (outcome.kind === "zoomMissing") return "zoomMissing";
+  if (outcome.kind === "missing") return undefined;
+  if (outcome.kind === "kept") return { bytes: new Uint8Array(outcome.entry.arena), fromDisk: true };
+  await source.keep(t, { arena: outcome.bytes.slice().buffer, meta: null, sourceETag: outcome.sourceETag });
+  return { bytes: outcome.bytes, fromDisk: false };
+}
 
 describe("a model tile by its address", () => {
   test("is asked of its address, kept with its ETag, and not asked again in the session", async () => {
     const host = makeHost();
     host.tile = { bytes: new Uint8Array([1]), etag: '"t1"' };
     const cache = makeCache();
-    const confirmed = new Set<string>();
-    expect(await addressedTileBytes(host, cache, confirmed, tile)).toEqual({ bytes: new Uint8Array([1]), fromDisk: false });
-    await flush();
+    const source = new VersionedTileSource<null>({ addresses: host, hasZoom: hasModelZoom }, cache);
+    expect(await fetchModelTile(host, cache, tile, source)).toEqual({ bytes: new Uint8Array([1]), fromDisk: false });
     expect(cache.entries.get(tileKey(tile))?.sourceETag).toBe('"t1"');
-    expect(await addressedTileBytes(host, cache, confirmed, tile)).toEqual({ bytes: new Uint8Array([1]), fromDisk: true });
+    expect(await fetchModelTile(host, cache, tile, source)).toEqual({ bytes: new Uint8Array([1]), fromDisk: true });
     expect(host.asked).toEqual([undefined]);
   });
 
   test.each([13, 17])("of zoom %i is asked of no one", async (z) => {
     const host = makeHost();
-    expect(await addressedTileBytes(host, makeCache(), new Set(), { x: 0, y: 0, z })).toBe("zoomMissing");
+    expect(await fetchModelTile(host, makeCache(), { x: 0, y: 0, z })).toBe("zoomMissing");
     expect(host.asked).toEqual([]);
   });
 
   test("answered 204 has no models", async () => {
-    expect(await addressedTileBytes(makeHost(), makeCache(), new Set(), tile)).toBeUndefined();
+    expect(await fetchModelTile(makeHost(), makeCache(), tile)).toBeUndefined();
   });
 
   test("kept, is asked in a later session with its ETag, and 304 serves the copy on disk", async () => {
     const host = makeHost();
     host.tile = { bytes: new Uint8Array([1]), etag: '"t1"' };
     const cache = makeCache();
-    await addressedTileBytes(host, cache, new Set(), tile);
-    await flush();
-    expect(await addressedTileBytes(host, cache, new Set(), tile)).toEqual({ bytes: new Uint8Array([1]), fromDisk: true });
+    await fetchModelTile(host, cache, tile);
+    expect(await fetchModelTile(host, cache, tile)).toEqual({ bytes: new Uint8Array([1]), fromDisk: true });
     expect(host.asked).toEqual([undefined, '"t1"']);
   });
 
@@ -85,11 +97,9 @@ describe("a model tile by its address", () => {
     const host = makeHost();
     host.tile = { bytes: new Uint8Array([1]), etag: '"t1"' };
     const cache = makeCache();
-    await addressedTileBytes(host, cache, new Set(), tile);
-    await flush();
+    await fetchModelTile(host, cache, tile);
     host.tile = { bytes: new Uint8Array([2]), etag: '"t2"' };
-    expect(await addressedTileBytes(host, cache, new Set(), tile)).toEqual({ bytes: new Uint8Array([2]), fromDisk: false });
-    await flush();
+    expect(await fetchModelTile(host, cache, tile)).toEqual({ bytes: new Uint8Array([2]), fromDisk: false });
     expect(cache.entries.get(tileKey(tile))?.sourceETag).toBe('"t2"');
   });
 
@@ -97,10 +107,9 @@ describe("a model tile by its address", () => {
     const host = makeHost();
     host.tile = { bytes: new Uint8Array([1]), etag: '"t1"' };
     const cache = makeCache();
-    await addressedTileBytes(host, cache, new Set(), tile);
-    await flush();
+    await fetchModelTile(host, cache, tile);
     host.tile = undefined;
-    expect(await addressedTileBytes(host, cache, new Set(), tile)).toBeUndefined();
+    expect(await fetchModelTile(host, cache, tile)).toBeUndefined();
     expect(cache.entries.size).toBe(0);
   });
 
@@ -108,29 +117,27 @@ describe("a model tile by its address", () => {
     const host = makeHost();
     host.tile = { bytes: new Uint8Array([1]), etag: '"t1"' };
     const cache = makeCache();
-    await addressedTileBytes(host, cache, new Set(), tile);
-    await flush();
+    await fetchModelTile(host, cache, tile);
     host.reachable = false;
-    expect(await addressedTileBytes(host, cache, new Set(), tile)).toEqual({ bytes: new Uint8Array([1]), fromDisk: true });
-    await expect(addressedTileBytes(host, cache, new Set(), { ...tile, x: 9905 })).rejects.toBeInstanceOf(ArchiveFailure);
+    expect(await fetchModelTile(host, cache, tile)).toEqual({ bytes: new Uint8Array([1]), fromDisk: true });
+    await expect(fetchModelTile(host, cache, { ...tile, x: 9905 })).rejects.toBeInstanceOf(ArchiveFailure);
   });
 
   test.each([403, 500])("HTTP %i fails loudly whether uncached or cached (no silent fallback)", async (statusCode) => {
     const host = makeHost();
     host.tile = { bytes: new Uint8Array([1]), etag: '"t1"' };
     const cache = makeCache();
-    await addressedTileBytes(host, cache, new Set(), tile);
-    await flush();
+    await fetchModelTile(host, cache, tile);
 
     const failingHost = {
       async conditionalTileBytes(): Promise<ConditionalOutcome> {
         throw new ArchiveFailure({ kind: "http", statusCode, body: "denied", retryAfter: undefined });
       },
     };
-    await expect(addressedTileBytes(failingHost, cache, new Set(), { ...tile, x: 9905 })).rejects.toMatchObject({
+    await expect(fetchModelTile(failingHost, cache, { ...tile, x: 9905 })).rejects.toMatchObject({
       failure: { kind: "http", statusCode },
     });
-    await expect(addressedTileBytes(failingHost, cache, new Set(), tile)).rejects.toMatchObject({
+    await expect(fetchModelTile(failingHost, cache, tile)).rejects.toMatchObject({
       failure: { kind: "http", statusCode },
     });
   });
@@ -190,10 +197,10 @@ describe("addressed model & landmark tile URL templates (signed CloudFront + ETa
 
   test("end-to-end signed CloudFront 200+ETag -> rotated signature 304 hit -> 204 empty -> 403/500 loud failure", async () => {
     // Namespaced in-memory store mirroring PreparedTileDiskCache keyed by `${namespace}|${tileKey(t)}`.
-    const db = new Map<string, { arena: ArrayBuffer; sourceETag: string | undefined }>();
-    const cacheFor = (namespace: string): AddressedTileCache => ({
+    const db = new Map<string, { arena: ArrayBuffer; meta: null; sourceETag: string | undefined }>();
+    const cacheFor = (namespace: string): VersionedTileCache<null> => ({
       get: async (t) => db.get(`${namespace}|${tileKey(t)}`),
-      put: async (t, entry) => void db.set(`${namespace}|${tileKey(t)}`, { arena: entry.arena, sourceETag: entry.sourceETag }),
+      put: async (t, entry) => void db.set(`${namespace}|${tileKey(t)}`, { arena: entry.arena, meta: null, sourceETag: entry.sourceETag }),
       remove: async (t) => void db.delete(`${namespace}|${tileKey(t)}`),
     });
 
@@ -210,8 +217,7 @@ describe("addressed model & landmark tile URL templates (signed CloudFront + ETa
     // Session 1 with signed URL V1 -> 200 + ETag.
     const cfg1 = resolveModelTileSourceConfig(modelsSignedV1, base);
     const client1 = new TileAddressClient(cfg1.tileAddresses!);
-    const first = await addressedTileBytes(client1, cacheFor(cfg1.cacheNamespace), new Set(), tile);
-    await flush();
+    const first = await fetchModelTile(client1, cacheFor(cfg1.cacheNamespace), tile);
     expect(first).toEqual({ bytes: new Uint8Array([9, 8, 7]), fromDisk: false });
     expect(requests[0]).toEqual({
       url: "https://assets.endure.health/tiles/models/v7/14/9904/5121.tile?Policy=eyJ1&Signature=sig_old~1&Key-Pair-Id=K111",
@@ -223,7 +229,7 @@ describe("addressed model & landmark tile URL templates (signed CloudFront + ETa
     const cfg2 = resolveModelTileSourceConfig(modelsSignedV2, base);
     expect(cfg2.cacheNamespace).toBe(cacheNamespaceForURL(modelsSignedV1, base));
     const client2 = new TileAddressClient(cfg2.tileAddresses!);
-    const second = await addressedTileBytes(client2, cacheFor(cfg2.cacheNamespace), new Set(), tile);
+    const second = await fetchModelTile(client2, cacheFor(cfg2.cacheNamespace), tile);
     expect(second).toEqual({ bytes: new Uint8Array([9, 8, 7]), fromDisk: true });
     expect(requests[1]).toEqual({
       url: "https://assets.endure.health/tiles/models/v7/14/9904/5121.tile?Policy=eyJ2&Signature=sig_new~2&Key-Pair-Id=K222",
@@ -232,17 +238,17 @@ describe("addressed model & landmark tile URL templates (signed CloudFront + ETa
 
     // HTTP 204 -> empty tile (no models), does not throw.
     responder = () => new Response(null, { status: 204 });
-    expect(await addressedTileBytes(client2, cacheFor(cfg2.cacheNamespace), new Set(), { ...tile, x: 9906 })).toBeUndefined();
+    expect(await fetchModelTile(client2, cacheFor(cfg2.cacheNamespace), { ...tile, x: 9906 })).toBeUndefined();
 
     // HTTP 403 (expired signature) -> fails loudly with ArchiveFailure(403).
     responder = () => new Response("AccessDenied", { status: 403 });
-    await expect(addressedTileBytes(client2, cacheFor(cfg2.cacheNamespace), new Set(), { ...tile, x: 9907 })).rejects.toMatchObject({
+    await expect(fetchModelTile(client2, cacheFor(cfg2.cacheNamespace), { ...tile, x: 9907 })).rejects.toMatchObject({
       failure: { kind: "http", statusCode: 403 },
     });
 
     // HTTP 500 -> fails loudly with ArchiveFailure(500).
     responder = () => new Response("Internal Error", { status: 500 });
-    await expect(addressedTileBytes(client2, cacheFor(cfg2.cacheNamespace), new Set(), { ...tile, x: 9908 })).rejects.toMatchObject({
+    await expect(fetchModelTile(client2, cacheFor(cfg2.cacheNamespace), { ...tile, x: 9908 })).rejects.toMatchObject({
       failure: { kind: "http", statusCode: 500 },
     });
 
@@ -250,11 +256,10 @@ describe("addressed model & landmark tile URL templates (signed CloudFront + ETa
     const lmkCfg1 = resolveModelTileSourceConfig(landmarksSignedV1, base);
     const lmkCfg2 = resolveModelTileSourceConfig(landmarksSignedV2, base);
     responder = () => new Response(new Uint8Array([4, 5, 6]), { status: 200, headers: { ETag: '"lmk-1"' } });
-    const lmkFirst = await addressedTileBytes(new TileAddressClient(lmkCfg1.tileAddresses!), cacheFor(lmkCfg1.cacheNamespace), new Set(), tile);
-    await flush();
+    const lmkFirst = await fetchModelTile(new TileAddressClient(lmkCfg1.tileAddresses!), cacheFor(lmkCfg1.cacheNamespace), tile);
     expect(lmkFirst).toEqual({ bytes: new Uint8Array([4, 5, 6]), fromDisk: false });
     responder = (_url, ifNoneMatch) => (ifNoneMatch === '"lmk-1"' ? new Response(null, { status: 304 }) : new Response(null, { status: 500 }));
-    const lmkSecond = await addressedTileBytes(new TileAddressClient(lmkCfg2.tileAddresses!), cacheFor(lmkCfg2.cacheNamespace), new Set(), tile);
+    const lmkSecond = await fetchModelTile(new TileAddressClient(lmkCfg2.tileAddresses!), cacheFor(lmkCfg2.cacheNamespace), tile);
     expect(lmkSecond).toEqual({ bytes: new Uint8Array([4, 5, 6]), fromDisk: true });
     expect(requests[requests.length - 1]).toEqual({
       url: "https://assets.endure.health/tiles/landmarks/v7/14/9904/5121.tile?Policy=eyJ2&Signature=sig_new~2&Key-Pair-Id=K222",

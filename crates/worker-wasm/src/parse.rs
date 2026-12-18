@@ -5,7 +5,7 @@
 //! one call takes a tile's MVT bytes and returns its GPU arena and the
 //! metadata JSON beside it. The names are set with the bundled atlases'
 //! glyphs, or with the system's fonts through the worker's canvas
-//! (`glyph_host`).
+//! (`glyph_host`). Another takes a building tile's bytes.
 
 use std::sync::Arc;
 
@@ -50,6 +50,35 @@ impl ParsedTile {
     #[wasm_bindgen(js_name = takeGlyphTexts)]
     pub fn take_glyph_texts(&mut self) -> Vec<String> {
         std::mem::take(&mut self.glyph_texts)
+    }
+}
+
+/// A parsed building tile handed to JavaScript.
+#[wasm_bindgen]
+pub struct ParsedBuildingTile {
+    arena: Vec<u8>,
+    meta: String,
+    roofs: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl ParsedBuildingTile {
+    /// The arena, copied into a fresh JS buffer the worker transfers.
+    #[wasm_bindgen(js_name = takeArena)]
+    pub fn take_arena(&mut self) -> js_sys::Uint8Array {
+        js_sys::Uint8Array::from(&std::mem::take(&mut self.arena)[..])
+    }
+
+    /// The metadata as JSON (`tile_parse::buildings::packing::BuildingTileMeta`).
+    #[wasm_bindgen(getter)]
+    pub fn meta(&self) -> String {
+        self.meta.clone()
+    }
+
+    /// The roofs, as `tile_parse::buildings::roofs::BuildingRoofs` reads them back.
+    #[wasm_bindgen(js_name = takeRoofs)]
+    pub fn take_roofs(&mut self) -> js_sys::Uint8Array {
+        js_sys::Uint8Array::from(&std::mem::take(&mut self.roofs)[..])
     }
 }
 
@@ -118,5 +147,18 @@ impl TileParser {
         let parsed = self.inner.parse(mvt, z, x, y).map_err(|e| JsError::new(&e))?;
         let glyph_texts = self.system.as_ref().map(|system| system.take_tile_texts()).unwrap_or_default();
         Ok(ParsedTile { arena: parsed.arena, meta: parsed.meta, glyph_texts })
+    }
+
+    /// The version of a prepared building tile: part of the building tiles' disk cache identity.
+    #[wasm_bindgen(getter, js_name = buildingFormatVersion)]
+    pub fn building_format_version(&self) -> u32 {
+        self.inner.building_format_version()
+    }
+
+    /// A building tile's MVT bytes to its arena, its metadata and its roofs, none for a tile with no buildings.
+    #[wasm_bindgen(js_name = parseBuildings)]
+    pub fn parse_buildings(&self, mvt: &[u8], z: i32, x: i32, y: i32) -> Result<Option<ParsedBuildingTile>, JsError> {
+        let parsed = self.inner.parse_buildings(mvt, z, x, y).map_err(|e| JsError::new(&e))?;
+        Ok(parsed.map(|tile| ParsedBuildingTile { arena: tile.arena, meta: tile.meta, roofs: tile.roofs }))
     }
 }

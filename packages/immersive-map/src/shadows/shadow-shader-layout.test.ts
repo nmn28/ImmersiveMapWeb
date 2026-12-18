@@ -16,7 +16,7 @@ import extrudedSource from "../tile/shaders/tile-extruded.wgsl?raw";
 import standingSource from "../tile/shaders/standing-frame.wgsl?raw";
 import treesSource from "../tile/shaders/trees.wgsl?raw";
 import { DRAW_RECORD_BYTES } from "../render/core/draw-parameters.ts";
-import { TREE_TILE_BYTES, TreeFrameUniformLayout } from "../tile/pipelines/standing-pipelines.ts";
+import { TreeFrameUniformLayout, TreeTileUniformLayout } from "../tile/pipelines/standing-pipelines.ts";
 
 /** The members of a WGSL struct, `[name, type]`, in order. */
 function members(source: string, struct: string): [string, string][] {
@@ -109,14 +109,18 @@ describe("the standing records", () => {
     expect(naturalLayout(members(extrudedSource, "BuildingDraw")).size).toBe(DRAW_RECORD_BYTES);
   });
 
-  test("a tree tile fits its dynamic-offset binding", () => {
-    expect(naturalLayout(members(treesSource, "TreeTile")).size).toBe(TREE_TILE_BYTES);
+  test("TreeTile member for member", () => {
+    const tile = naturalLayout(members(treesSource, "TreeTile"));
+    const L = TreeTileUniformLayout;
+    expect(tile.size).toBe(128);
+    expect(tile.size).toBe(L.byteLength);
+    expect(tile.offsets).toMatchObject({ modelMatrix: L.matrix, heightScale: L.heightScale, share: L.share, crownColor: L.crownColor, crownShadeColor: L.crownShadeColor, trunkColor: L.trunkColor });
   });
 
   test("TreeFrame member for member", () => {
     const frame = naturalLayout(members(standingSource, "TreeFrame"));
     const L = TreeFrameUniformLayout;
     expect(frame.size).toBe(L.byteLength);
-    expect(frame.offsets).toEqual({ lightDirection: L.lightDirection, crownColor: L.crownColor, crownShadeColor: L.crownShadeColor, trunkColor: L.trunkColor, crown: L.crown });
+    expect(frame.offsets).toEqual({ lightDirection: L.lightDirection });
   });
 });

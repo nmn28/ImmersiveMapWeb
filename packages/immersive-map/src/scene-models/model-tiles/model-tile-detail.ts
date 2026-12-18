@@ -14,8 +14,8 @@
  * map's own tiles may: the models of zoom 16 lie under map tiles of zoom
  * 15, the deepest a map archive usually holds, and the map asks for them
  * under its deepest tiles all the same. A baker writes a model into
- * each level it has a mesh for, with the same id, the same origin and the
- * same replaced buildings in every one: the map swaps a tile for the tiles
+ * each level it has a mesh for, with the same id and the same origin in
+ * every one: the map swaps a tile for the tiles
  * over the same ground and expects the same models there.
  *
  * An archive need not hold every level. The zoom range in the archive's

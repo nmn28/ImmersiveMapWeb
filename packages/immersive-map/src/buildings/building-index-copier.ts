@@ -9,8 +9,8 @@
  * frame that makes a buffer draws from it.
  */
 
-import copySource from "../shaders/building-index-copy.wgsl?raw";
-import { copyRuns, type WorkingLayout } from "./hidden-building-index-buffers.ts";
+import copySource from "../tile/shaders/building-index-copy.wgsl?raw";
+import type { WorkingLayout } from "./hidden-building-index-buffers.ts";
 
 const workgroupSize = 64;
 const maximumWorkgroupsPerDimension = 65_535;
@@ -44,22 +44,21 @@ export class BuildingIndexCopier {
   }
 
   /** The working buffer of `layout` over `source`, its copy queued for the next `encode`. */
-  make(source: BuildingIndexSource, layout: WorkingLayout): GPUBuffer | undefined {
+  make(source: BuildingIndexSource, layout: WorkingLayout): GPUBuffer {
     const { device } = this;
     const wide = source.indexFormat === "uint32";
     const words = wide ? layout.indexCount : Math.ceil(layout.indexCount / 2);
-    const working = device.createBuffer({ label: "buildings without the replaced", size: Math.max(4, words * 4), usage: GPUBufferUsage.INDEX | GPUBufferUsage.STORAGE });
+    const working = device.createBuffer({ label: "buildings without the modelled", size: Math.max(4, words * 4), usage: GPUBufferUsage.INDEX | GPUBufferUsage.STORAGE });
     // The runs from the arena's start, in indices.
-    const triples = copyRuns(layout);
-    for (let i = 1; i < triples.length; i += 4) triples[i]! += source.firstIndex;
-    const runs = device.createBuffer({ label: "building index runs", size: Math.max(16, triples.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(runs, 0, triples);
+    const copies = Uint32Array.from(layout.runs, (value, i) => (i % 4 === 1 ? value + source.firstIndex : value));
+    const runs = device.createBuffer({ label: "building index runs", size: Math.max(16, copies.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(runs, 0, copies);
     const threads = words;
     const groups = Math.ceil(threads / workgroupSize);
     const columns = Math.min(groups, maximumWorkgroupsPerDimension);
     const rows = Math.ceil(groups / columns);
     const parameters = device.createBuffer({ label: "building index copy", size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(parameters, 0, new Uint32Array([triples.length / 4, layout.indexCount, wide ? 1 : 0, columns * workgroupSize]));
+    device.queue.writeBuffer(parameters, 0, new Uint32Array([copies.length / 4, layout.indexCount, wide ? 1 : 0, columns * workgroupSize]));
     const group = device.createBindGroup({
       label: "building index copy",
       layout: this.layout,

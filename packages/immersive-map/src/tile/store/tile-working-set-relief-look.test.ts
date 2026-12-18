@@ -13,7 +13,7 @@ import { TileWorkingSet, type WorkingSetTile } from "./working-set.ts";
 
 const parent: Tile = { x: 17, y: 11, z: 5 };
 const child: Tile = { x: 34, y: 22, z: 6 };
-const layeredTile = (tile: Tile): WorkingSetTile => ({ tile, groundIsFlattened: false, keepsBuildingsByQuarters: false });
+const layeredTile = (tile: Tile): WorkingSetTile => ({ tile, groundIsFlattened: false, keepsTreesByQuarters: false });
 const shownAsGeometry = new Set([tileKey(parent)]);
 
 describe("TileWorkingSet.drawingOnTheRelief", () => {
@@ -44,7 +44,7 @@ describe("TileWorkingSet.drawingOnTheRelief", () => {
   });
 
   test("a flattened tile draws as planned", () => {
-    const flattened: WorkingSetTile = { tile: parent, groundIsFlattened: true, keepsBuildingsByQuarters: false };
+    const flattened: WorkingSetTile = { tile: parent, groundIsFlattened: true, keepsTreesByQuarters: false };
     const placement = makePlaceTile(flattened, { tile: child, worldWrap: 0 });
     expect(TileWorkingSet.drawingOnTheRelief(placement, new Set())).toBe(placement);
   });

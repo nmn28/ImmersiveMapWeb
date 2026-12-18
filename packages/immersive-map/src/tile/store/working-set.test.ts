@@ -24,7 +24,7 @@ class RecordingLoader {
   }
 }
 
-const resident = (tile: Tile): WorkingSetTile => ({ tile, groundIsFlattened: true, keepsBuildingsByQuarters: false });
+const resident = (tile: Tile): WorkingSetTile => ({ tile, groundIsFlattened: true, keepsTreesByQuarters: false });
 const v = (x: number, y: number, z: number, worldWrap = 0): VisibleTile => ({ tile: { x, y, z }, worldWrap });
 const parent: Tile = { x: 8, y: 8, z: 4 };
 const targets = [v(16, 16, 5), v(17, 16, 5), v(16, 17, 5), v(17, 17, 5)];
@@ -42,7 +42,7 @@ function frame(coverageVersion: number, renderSurfaceMode: "flat" | "spherical" 
 function makeWorkingSet() {
   const store = new TileWorkingSetStore<WorkingSetTile>();
   const loader = new RecordingLoader();
-  return { store, loader, workingSet: new TileWorkingSet({ store, loader }) };
+  return { store, loader, workingSet: new TileWorkingSet({ store, loader, treesMinimumTileZoom: 14 }) };
 }
 
 describe("TileWorkingSet", () => {

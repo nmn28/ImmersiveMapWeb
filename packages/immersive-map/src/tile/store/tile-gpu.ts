@@ -19,7 +19,7 @@ export type GeometryLayerId = { kind: "ground" } | { kind: "road"; structure: Ro
 
 export type ArenaSlot =
   | { kind: "geometryVertices" | "geometryIndices" | "geometryStyles" | "geometryStyleZoomFades" | "geometryLineStyles"; layer: GeometryLayerId }
-  | { kind: "extrudedVertices" | "extrudedIndices" | "extrudedStyles" | "treeInstances" | "roadLabelGlyphVertices" | "surfaceLabelVertices" }
+  | { kind: "treeInstances" | "roadLabelGlyphVertices" | "surfaceLabelVertices" }
   | { kind: "glyphRunVertices" | "poiIconRunVertices" | "routeShieldRunVertices"; run: number };
 
 export interface ArenaTextRunCounts {
@@ -42,7 +42,7 @@ export function arenaSlots(text: ArenaTextRunCounts): ArenaSlot[] {
   for (const layer of geometryLayerIds()) {
     for (const kind of ["geometryVertices", "geometryIndices", "geometryStyles", "geometryStyleZoomFades", "geometryLineStyles"] as const) slots.push({ kind, layer });
   }
-  slots.push({ kind: "extrudedVertices" }, { kind: "extrudedIndices" }, { kind: "extrudedStyles" }, { kind: "treeInstances" });
+  slots.push({ kind: "treeInstances" });
   for (let run = 0; run < text.glyphRunCount; run++) slots.push({ kind: "glyphRunVertices", run });
   for (let run = 0; run < text.poiIconRunCount; run++) slots.push({ kind: "poiIconRunVertices", run });
   for (let run = 0; run < text.routeShieldRunCount; run++) slots.push({ kind: "routeShieldRunVertices", run });
@@ -53,7 +53,6 @@ export function arenaSlots(text: ArenaTextRunCounts): ArenaSlot[] {
 /** Element strides of the non-index slots. */
 export const ArenaStride = {
   tileVertex: 16,
-  extrudedVertex: 12,
   /** `TilePolygonStyle`: the colour's place in the frame's palette, then its flags. */
   polygonStyle: 8,
   zoomFade: 8,
@@ -98,10 +97,6 @@ export interface TileArenaMeta {
   groundStyleRuns: GroundStyleRun[];
   /** Where the edge lines start in each road layer's indices, in the arena's layer order. */
   roadEdgeLineIndexStarts: number[];
-  /** Each building's place in the extruded indices: feature id (as a decimal string, a u64), start, count. */
-  buildingRanges: [string, number, number][];
-  buildingAnchors: [number, number][];
-  buildingQuarterIndexStarts: number[];
   treeQuarterStarts: number[];
   /** The labels' records and run styles; their vertices are the label slots. */
   labels: TileLabelsMeta;
@@ -182,6 +177,8 @@ export interface GpuTile {
   readonly roads: ReadonlyMap<string, GpuGeometryLayer>;
   readonly bridgeOverlay: GpuGeometryLayer;
   readonly labels: GpuTileLabels;
+  /** The trees' bytes of the arena, kept on the CPU for the frames that leave out the ones in buildings (`TreeBuildingClearance`). */
+  readonly treeBytes: Uint8Array;
   readonly meta: TileArenaMeta;
   /**
    * CPU copy of the raw 16-byte `TreeInstance` records from the arena so trees
@@ -315,15 +312,15 @@ export function createGpuTile(device: GPUDevice, stylesLayout: GPUBindGroupLayou
     });
     if (isRoad) roadIndex++;
   }
+  const treeSpan = meta.spans[slots.findIndex((slot) => slot.kind === "treeInstances")]!;
+  const treeBytes = new Uint8Array(arena.slice(treeSpan.byteOffset, treeSpan.byteOffset + treeSpan.byteCount));
   const roads = new Map<string, GpuGeometryLayer>();
   layerIds.forEach((id, i) => {
     if (id.kind === "road") roads.set(roadLayerKey(id.structure, id.role), layers[i]!);
   });
-  const treeSlotIndex = slots.findIndex((slot) => slot.kind === "treeInstances");
-  const treeSpan = treeSlotIndex >= 0 ? meta.spans[treeSlotIndex] : undefined;
   const treeInstanceBytes =
-    treeSpan !== undefined && treeSpan.elementCount > 0 && treeSpan.byteCount === treeSpan.elementCount * ArenaStride.treeInstance
-      ? new Uint8Array(arena.slice(treeSpan.byteOffset, treeSpan.byteOffset + treeSpan.byteCount))
+    treeSpan.elementCount > 0 && treeSpan.byteCount === treeSpan.elementCount * ArenaStride.treeInstance
+      ? treeBytes
       : undefined;
   return {
     buffer,
@@ -332,6 +329,7 @@ export function createGpuTile(device: GPUDevice, stylesLayout: GPUBindGroupLayou
     roads,
     bridgeOverlay: layers[layers.length - 1]!,
     labels,
+    treeBytes,
     meta,
     ...(treeInstanceBytes === undefined ? {} : { treeInstanceBytes }),
   };

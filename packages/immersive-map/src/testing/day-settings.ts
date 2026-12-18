@@ -12,6 +12,8 @@ import { deepFreeze, mergeOptions } from "../configuration/deep.ts";
 import type { Options } from "../configuration/deep.ts";
 import { ImmersiveMapSettings } from "../configuration/immersive-map-settings.ts";
 import type { AtmosphereOptions, GlobeLightOptions, ShadowOptions } from "../configuration/immersive-map-settings.ts";
+import { withBuildingTilesOptions } from "../configuration/building-tiles-settings.ts";
+import type { BuildingTilesSettings } from "../configuration/building-tiles-settings.ts";
 import { withModelArchiveOptions } from "../configuration/model-archive-settings.ts";
 import type { ModelArchiveSettings } from "../configuration/model-archive-settings.ts";
 import type { PresentationSettings } from "../configuration/presentation-settings.ts";
@@ -117,6 +119,11 @@ export function globeLightSettings(options: GlobeLightOptions = {}): GlobeLightS
 /** The day's model archive with the values given. */
 export function modelArchiveSettings(options: Options<ModelArchiveSettings, "depthBias"> = {}): ModelArchiveSettings {
   return withModelArchiveOptions(day.modelArchive, options);
+}
+
+/** The day's building tiles with the values given. */
+export function buildingTilesSettings(options: Options<BuildingTilesSettings> = {}): BuildingTilesSettings {
+  return withBuildingTilesOptions(day.buildingTiles, options);
 }
 
 /** An upright pull over zooms 3 to 6 with a half-life of 0.2 s, with the values given. The day's file has none. */

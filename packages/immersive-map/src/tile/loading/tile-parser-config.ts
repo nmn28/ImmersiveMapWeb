@@ -15,7 +15,7 @@ import { type LabelFallbackPolicy, type LabelGlyphs, resolvedLabelGlyphs, resolv
 import { resolvedGroundFlatteningFromTileZoom, resolvedMaximumZoomLevel } from "../../configuration/tile-settings.ts";
 import type { ProtomapsBasemapTheme } from "../../style/theme.ts";
 import { StableFNV1aHasher } from "../../utils/fnv1a.ts";
-import { BuildingCoveragePlanner } from "../placement/building-coverage-planner.ts";
+import { TreeCoveragePlanner } from "../placement/tree-coverage-planner.ts";
 
 /** The grid a flattened tile keeps to stays in this range (the Swift `groundFlatteningGridRange`). */
 const groundFlatteningGridRange = { lowerBound: 1, upperBound: 256 } as const;
@@ -26,8 +26,8 @@ const clampGrid = (grid: number): number => Math.min(Math.max(grid, groundFlatte
 export interface TileParseOptionsConfig {
   readonly labelsEnabled: boolean;
   readonly addTestBorders: boolean;
-  readonly buildingMinimumSourceZoom: number;
-  readonly buildingDeepestSourceZoom: number | null;
+  /** The deepest zoom there are tiles at, coarser than which a tile keeps its trees by quarters. */
+  readonly deepestSourceZoom: number | null;
   readonly groundFlatteningFromTileZoom: number | null;
   readonly groundFlatteningGrid: number;
   /** By tile zoom, the zoom as a decimal string (a JSON object's key). */
@@ -53,25 +53,22 @@ export interface TileParserConfig {
 
 /**
  * The parse options of the settings (the Swift `TileParseOptions.init(settings:)`):
- * the buildings from the zoom they draw from, the flattening as the tiles
- * resolve it, the trees from the buildings' zoom while they are on.
+ * the flattening as the tiles resolve it, the trees from the zoom they are
+ * planned from while they are on.
  */
 export function tileParseOptionsConfig(settings: ImmersiveMapSettings): TileParseOptionsConfig {
   const tiles = settings.tiles;
-  const buildingMinimumSourceZoom = BuildingCoveragePlanner.minimumDrawZoom(settings);
   const grids: Record<string, number> = {};
   for (const [zoom, grid] of Object.entries(tiles.groundFlattening.gridByTileZoom)) grids[zoom] = clampGrid(grid);
   return {
     labelsEnabled: settings.data.labels.isPrepared,
     addTestBorders: tiles.parsing.addTestBorders,
-    buildingMinimumSourceZoom,
-    buildingDeepestSourceZoom: resolvedMaximumZoomLevel(tiles),
+    deepestSourceZoom: resolvedMaximumZoomLevel(tiles),
     groundFlatteningFromTileZoom: resolvedGroundFlatteningFromTileZoom(tiles),
     groundFlatteningGrid: clampGrid(tiles.groundFlattening.grid),
     groundFlatteningGridByTileZoom: grids,
     groundReliefEnabled: tiles.groundRelief.isEnabled,
-    // The Swift `TreeCoveragePlanner.minimumSourceZoom(settings:)`: the buildings' zoom, nothing with the trees off.
-    treeMinimumSourceZoom: settings.scene.trees.isEnabled ? buildingMinimumSourceZoom : null,
+    treeMinimumSourceZoom: TreeCoveragePlanner.minimumSourceZoom(settings),
     treeMaximumPerTile: Math.max(settings.scene.trees.maximumPerTile, 0),
   };
 }

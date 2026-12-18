@@ -11,6 +11,11 @@ dist
 /packages/immersive-map/assets/atlas_thin.webp
 /packages/immersive-map/assets/poi_sprites.json
 /packages/immersive-map/assets/poi_sprites.webp
+/packages/immersive-map/assets/tree_palm.immtree
+/packages/immersive-map/assets/tree_conifer.immtree
+/packages/immersive-map/assets/tree_umbrella_pine.immtree
+/packages/immersive-map/assets/tree_acacia.immtree
+/packages/immersive-map/assets/tree_zones.imtz
 /packages/immersive-map/src/style-file/schema.ts
 /packages/immersive-map/src/style-file/schema-docs.ts
 /packages/immersive-map/src/style-file/testdata

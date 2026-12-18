@@ -9,9 +9,9 @@
  * worker, the store, the uploader and their subsystem), with the frame's
  * model state both write and the buildings read (`SceneModelFrameState`).
  *
- * The two subsystems are registered before the buildings', so the frame's
- * replaced buildings and the model tiles still on their way are known when
- * the buildings update.
+ * The scene models are registered before the buildings' subsystem, since
+ * they start the frame's model state over, and the model tiles after it,
+ * since a model takes the height of the buildings it comes in over.
  */
 
 import { modelDepthBias } from "../configuration/model-archive-settings.ts";
@@ -26,7 +26,6 @@ import { resolveModelTileSourceConfig } from "../scene-models/model-tiles/addres
 import { ModelTileMesh, ModelTileUploader } from "../scene-models/model-tiles/model-tile-mesh.ts";
 import { type ModelTileFrameInput, ModelTileRenderSubsystem } from "../scene-models/model-tiles/model-tile-render-subsystem.ts";
 import { ModelTileSource } from "../scene-models/model-tiles/model-tile-source.ts";
-import { ModelTileStore } from "../scene-models/model-tiles/model-tile-store.ts";
 import { ModelTileTriangleCuller } from "../scene-models/model-tiles/model-tile-triangle-culler.ts";
 import { ModelPipelines } from "../scene-models/pipelines/model-pipelines.ts";
 import { SceneModelGpuMesh, SceneModelGpuMeshFactory } from "../scene-models/scene-model-gpu-mesh.ts";
@@ -34,8 +33,10 @@ import { SceneModelMeshStore } from "../scene-models/scene-model-mesh-store.ts";
 import { type SceneModelFrameInput, SceneModelRenderSubsystem } from "../scene-models/scene-model-render-subsystem.ts";
 import { SceneModelSelection } from "../scene-models/selection/scene-model-selection.ts";
 import type { SelectionPickData } from "../selection/selectable-map-feature.ts";
+import { VersionedTileStore } from "../tile/loading/versioned/versioned-tile-store.ts";
 import type { StandingPipelines } from "../tile/pipelines/standing-pipelines.ts";
 import type { TilePipelineContext } from "../tile/pipelines/tile-pipeline.ts";
+import { tileKey } from "../tile/tile.ts";
 import type { StandingFrame } from "../tile/subsystems/standing-frame.ts";
 
 export interface ImmersiveMapModelRuntimeOptions {
@@ -76,9 +77,9 @@ export class ImmersiveMapModelRuntime {
   readonly sceneModels: SceneModelRenderSubsystem;
   readonly modelTiles: ModelTileRenderSubsystem;
   /** The archive's tiles, undefined for a map without a model archive. */
-  private modelTileStore: ModelTileStore<ModelTileMesh> | undefined;
+  private modelTileStore: VersionedTileStore<ModelTileMesh> | undefined;
   /** Optional dedicated distant-horizon landmark archive store (`settings.landmarkArchive`). */
-  private horizonStore: ModelTileStore<ModelTileMesh> | undefined;
+  private horizonStore: VersionedTileStore<ModelTileMesh> | undefined;
   readonly selection: SceneModelSelection;
   private readonly tapListeners = new Set<(event: ImmersiveMapSceneModelTapEvent) => void>();
   private readonly meshFactory: SceneModelGpuMeshFactory;
@@ -166,7 +167,7 @@ export class ImmersiveMapModelRuntime {
   }
 
   /** The archive's store and uploader for the settings, none for a map without one (`modelArchive(null)`). */
-  private makeArchive(settings: ImmersiveMapSettings): { store: ModelTileStore<ModelTileMesh> | undefined; uploader: ModelTileUploader | undefined } {
+  private makeArchive(settings: ImmersiveMapSettings): { store: VersionedTileStore<ModelTileMesh> | undefined; uploader: ModelTileUploader | undefined } {
     this.archiveMadeOf = archiveIdentity(settings);
     this.modelTileStore = undefined;
     const archive = settings.data.modelArchive;
@@ -177,7 +178,7 @@ export class ImmersiveMapModelRuntime {
   }
 
   /** The dedicated landmark horizon store and uploader (`settings.landmarkArchive(url, headers)`). */
-  private makeHorizonArchive(settings: ImmersiveMapSettings): { store: ModelTileStore<ModelTileMesh> | undefined; uploader: ModelTileUploader | undefined } {
+  private makeHorizonArchive(settings: ImmersiveMapSettings): { store: VersionedTileStore<ModelTileMesh> | undefined; uploader: ModelTileUploader | undefined } {
     this.horizonMadeOf = landmarkArchiveIdentity(settings);
     this.horizonStore = undefined;
     const landmark = settings.data.landmarkArchive;
@@ -191,7 +192,7 @@ export class ImmersiveMapModelRuntime {
     settings: ImmersiveMapSettings,
     archiveURL: string | null,
     requestHeaders: Readonly<Record<string, string>>,
-  ): { store: ModelTileStore<ModelTileMesh> | undefined; uploader: ModelTileUploader | undefined; destroySource: () => void } {
+  ): { store: VersionedTileStore<ModelTileMesh> | undefined; uploader: ModelTileUploader | undefined; destroySource: () => void } {
     if (archiveURL === null || archiveURL.trim() === "") {
       return { store: undefined, uploader: undefined, destroySource: () => undefined };
     }
@@ -209,21 +210,26 @@ export class ImmersiveMapModelRuntime {
       textureMode: options.gpu.capabilities.textureCompressionASTC ? "astc" : "rgba8",
     });
     const uploader = new ModelTileUploader(device, pipelines.modelTileTextureLayout, pipelines.modelTileSampler, options.requestFrame);
-    const store = new ModelTileStore<ModelTileMesh>({
+    const store = new VersionedTileStore<ModelTileMesh>({
       costLimitBytes: archive.memoryBudgetInBytes,
       invalidate: options.requestFrame,
+      notice: (tile, { kind, reason }) => {
+        if (kind === "unreadable") return `ImmersiveMap: model tile ${tileKey(tile)} cannot be read (${reason}). Its models are not drawn. Check that the model archive was baked for this version of the engine.`;
+        return reason.startsWith("archive unreadable") ? `ImmersiveMap: the model archive could not be read (${reason}). Check that modelArchive points at a PMTiles v3 archive of model tiles.` : undefined;
+      },
       load: async (tile) => {
         const answer = await source.load(tile);
         if (answer.kind !== "tile") return answer;
-        return { kind: "mesh", mesh: await uploader.upload(answer.tile) };
+        return { kind: "contents", contents: await uploader.upload(answer.tile) };
       },
     });
     return { store, uploader, destroySource: () => source.destroy() };
   }
 
-  /** Registers the subsystems: call before the buildings' are registered. */
-  register(engine: FrameEngine): void {
+  /** Registers the subsystems, what stands between them registered by `between`. */
+  register(engine: FrameEngine, between: () => void): void {
     engine.register(this.sceneModels);
+    between();
     engine.register(this.modelTiles);
     engine.registerFlush(() => this.sceneModels.flush());
     engine.registerFlush(() => this.modelTiles.flush());

@@ -402,9 +402,9 @@ export interface GroundReliefSettings {
    * and the ground, its buildings and its labels' ground take the shadow.
    * Within the shadow map's windows only (`ShadowSettings.nearCoverageMeters`,
    * `farCoverageMeters`), fading at their rim, only with the shadows on and
-   * from the zoom the shadows' strength rises from (14 in the day's file, past the
-   * zoom the relief collapses at, so the mountains cast only where that zoom
-   * is set lower, and the hillshade carries them otherwise). The slopes' own
+   * from the zoom the shadows' strength rises from (12.5 in the day's file) until the
+   * relief collapses (`collapseZoom`, 13.7 there), and the hillshade carries
+   * them at every other zoom. The slopes' own
    * shading is the hillshade's (`ImmersiveMapHillshade`). True in the day's file.
    * The shadow map is drawn again when the terrain under it changes, so a
    * camera at rest costs nothing.

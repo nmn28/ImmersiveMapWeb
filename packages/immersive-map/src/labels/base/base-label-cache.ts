@@ -94,8 +94,8 @@ export class BaseLabelCache {
   /** Each label's tile record (its place in `records`, the frame's tile slot). */
   tileSlots = new Int32Array(0);
   uv = new Float32Array(0);
-  roofHeight = new Float32Array(0);
-  liftsToRoof = new Uint8Array(0);
+  /** The building each label stands on the roof of, 0 for one on the ground. */
+  buildingFeatureIds = new BigUint64Array(0);
   /** Each label's collision box half size in layout points, two per label. */
   halfSizes = new Float32Array(0);
   ranks: BaseLabelRanks = makeBaseLabelRanks(0);
@@ -203,8 +203,7 @@ export class BaseLabelCache {
     this.tiles = new Int32Array(count * 3);
     this.tileSlots = new Int32Array(count);
     this.uv = new Float32Array(count * 2);
-    this.roofHeight = new Float32Array(count);
-    this.liftsToRoof = new Uint8Array(count);
+    this.buildingFeatureIds = new BigUint64Array(count);
     this.halfSizes = new Float32Array(count * 2);
     this.ranks = makeBaseLabelRanks(count);
     this.rankOrder = new Int32Array(count);
@@ -223,8 +222,7 @@ export class BaseLabelCache {
       const s = record.start;
       const tile = record.ownerKey.tile;
       this.uv.set(labels.uv.subarray(0, count * 2), s * 2);
-      this.roofHeight.set(labels.roofHeight.subarray(0, count), s);
-      this.liftsToRoof.set(labels.liftsToRoof.subarray(0, count), s);
+      this.buildingFeatureIds.set(labels.buildingFeatureIds.subarray(0, count), s);
       this.ranks.priority.set(labels.ranks.priority.subarray(0, count), s);
       this.ranks.sortPriority.set(labels.ranks.sortPriority.subarray(0, count), s);
       this.ranks.keyHi.set(labels.ranks.keyHi.subarray(0, count), s);

@@ -66,6 +66,17 @@ describe("ExtrusionRise", () => {
     expect(rise.heightScale([7, 2], 1.2)).toBe(0);
   });
 
+  test("a part coming in where another layer stands takes its height", () => {
+    const rise = makeRise();
+    rise.advance([], 0, 0.6);
+    rise.advance([1, 2, 3], 1, 0.6, undefined, (key) => (key === 1 ? -Infinity : key === 2 ? 0.7 : undefined));
+    expect(rise.heightScale(1, 1)).toBe(1);
+    expect(rise.startTime(2)).toBe(0.7);
+    expect(rise.progress(2, 1)).toBeCloseTo(0.5, 6);
+    expect(rise.heightScale(3, 1), "open ground").toBe(0);
+    expect(rise.startTime(4)).toBeUndefined();
+  });
+
   test("a reset forgets every part, and the next frame stands at once", () => {
     const rise = makeRise();
     rise.advance([1], 0, 0.6);

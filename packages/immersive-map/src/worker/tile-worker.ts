@@ -11,15 +11,20 @@
  * Wasm parser and saves the result. A download keeps its bytes here under a
  * handle until the CPU stage of the same tile takes them, so the bytes never
  * cross to the main thread. Prepared tiles go back as transferred buffers.
- * The relief's terrain tiles are fetched and decoded here too (in Wasm), their heights sent back as transferred half floats.
+ * The relief's terrain tiles are fetched and decoded here too (in Wasm),
+ * their heights sent back as transferred half floats, and the building tiles
+ * are loaded and parsed here (`BuildingTileLoader`).
  */
 
 import init, { Archive, decodeTerrainTile, glyphDistanceField, LocateKind, TileParser as TileParser_ } from "../wasm/worker_wasm/worker_wasm.js";
+import { buildingTileDatabaseName, BuildingTileLoader, buildingTileNamespace, type BuildingTileWorkerSource, type KeptBuildingTileMeta } from "../buildings/building-tile-loader.ts";
+import { buildingTileZooms } from "../buildings/building-tile-zooms.ts";
 import type { SystemGlyph } from "../labels/glyphs/system-glyph.ts";
 import { type ArchiveDirectoryReader, ArchiveFailure, type ArchiveModule, type ArchiveRange, PMTilesArchiveClient } from "../tile/loading/archive-client.ts";
 import { TileArchiveVersion } from "../tile/loading/archive-version.ts";
 import { openPreparedTileDatabase, PreparedTileDiskCache } from "../tile/loading/prepared-tile-cache.ts";
 import { TileAddressClient } from "../tile/loading/tile-address-client.ts";
+import { VersionedTileSource } from "../tile/loading/versioned/versioned-tile-source.ts";
 import { TileDownloader } from "../tile/loading/tile-downloader.ts";
 import { OverviewTileSource } from "../tile/overview/overview-tile-source.ts";
 import { fetchTerrainTile, type TerrainDecode } from "../tile/relief/store/terrain-fetch.ts";
@@ -65,6 +70,9 @@ interface State {
   cache: PreparedTileDiskCache<unknown> | undefined;
   version: TileArchiveVersion | undefined;
   parser: TileParser;
+  /** The same Wasm parser, what the buildings are parsed by. */
+  buildingParser: TileParser_;
+  module: ArchiveModule;
   /** The canvas the system's glyphs are measured and drawn with, none with the baked atlases. */
   glyphCanvas: SystemGlyphCanvas | undefined;
 }
@@ -74,7 +82,7 @@ interface Started {
   downloader: TileDownloader;
   overview: OverviewTileSource | undefined;
   remote: boolean;
-  tileId: ArchiveModule["tileId"];
+  module: ArchiveModule;
 }
 
 /** The worker's state, settled by its `init`: the stages that arrive before it wait here. */
@@ -126,12 +134,12 @@ async function start(archives: WorkerArchives): Promise<Started> {
     ? new OverviewTileSource(module, overviewSource, typeof overviewSource === "string" ? sharedDirectories("overview") : undefined)
     : undefined;
   overview?.warm();
-  return { downloader: new TileDownloader(tiles), overview, remote: typeof source === "string", tileId: module.tileId };
+  return { downloader: new TileDownloader(tiles), overview, remote: typeof source === "string", module };
 }
 
 async function initialize(setup: WorkerSetup): Promise<State> {
   if (started === undefined) throw new Error("the tile worker was not started");
-  const { downloader, overview, remote, tileId } = await started;
+  const { downloader, overview, remote, module } = await started;
   // The parser's configuration is JSON (the Swift `TileParseOptions`, the theme, the label language and glyphs).
   const config = typeof setup.parse === "string" ? setup.parse : JSON.stringify(setup.parse ?? {});
   const glyphCanvas = setup.glyphs === "system" ? new SystemGlyphCanvas() : undefined;
@@ -149,11 +157,11 @@ async function initialize(setup: WorkerSetup): Promise<State> {
     available = [...(await c.availableTiles()).entries()];
     // A local archive and tiles by address are not checked: they have no ETag.
     if (remote) {
-      version = new TileArchiveVersion(await c.rememberedArchiveETag(sourceRevision), tileId, (etag) => void c.rememberArchiveETag(sourceRevision, etag));
+      version = new TileArchiveVersion(await c.rememberedArchiveETag(sourceRevision), module.tileId, (etag) => void c.rememberArchiveETag(sourceRevision, etag));
     }
   }
   post({ type: "ready", available });
-  return { downloader, overview, cache, version, parser: new ArenaParser(parser, glyphCanvas !== undefined), glyphCanvas };
+  return { downloader, overview, cache, version, parser: new ArenaParser(parser, glyphCanvas !== undefined), buildingParser: parser, module, glyphCanvas };
 }
 
 /** Asks the archive for its ETag once a session: a map whose tiles are all on disk downloads nothing. */
@@ -271,6 +279,37 @@ async function terrain(id: number, message: Extract<ToWorker, { type: "terrain" 
   post({ type: "terrain", id, result }, result.kind === "heights" ? [result.halves.buffer] : []);
 }
 
+/** The loader of the building tiles' current source, `undefined` for a map without one. */
+let buildings: Promise<BuildingTileLoader | undefined> = Promise.resolve(undefined);
+
+async function openBuildings({ source, base, requestHeaders, identity, diskCacheSizeInBytes }: BuildingTileWorkerSource): Promise<BuildingTileLoader> {
+  const { buildingParser: parser, module } = await state;
+  const formatVersion = parser.buildingFormatVersion;
+  let cache: PreparedTileDiskCache<KeptBuildingTileMeta> | undefined;
+  if (diskCacheSizeInBytes > 0) {
+    // The cache is an optimisation: without it every tile comes from the source.
+    const db = await openPreparedTileDatabase(buildingTileDatabaseName).catch(() => undefined);
+    // No time to live: an entry goes by the quota, or when its source has another tile.
+    if (db !== undefined) cache = new PreparedTileDiskCache(db, buildingTileNamespace(identity, formatVersion, parser.styleRevision), { byteQuota: diskCacheSizeInBytes, timeToLive: Infinity });
+  }
+  const { coarsest, deepest } = buildingTileZooms;
+  const origin =
+    "archiveURL" in source
+      ? { archive: new PMTilesArchiveClient(module, source.archiveURL, requestHeaders) }
+      : {
+          addresses: new TileAddressClient({ template: source.tileURLTemplate, base, maximumZoom: deepest }, requestHeaders),
+          hasZoom: (zoom: number) => zoom >= coarsest && zoom <= deepest,
+        };
+  return new BuildingTileLoader(new VersionedTileSource(origin, cache), parser, formatVersion);
+}
+
+async function building(id: number, tile: Tile): Promise<void> {
+  // The source as it was when the tile was asked for.
+  const loader = await buildings;
+  const answer = loader === undefined ? ({ kind: "missing" } as const) : await loader.load(tile);
+  post({ type: "building", id, answer }, answer.kind === "tile" ? [answer.tile.arena, answer.tile.roofs.buffer] : []);
+}
+
 /** The pictures of glyphs the main thread's atlas lacks, sent back as transferred buffers. */
 async function drawGlyphs(id: number, glyphs: SystemGlyph[]): Promise<void> {
   const s = await state;
@@ -322,6 +361,16 @@ self.onmessage = (event: MessageEvent<ToWorker>) => {
       break;
     case "terrain":
       run(message.id, (signal) => terrain(message.id, message, signal));
+      break;
+    case "buildingSource": {
+      const { source } = message;
+      buildings = source === undefined ? Promise.resolve(undefined) : openBuildings(source);
+      // A worker that did not start answers each load with why.
+      buildings.catch(() => undefined);
+      break;
+    }
+    case "building":
+      run(message.id, () => building(message.id, message.tile));
       break;
     case "glyphs":
       run(message.id, () => drawGlyphs(message.id, message.glyphs));

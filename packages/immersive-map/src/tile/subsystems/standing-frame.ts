@@ -2,26 +2,34 @@
 // SPDX-License-Identifier: MIT
 
 /**
- * What the buildings and the trees read of a frame: the placements they
- * stand on (the building coverage, `BuildingCoveragePlanner`), the flat
- * map's state and the clock their rise runs by, and their frame group
- * (tile/shaders/standing-frame.wgsl): the camera, the buildings' fog, the
- * shadows, the ground's fog and the trees' frame. The group is built again
- * when a shadow texture is made again (`ShadowGpuResources.generation`).
+ * What the buildings and the trees read of a frame: the ground they stand
+ * on and the tiles in view, the flat map's state and the clock their rise
+ * runs by, and their frame group (tile/shaders/standing-frame.wgsl): the
+ * camera, the buildings' fog, the shadows and the trees' frame. The group is
+ * built again when a shadow texture is made again
+ * (`ShadowGpuResources.generation`).
  */
 
 import type { GroundReliefFrame } from "../relief/frame/ground-relief-frame.ts";
 import type { ViewMode } from "../../camera/view-mode.ts";
 import type { Mat4 } from "../../math/matrix.ts";
+import type { Vec2 } from "../../math/vec.ts";
 import type { FlatRenderState } from "../../presentation/resolved-presentation-state.ts";
 import type { ShadowFrameRuntime } from "../../shadows/shadow-frame-runtime.ts";
 import type { FlatResidentTile } from "../drawers/flat-map-surface-drawer.ts";
-import type { PlaceTile } from "../placement/place-tile.ts";
+import type { PlaceTile, VisibleTile } from "../placement/place-tile.ts";
+import { tilesShareGround } from "../tile.ts";
 import { TreeFrameUniformLayout, type StandingPipelines } from "../pipelines/standing-pipelines.ts";
 
 export interface StandingFrameState {
-  /** The building coverage's placements (`TilePlacementState.buildingPlaceTilesContext`). */
-  readonly placements: readonly PlaceTile<FlatResidentTile>[];
+  /** The frame's targets, what the building tiles are asked for by (`VisibleContentState.visibleTiles`). */
+  readonly visibleTiles: readonly VisibleTile[];
+  /** The camera's centre, normalized world Mercator: the nearest building tiles load first. */
+  readonly centerWorldMercator: Vec2;
+  /** The ground's placements (`TilePlacementState.placeTilesContext`): the terrain the buildings are lifted by is theirs. */
+  readonly groundPlacements: readonly PlaceTile<FlatResidentTile>[];
+  /** The tree coverage's placements (`TilePlacementState.treePlaceTilesContext`). */
+  readonly treePlacements: readonly PlaceTile<FlatResidentTile>[];
   readonly renderSurfaceMode: ViewMode;
   readonly flatRenderState: FlatRenderState;
   /** The frame's clock in seconds, the rise's time. */
@@ -52,7 +60,6 @@ export class StandingFrame {
     private readonly pipelines: StandingPipelines,
     /** The frame's camera uniform (`Camera` of standing-frame.wgsl). */
     readonly cameraBuffer: GPUBuffer,
-    private readonly groundFogBuffer: GPUBuffer,
     readonly shadows: ShadowFrameRuntime,
     /** The frame's palette (`TilePaletteFrame.buffer`). */
     private readonly paletteBuffer: GPUBuffer,
@@ -78,8 +85,7 @@ export class StandingFrame {
             { binding: 2, resource: { buffer: resources.shadowUniformBuffer } },
             { binding: 3, resource: resources.shadowMapView },
             { binding: 4, resource: resources.comparisonSampler },
-            { binding: 5, resource: { buffer: this.groundFogBuffer } },
-            { binding: 6, resource: { buffer: this.treeFrameBuffer } },
+            { binding: 5, resource: { buffer: this.treeFrameBuffer } },
             { binding: 7, resource: { buffer: this.paletteBuffer } },
           ],
         }),
@@ -95,9 +101,6 @@ export class StandingFrame {
 }
 
 /** Whether two squares share ground: one holds the other, in the same world copy (the rise's hand-over). */
-export function squaresOverlap(a: PlaceTile<FlatResidentTile>["placeIn"], b: PlaceTile<FlatResidentTile>["placeIn"]): boolean {
-  if (a.worldWrap !== b.worldWrap) return false;
-  const [coarse, fine] = a.tile.z <= b.tile.z ? [a.tile, b.tile] : [b.tile, a.tile];
-  const shift = fine.z - coarse.z;
-  return fine.x >> shift === coarse.x && fine.y >> shift === coarse.y;
+export function squaresOverlap(a: VisibleTile, b: VisibleTile): boolean {
+  return a.worldWrap === b.worldWrap && tilesShareGround(a.tile, b.tile);
 }

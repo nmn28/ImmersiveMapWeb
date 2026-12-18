@@ -85,8 +85,8 @@ test("the model tiles and the app's glTF models draw on the flat map, and a tap 
   expect(frame.pendingSceneModelMeshes).toBe(0);
   expect(frame.renderedTiles).toBeGreaterThan(0);
   expect(frame.draws).toBeGreaterThan(0);
-  // The Kremlin's model tile stands in for its buildings: the frame names them.
-  expect(await page.evaluate(() => (window as any).map.renderer.models.state.replacedBuildings.isEmpty)).toBe(false);
+  // The Kremlin's model tile stands in for its buildings: the frame names the models drawn.
+  expect(await page.evaluate(() => (window as any).map.renderer.models.state.drawnModelIDs.size)).toBeGreaterThan(0);
   // The tower stands at the point the camera looks at: the centre of the canvas.
   const box = (await page.locator("#map canvas").boundingBox())!;
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);

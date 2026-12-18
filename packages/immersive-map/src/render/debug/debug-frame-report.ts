@@ -47,6 +47,8 @@ export interface DebugFramePendingCounts {
   readonly layerMeshes: number;
   /** The 3D models still on their way (`models.pendingCount`). */
   readonly sceneModelMeshes: number;
+  /** The building tiles on their way. */
+  readonly buildingTiles: number;
 }
 
 /**

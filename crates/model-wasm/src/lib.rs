@@ -52,8 +52,7 @@ pub fn decode_model_tile(bytes: Vec<u8>, z: u32, x: u32, y: u32, texture_mode: u
 #[wasm_bindgen]
 impl DecodedModelTile {
     /// The tile's description as JSON: its counts, bounds, position matrix,
-    /// models, the replaced buildings as map tile feature ids by zoom, and
-    /// the texture's format and level layout for `queue.writeTexture`.
+    /// models, and the texture's format and level layout for `queue.writeTexture`.
     #[wasm_bindgen(getter)]
     pub fn meta(&self) -> String {
         self.meta.clone()

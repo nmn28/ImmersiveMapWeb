@@ -191,7 +191,7 @@ async function settle(session: OffscreenExportSession, configuration: ImmersiveM
     const report = renderOrThrow(session);
     // The meshes load in a worker and raise no activity: without them here a
     // still would come back without the models it was asked to draw.
-    const hasPendingWork = report.requestedTiles > 0 || report.pendingTerrainTiles > 0 || report.pendingLayerMeshes > 0 || report.pendingSceneModelMeshes > 0;
+    const hasPendingWork = report.requestedTiles > 0 || report.pendingTerrainTiles > 0 || report.pendingLayerMeshes > 0 || report.pendingSceneModelMeshes > 0 || report.pendingBuildingTiles > 0;
     const isSettled = !hasPendingWork && !report.labelFadeActive && !report.pinAnimationActive && !report.extrusionRiseActive && !report.animatedZoomActive;
     if (isSettled) return;
     if (passes >= ImmersiveMapStillRecorder.minimumSettlePasses && performance.now() >= deadline) return;

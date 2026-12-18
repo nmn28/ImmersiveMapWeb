@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 /**
- * The tree model the woods and the parks stand (`assets/tree_broadleaf.immtree`),
- * in the form the GPU reads it, so the file is loaded into one buffer as it
+ * A tree model the woods and the parks stand (`assets/tree_*.immtree`, one
+ * a kind), in the form the GPU reads it, so the file is loaded into one buffer as it
  * is and drawn from there. A port of the Swift `TreeModelContents`, whose
  * comment is the format's reference and is repeated here.
  *

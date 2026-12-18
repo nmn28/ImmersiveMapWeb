@@ -5,6 +5,7 @@
 
 export * from "./attribution-settings.ts";
 export * from "./attribution.ts";
+export * from "./building-tiles-settings.ts";
 export * from "./byte-count.ts";
 export * from "./camera-settings.ts";
 export * from "./color.ts";

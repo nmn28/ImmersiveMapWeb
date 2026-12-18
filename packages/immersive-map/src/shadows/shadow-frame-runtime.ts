@@ -36,7 +36,7 @@ export type ShadowCasterPlacement = ShadowCasterKeyPlacement;
 
 /** What the gate and the reuse read of the casters a frame draws. */
 export interface ShadowCasterFrame {
-  /** The building placements drawn this frame (`BuildingExtrusionSubsystem.drawnPlacements`). */
+  /** The building placements standing this frame (`BuildingExtrusionSubsystem.casters`). */
   readonly buildingPlacements: readonly ShadowCasterPlacement[];
   /**
    * What else moves the buildings' shadows (`BuildingExtrusionSubsystem.shadowRiseSignature`,

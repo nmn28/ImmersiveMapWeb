@@ -17,7 +17,7 @@ function diagnostics(frameIndex: number, frameDeltaSeconds: number | undefined, 
     gpuMilliseconds: undefined,
     drawCount: 120,
     tiles: { visible: 16, ready: 25, requested: 0, rendered: 16 },
-    pending: { terrainTiles: 2, layerMeshes: 0, sceneModelMeshes: 1 },
+    pending: { terrainTiles: 2, layerMeshes: 0, sceneModelMeshes: 1, buildingTiles: 3 },
     ...extra,
   };
 }
@@ -94,6 +94,7 @@ describe("DebugOverlayText", () => {
       "terrain:2",
       "layers:0",
       "models:1",
+      "buildings:3",
       "",
       "[Labels]",
       "base:181",

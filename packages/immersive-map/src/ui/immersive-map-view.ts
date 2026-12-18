@@ -72,6 +72,8 @@ export interface FrameEvent {
   readonly pendingLayerMeshes: number;
   /** The 3D models still on their way: the app's scene model meshes and the model archive's tiles (a capture waits for both). */
   readonly pendingSceneModelMeshes: number;
+  /** The building tiles the frame wants that are still on their way. */
+  readonly pendingBuildingTiles: number;
   /** The layers of the app's data the frame drew. */
   readonly drawnAppLayers: number;
   /** The tiles of the tile grid the frame drew, 0 without a grid. */
@@ -79,8 +81,8 @@ export interface FrameEvent {
   /** The globe-to-plane transition the frame was drawn at, 0 the globe and 1 the plane. */
   readonly transition: number;
   /**
-   * Whether anything the frame wants is still on its way: map tiles, terrain
-   * or layer meshes (the Swift `ImmersiveMapRenderedFrame.hasPendingWork`, a
+   * Whether anything the frame wants is still on its way: map tiles, terrain,
+   * layer meshes, models or building tiles (the Swift `ImmersiveMapRenderedFrame.hasPendingWork`, a
    * still capture's settle condition without its animations). Zero visible
    * tiles before the first request also reads as nothing pending, so check
    * `visibleTiles` too.
@@ -99,6 +101,7 @@ export interface FrameEventInputs {
   readonly pendingTerrainTiles?: number;
   readonly pendingLayerMeshes?: number;
   readonly pendingSceneModelMeshes?: number;
+  readonly pendingBuildingTiles?: number;
   readonly drawnAppLayers?: number;
   readonly drawnTileGridTiles?: number;
 }
@@ -116,9 +119,10 @@ export function makeFrameEvent(inputs: FrameEventInputs): FrameEvent {
     pendingTerrainTiles: inputs.pendingTerrainTiles ?? 0,
     pendingLayerMeshes: inputs.pendingLayerMeshes ?? 0,
     pendingSceneModelMeshes: inputs.pendingSceneModelMeshes ?? 0,
+    pendingBuildingTiles: inputs.pendingBuildingTiles ?? 0,
     drawnAppLayers: inputs.drawnAppLayers ?? 0,
     drawnTileGridTiles: inputs.drawnTileGridTiles ?? 0,
     transition: inputs.transition,
-    hasPendingWork: inputs.placement.requestedTilesCount > 0 || (inputs.pendingTerrainTiles ?? 0) > 0 || (inputs.pendingLayerMeshes ?? 0) > 0 || (inputs.pendingSceneModelMeshes ?? 0) > 0,
+    hasPendingWork: inputs.placement.requestedTilesCount > 0 || (inputs.pendingTerrainTiles ?? 0) > 0 || (inputs.pendingLayerMeshes ?? 0) > 0 || (inputs.pendingSceneModelMeshes ?? 0) > 0 || (inputs.pendingBuildingTiles ?? 0) > 0,
   };
 }

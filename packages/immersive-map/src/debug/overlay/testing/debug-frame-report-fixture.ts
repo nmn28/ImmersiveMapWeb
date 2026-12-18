@@ -63,7 +63,7 @@ export function makeDebugFrameReport(
     terrainFollowReport: undefined,
     timings: { frameDeltaSeconds: 0.0167, cpuMilliseconds: 2.5, gpuMilliseconds: undefined, drawCount: 40 },
     tiles: { visible: placements.length, ready: placements.length, requested: 0, rendered: placements.length },
-    pending: { terrainTiles: 0, layerMeshes: 0, sceneModelMeshes: 0 },
+    pending: { terrainTiles: 0, layerMeshes: 0, sceneModelMeshes: 0, buildingTiles: 0 },
     ...overrides,
   };
 }

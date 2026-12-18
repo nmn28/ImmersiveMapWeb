@@ -19,6 +19,8 @@ import { deepEqual, deepFreeze, mergeOptions } from "./deep.ts";
 import type { DeepMutable, Options } from "./deep.ts";
 import { LabelLanguage } from "./label-settings.ts";
 import type { LabelSettings } from "./label-settings.ts";
+import { withBuildingTilesOptions, withBuildingTileSource } from "./building-tiles-settings.ts";
+import type { BuildingTilesSettings, ImmersiveMapBuildingTileSource } from "./building-tiles-settings.ts";
 import { clampedModelDepthBias, withModelArchiveOptions } from "./model-archive-settings.ts";
 import type { ModelArchiveSettings } from "./model-archive-settings.ts";
 import type { PinSettings } from "./pin-settings.ts";
@@ -90,6 +92,11 @@ export interface ImmersiveMapSettingsData {
    * See `TileGridSettings`.
    */
   readonly tileGrid: TileGridSettings;
+  /**
+   * The tiles the map's buildings come from at zoom 13 and deeper, and how
+   * they load. See `BuildingTilesSettings`.
+   */
+  readonly buildingTiles: BuildingTilesSettings;
 }
 
 /** The options of the ground relief's modifier (`ImmersiveMapSettings.groundRelief`). */
@@ -170,15 +177,15 @@ export type ImmersiveMapSettingsSource = ImmersiveMapSettings | Uint8Array | Arr
  * sent to the workers as it is, `JSON.stringify(settings)` writes it, and
  * `ImmersiveMapSettings.from(data)` takes it back. The groups are read on
  * the data, and through getters of the same names on the settings, but for
- * the four whose names are modifiers too (`mapStyle`, `labels`, `viewReuse`,
- * `modelArchive`), which are read on `settings.data` alone.
+ * the five whose names are modifiers too (`mapStyle`, `labels`, `viewReuse`,
+ * `modelArchive`, `buildingTiles`), which are read on `settings.data` alone.
  */
 export class ImmersiveMapSettings {
   /**
    * The settings as plain data: what is sent to a worker (`postMessage(settings.data)`)
    * and written as JSON. The groups whose names are also modifiers
-   * (`mapStyle`, `labels`, `viewReuse`, `modelArchive`) are read here, the
-   * others also through the getters below.
+   * (`mapStyle`, `labels`, `viewReuse`, `modelArchive`, `buildingTiles`) are
+   * read here, the others also through the getters below.
    */
   readonly data: ImmersiveMapSettingsData;
 
@@ -656,10 +663,12 @@ export class ImmersiveMapSettings {
    * left them and the budget is passed. `headers` are added to every
    * request.
    *
-   * A model stands in for the map's own building: the building is drawn
-   * until its model is loaded, and left out from that frame on, so the map is
-   * never missing either. The models show on the flat map, wherever the map
-   * draws tiles of the zoom of the level of detail shown or deeper.
+   * A model stands in for the building that names it (`buildingTiles`): the
+   * building is drawn until its model is loaded, and left out from that frame
+   * on, so the map is never missing either. An archive of your own hides no
+   * building by itself: name its models in the `model` tag of building tiles
+   * of your own. The models show on the flat map, one level of detail at a
+   * time by the camera zoom.
    */
   modelArchive(archiveURL: string | null, headers: Readonly<Record<string, string>> = {}): ImmersiveMapSettings {
     return this.with({ modelArchive: { ...this.data.modelArchive, archiveURL, requestHeaders: headers } });
@@ -683,12 +692,11 @@ export class ImmersiveMapSettings {
    * `memoryBudgetInBytes` is the GPU memory the loaded model tiles may hold
    * and `diskCacheSizeInBytes` the quota of those kept on disk. `depthBias`
    * draws the models nearer in depth than they stand, by a share of their
-   * distance from the camera, by the camera zoom, so a model covers the
-   * map's own building it stands in for where the map could not leave it
-   * out, and a building well in front of it still covers the model: in the
-   * day's file 0.05 at zoom 14 and 0.01 from zoom 15.5, and it applies live.
-   * `minimumZoom` is the camera zoom the models draw from, at the lightest
-   * level of detail, 14 in the day's file. `mediumDetailZoom` and `highDetailZoom`
+   * distance from the camera, by the camera zoom, so a model covers a
+   * building that names no model and reaches a little into it, and a building
+   * well in front of it still covers the model. It is zero in the day's file,
+   * and it applies live. `minimumZoom` is the camera zoom the models draw
+   * from, at the lightest level of detail, 13 in the day's file. `mediumDetailZoom` and `highDetailZoom`
    * are the camera zooms the middle level and the models in full show from,
    * 15 and 16 in the day's file, and `detailSwitchMargin` how far back under one
    * of them the camera goes before the level before it returns. All four
@@ -696,6 +704,40 @@ export class ImmersiveMapSettings {
    */
   modelArchiveSettings(options: Options<ModelArchiveSettings, "depthBias">): ImmersiveMapSettings {
     return this.with({ modelArchive: withModelArchiveOptions(this.data.modelArchive, options) });
+  }
+
+  /**
+   * Takes the map's buildings from tiles at `source`, by address or out of
+   * one PMTiles archive:
+   *
+   * ```ts
+   * settings.buildingTiles({ tileURLTemplate: "https://tiles.example.com/buildings/{z}/{x}/{y}.mvt" });
+   * settings.buildingTiles({ archiveURL: "/data/buildings.pmtiles" });
+   * ```
+   *
+   * The buildings of the map's own tiles are never drawn from zoom 13 on, so
+   * `buildingTiles(null)` is a map without buildings there. The tiles load
+   * apart from the map's and from the models', none waiting for another.
+   * Each is kept on disk with its ETag, and a session asks the host once
+   * whether it has changed. `headers` are added to every request.
+   *
+   * A building may name the model of the model archive that stands in for it:
+   * the building is drawn until the model is, and not drawn while the model
+   * is. See `ImmersiveMapBuildingTileSource` for what a tile holds.
+   */
+  buildingTiles(source: ImmersiveMapBuildingTileSource | null, headers: Readonly<Record<string, string>> = {}): ImmersiveMapSettings {
+    return this.with({ buildingTiles: withBuildingTileSource(this.data.buildingTiles, source, headers) });
+  }
+
+  /**
+   * How the building tiles load, an omitted value left as configured. A full
+   * `BuildingTilesSettings` replaces the group. `memoryBudgetInBytes` is the
+   * GPU memory the loaded tiles may hold: lower it on a device short of
+   * memory. `diskCacheSizeInBytes` is the quota of those kept on disk: raise
+   * it for an app whose user comes back to many places without a network.
+   */
+  buildingTilesSettings(options: Options<BuildingTilesSettings>): ImmersiveMapSettings {
+    return this.with({ buildingTiles: withBuildingTilesOptions(this.data.buildingTiles, options) });
   }
 
   // MARK: The tiles

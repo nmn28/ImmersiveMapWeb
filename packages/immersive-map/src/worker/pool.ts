@@ -22,9 +22,11 @@
  *
  * The workers fetch and decode the relief's terrain tiles too
  * (`loadTerrain`): a terrain tile goes to a worker by its own address, as
- * it shares nothing with its neighbours.
+ * it shares nothing with its neighbours. The building tiles load and parse
+ * in them the same way (`loadBuilding`).
  */
 
+import type { BuildingTileAnswer, BuildingTileWorkerSource } from "../buildings/building-tile-loader.ts";
 import type { SystemGlyph, SystemGlyphPicture } from "../labels/glyphs/system-glyph.ts";
 import type { DownloadOutcome, MaterializeOutcome, PrepareOutcome, TileLoadPipeline, TileParseLayerTiming } from "../tile/loading/tile-loader.ts";
 import { type TerrainLoadRequest, type TerrainLoadResult, terrainTileURL } from "../tile/relief/store/terrain-fetch.ts";
@@ -216,9 +218,26 @@ export class WorkerTilePipeline implements TileLoadPipeline<DownloadHandle> {
     const url = terrainTileURL(request.tileURLTemplate, tile, globalThis.location?.href);
     if (url === undefined) return { kind: "missing" };
     const message = (id: number): ToWorker => ({ type: "terrain", id, tile, url, encoding: request.encoding, source: request.tileURLTemplate });
-    const answer = await this.call(tile, message, signal, this.terrainWorkerOf(tile));
+    const answer = await this.call(tile, message, signal, this.ownWorkerOf(tile));
     if (answer.type !== "terrain") throw new Error("unexpected answer");
     return answer.result;
+  }
+
+  /** Where the building tiles asked for from now on are read, `undefined` for nowhere. */
+  setBuildingSource(source: BuildingTileWorkerSource | undefined): void {
+    for (const worker of this.workers) worker.postMessage({ type: "buildingSource", source } satisfies ToWorker);
+  }
+
+  /**
+   * A building tile, read and parsed by a worker. A tile's loads all go to
+   * one worker, which knows whether the source has answered for it in this
+   * session. Rejects when the worker is gone.
+   */
+  async loadBuilding(tile: Tile): Promise<BuildingTileAnswer> {
+    const answer = await this.call(tile, (id) => ({ type: "building", id, tile }), new AbortController().signal, this.ownWorkerOf(tile));
+    if (answer.type !== "building") throw new Error("unexpected answer");
+    await this.landing;
+    return answer.answer;
   }
 
   /**
@@ -242,8 +261,8 @@ export class WorkerTilePipeline implements TileLoadPipeline<DownloadHandle> {
     return hash % this.workers.length;
   }
 
-  /** A terrain tile's worker, by the tile's own address. */
-  private terrainWorkerOf(tile: Tile): number {
+  /** The worker of a tile that shares nothing with its neighbours, by the tile's own address. */
+  private ownWorkerOf(tile: Tile): number {
     const hash = (Math.imul(tile.x, 73856093) ^ Math.imul(tile.y, 19349663) ^ Math.imul(tile.z, 83492791)) >>> 0;
     return hash % this.workers.length;
   }

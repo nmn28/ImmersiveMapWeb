@@ -35,17 +35,6 @@ export function treeInstanceRanges(count: number, starts: readonly number[], qua
   }
   return ranges;
 }
-
-/**
- * The share of the model's height its crown's centre stands at, and of its
- * radius the crown spans: what a tree's shadow disc is sized by. The model's
- * crown fills the upper two thirds of its height, over a trunk a third of it.
- */
-export const TreeCrown = {
-  centreHeightShare: 0.62,
-  radiusShare: 0.9,
-} as const;
-
 const TREE_INSTANCE_STRIDE_BYTES = 16;
 
 /** Filtered tree instances for a tile whose trees partially or fully overlap archive model footprints. */

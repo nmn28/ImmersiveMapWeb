@@ -97,15 +97,12 @@ describe("planModelTiles", () => {
   it("draws the loaded tiles, and the pending ones wait", () => {
     const result = plan(fine, { ready: [fine[0]!, fine[1]!], pending: [fine[2]!] });
     expect(result.drawn).toEqual(wanted([fine[0]!, fine[1]!]));
-    // An empty tile holds nothing back.
-    expect(result.waiting).toEqual(keys([fine[2]!]));
   });
 
-  /** Zooming in: the coarser tile on screen stays over all the wanted tiles under it, the loaded ones too, so no model draws twice, and no building waits, since its model is drawn. */
+  /** Zooming in: the coarser tile on screen stays over all the wanted tiles under it, the loaded ones too, so no model draws twice. */
   it("keeps a coarser tile until every tile under it is in", () => {
     const waiting = plan(fine, { ready: [fine[0]!], pending: [fine[1]!], loaded: [coarse] });
     expect(waiting.drawn).toEqual(wanted([coarse]));
-    expect(waiting.waiting.size).toBe(0);
 
     // All in: the swap is one frame.
     const arrived = plan(fine, { ready: [fine[0]!, fine[1]!], loaded: [coarse] });
@@ -124,7 +121,6 @@ describe("planModelTiles", () => {
   it("lets the level on screen stand in before a coarser one", () => {
     const result = plan(fine, { pending: fine, loaded: [coarse, middle[0]!], shown: [middle[0]!] });
     expect(result.drawn).toEqual(wanted([middle[0]!]));
-    expect(result.waiting.size).toBe(0);
   });
 
   /** Zooming out from the full level: its tiles on screen stand in for the middle one, not the lightest tile over them. */
@@ -143,7 +139,6 @@ describe("planModelTiles", () => {
   it("lets the finer tiles stand in for a tile on its way", () => {
     const result = plan([coarse], { pending: [coarse], loaded: [middle[1]!, fine[0]!, fine[3]!] });
     expect(new Set(result.drawn.map((t) => tileKey(t.tile)))).toEqual(keys([middle[1]!, fine[0]!, fine[3]!]));
-    expect(result.waiting.size).toBe(0);
 
     const arrived = plan([coarse], { ready: [coarse], loaded: [middle[1]!, fine[0]!] });
     expect(arrived.drawn).toEqual(wanted([coarse]));

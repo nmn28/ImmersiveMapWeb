@@ -15,7 +15,7 @@ import type { Tile } from "../../tile.ts";
 import { GroundReliefTile } from "../store/ground-relief-tile.ts";
 import { halves } from "../store/half-float.ts";
 import { type FakeAnswer, flatAnswer, loadUntil, makeTestRelief, type TestRelief } from "../testing/ground-relief-fakes.ts";
-import { type BuildingAnchorTile, BuildingReliefLifts } from "./building-relief-lifts.ts";
+import { type BuildingAnchorTile, BuildingReliefLifts, displacementUnder, type LiftingGround } from "../../../buildings/building-relief-lifts.ts";
 import { GroundRelief } from "./ground-relief.ts";
 import { GroundReliefSurroundings } from "./ground-relief-surroundings.ts";
 import { terrainSurroundingsEqual } from "./terrain-surroundings.ts";
@@ -68,7 +68,8 @@ describe("GroundRelief", () => {
 
 describe("BuildingReliefLifts", () => {
   const tile: Tile = { x: 600, y: 400, z: 10 };
-  const anchored = (anchors: number[]): BuildingAnchorTile => ({ tile, buildingAnchors: new Float32Array(anchors) });
+  const anchored = (anchors: number[], of = tile): BuildingAnchorTile => ({ tile: of, buildingAnchors: new Float32Array(anchors) });
+  const under = (resident: Tile, displacement: Tile | undefined): LiftingGround => ({ resident: { tile: resident }, displacement });
 
   test("each building stands at the terrain's metres under its anchor, made once per terrain", async () => {
     // A slope rising east: 0 m on the west column, 400 m on the east.
@@ -76,14 +77,14 @@ describe("BuildingReliefLifts", () => {
     expect(await loadUntil(ground, [tile], () => ground.store.isResident(tile))).toBe(true);
     const lifts = new BuildingReliefLifts<BuildingAnchorTile>();
     // Render space, y up: the west quarter and the east quarter.
-    const resident = anchored([1024, 2048, 3072, 2048]);
-    const placement = { resident, displacement: tile };
-    const first = lifts.update([placement], ground.state.frame)[0]!;
+    const buildings = anchored([1024, 2048, 3072, 2048]);
+    const map = [under(tile, tile)];
+    const first = lifts.update([buildings], map, ground.state.frame)[0]!;
     expect([...first.metres]).toEqual([0, 400]);
     expect(first.terrainId).toBe(ground.store.terrain(tile)!.terrain.id);
-    expect(lifts.update([placement], ground.state.frame)[0], "kept while the tile draws with the same terrain").toBe(first);
+    expect(lifts.update([buildings], map, ground.state.frame)[0], "kept while the tile draws with the same terrain").toBe(first);
     ground.store.terrain(tile)!.terrain.writeTexels(new Uint16Array([0]), 1, 0, 1, 1);
-    const welded = lifts.update([placement], ground.state.frame)[0]!;
+    const welded = lifts.update([buildings], map, ground.state.frame)[0]!;
     expect(welded, "a weld places them again").not.toBe(first);
     expect(welded.revision).toBe(1);
   });
@@ -92,16 +93,30 @@ describe("BuildingReliefLifts", () => {
     const ground = relief(() => flatAnswer(50));
     expect(await loadUntil(ground, [tile], () => ground.store.isResident(tile))).toBe(true);
     const lifts = new BuildingReliefLifts<BuildingAnchorTile>();
-    const resident = anchored([2048, 2048]);
-    expect(lifts.update([{ resident: anchored([]), displacement: tile }], ground.state.frame), "no buildings").toEqual([undefined]);
-    expect(lifts.update([{ resident, displacement: undefined }], ground.state.frame), "on the plane").toEqual([undefined]);
-    expect(lifts.update([{ resident, displacement: { x: 0, y: 0, z: 3 } }], ground.state.frame), "terrain not in").toEqual([undefined]);
-    const kept = lifts.update([{ resident, displacement: tile }], ground.state.frame)[0];
+    const buildings = anchored([2048, 2048]);
+    const map = [under(tile, tile)];
+    expect(lifts.update([anchored([])], map, ground.state.frame), "no buildings").toEqual([undefined]);
+    expect(lifts.update([buildings], [under(tile, undefined)], ground.state.frame), "on the plane").toEqual([undefined]);
+    expect(lifts.update([buildings], [under(tile, { x: 4, y: 3, z: 3 })], ground.state.frame), "terrain not in").toEqual([undefined]);
+    const kept = lifts.update([buildings], map, ground.state.frame)[0];
     expect(kept?.metres[0]).toBe(50);
-    expect(lifts.update([{ resident, displacement: tile }], undefined), "no relief").toEqual([undefined]);
-    expect(lifts.update([{ resident, displacement: tile }], ground.state.frame)[0], "the cache was let go").not.toBe(kept);
+    expect(lifts.update([buildings], map, undefined), "no relief").toEqual([undefined]);
+    expect(lifts.update([buildings], map, ground.state.frame)[0], "the cache was let go").not.toBe(kept);
     ground.state.setActive(false);
-    expect(lifts.update([{ resident, displacement: tile }], ground.state.frame), "off the terrain").toEqual([undefined]);
+    expect(lifts.update([buildings], map, ground.state.frame), "off the terrain").toEqual([undefined]);
+  });
+
+  test("the terrain is the finest one over the whole building tile among the map tiles drawn there", () => {
+    const building: Tile = { x: 2 * 600, y: 2 * 400, z: 11 };
+    const coarse: Tile = { x: 300, y: 200, z: 9 };
+    const finer: Tile = { x: 4 * 600, y: 4 * 400, z: 12 };
+    // A map tile coarser than the buildings, and a finer one whose terrain covers them whole.
+    expect(displacementUnder(building, [under(tile, coarse)])).toEqual(coarse);
+    expect(displacementUnder(building, [under(tile, coarse), under(finer, tile)])).toEqual(tile);
+    // A terrain of a part of the tile does not lift the whole of it.
+    expect(displacementUnder(building, [under(finer, finer)])).toBeUndefined();
+    // Nor one of other ground.
+    expect(displacementUnder(building, [under({ x: 601, y: 400, z: 10 }, { x: 601, y: 400, z: 10 })])).toBeUndefined();
   });
 });
 

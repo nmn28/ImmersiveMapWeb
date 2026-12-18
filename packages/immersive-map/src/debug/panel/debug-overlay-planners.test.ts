@@ -137,7 +137,7 @@ describe("the smaller planners", () => {
     expect(DebugOverlayLabelOpacitySettingsPlanner.poisTitle(zoomCurve(1), 12)).toBe("POI opacity 1.00");
     const planner = DebugOverlayModelArchiveSettingsPlanner;
     expect(planner.depthBiasAxes.valueRange.upperBound).toBe(maximumModelDepthBias);
-    expect(planner.depthBiasTitle(daySettings.data.modelArchive.depthBias, 14)).toBe("Depth bias 0.050");
+    expect(planner.depthBiasTitle(zoomCurve(0.05), 14)).toBe("Depth bias 0.050");
     expect(planner.depthBias({ ...daySettings.data.modelArchive, archiveURL: null })).toBeUndefined();
     expect(planner.edited(zoomCurve(1))).toEqual(zoomCurve(maximumModelDepthBias));
   });

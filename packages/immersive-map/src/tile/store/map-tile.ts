@@ -14,9 +14,8 @@ import type { Tile } from "../tile.ts";
 import type { WorkingSetTile } from "./working-set.ts";
 import { isTileLabelsMeta } from "./prepared-labels.ts";
 import { createGpuTile, type GpuTile, type TileArenaMeta } from "./tile-gpu.ts";
-import type { BuildingAnchorTile } from "../relief/lifts/building-relief-lifts.ts";
 
-export interface MapTile extends WorkingSetTile, FlatResidentTile, LabelSourceTile, BuildingAnchorTile {
+export interface MapTile extends WorkingSetTile, FlatResidentTile, LabelSourceTile {
   readonly tile: Tile;
   readonly gpu: GpuTile;
 }
@@ -43,8 +42,7 @@ export function readPreparedTileMeta(meta: unknown): PreparedTileMeta | undefine
   if (!isArray(m.spans) || !m.spans.every((s) => typeof s === "object" && s !== null && isNumber(s.byteOffset) && isNumber(s.byteCount) && isNumber(s.elementCount))) return undefined;
   const counts = m.textRunCounts as Partial<Record<string, unknown>> | undefined;
   if (typeof counts !== "object" || counts === null || !isNumber(counts.glyphRunCount) || !isNumber(counts.poiIconRunCount) || !isNumber(counts.routeShieldRunCount)) return undefined;
-  if (!isArray(m.groundStyleRuns) || !isArray(m.roadEdgeLineIndexStarts) || !isArray(m.buildingRanges) || !isArray(m.buildingAnchors)) return undefined;
-  if (!isArray(m.buildingQuarterIndexStarts) || !isArray(m.treeQuarterStarts)) return undefined;
+  if (!isArray(m.groundStyleRuns) || !isArray(m.roadEdgeLineIndexStarts) || !isArray(m.treeQuarterStarts)) return undefined;
   if (!isTileLabelsMeta(m.labels, { glyphRunCount: counts.glyphRunCount, poiIconRunCount: counts.poiIconRunCount, routeShieldRunCount: counts.routeShieldRunCount })) return undefined;
   return { ...(meta as TileArenaMeta), groundIsFlattened: m.groundIsFlattened === true };
 }
@@ -65,9 +63,6 @@ export function makeMapTile(device: GPUDevice, stylesLayout: GPUBindGroupLayout,
     // The screen labels' columns and their rank order, made once with the tile.
     textLabels: makeTileTextLabels(meta.labels.text),
     groundIsFlattened: meta.groundIsFlattened,
-    // Each building's anchor by its ordinal, x and y in the tile's render
-    // units: what the relief lifts the building by.
-    buildingAnchors: Float32Array.from(meta.buildingAnchors.flat()),
-    keepsBuildingsByQuarters: meta.buildingQuarterIndexStarts.length > 0,
+    keepsTreesByQuarters: meta.treeQuarterStarts.length > 0,
   };
 }

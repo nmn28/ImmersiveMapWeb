@@ -577,8 +577,16 @@ export interface ImmersiveMapTreePalette {
 }
 
 /**
+ * The kinds of tree the engine has a model of, in the order the shared core
+ * numbers them. Which a tile stands follows the land it is in, on the basis
+ * of a table the engine ships, and is no setting.
+ */
+export const treeKinds = Object.freeze(["broadleaf", "palm", "conifer", "umbrellaPine", "acacia"] as const);
+export type TreeKind = (typeof treeKinds)[number];
+
+/**
  * The trees the street zooms' greenery grows (`TreeFillStyle`): the
- * engine's tree model stood over the fills, each kind at its own spacing
+ * engine's tree models stood over the fills, each kind at its own spacing
  * and height, null for a kind that grows none. When they draw is the
  * settings' (`TreeSettings`). Baked into the prepared tiles, so a change
  * re-parses them.
@@ -594,8 +602,16 @@ export interface TreeStyles {
    * trees, the trees of a square. Null plants none.
    */
   readonly mapped: TreePointStyle | null;
-  /** The colours of every tree (`ImmersiveMapTreePalette`), drawn at frame time: a change needs no re-parse. */
+  /** The colours of the broadleaf trees, the ones of the temperate lands (`ImmersiveMapTreePalette`). Every palette is drawn at frame time: a change needs no re-parse. */
   readonly palette: ImmersiveMapTreePalette;
+  /** The colours of the palms, the trees of the tropics and the deserts. */
+  readonly palmPalette: ImmersiveMapTreePalette;
+  /** The colours of the conifers, the trees of the north and the mountains. */
+  readonly coniferPalette: ImmersiveMapTreePalette;
+  /** The colours of the umbrella pines, the trees of the Mediterranean. */
+  readonly umbrellaPinePalette: ImmersiveMapTreePalette;
+  /** The colours of the acacias, the trees of the savannas. */
+  readonly acaciaPalette: ImmersiveMapTreePalette;
 }
 
 // MARK: Layers and features
@@ -900,7 +916,7 @@ export interface ImmersiveMapBaseColors {
  * identity, so a change rebakes the prepared tiles by itself, and so are
  * which colours are opaque at every zoom, but not the colours or the
  * values drawn at frame time (the hillshade, the terrain occlusion, the
- * labels' opacity and the trees' palette), which are baked into nothing.
+ * labels' opacity and the trees' palettes), which are baked into nothing.
  */
 export interface ProtomapsBasemapTheme {
   readonly labels: LabelStyles;
@@ -935,9 +951,12 @@ export function applyTheme(
   return deepFreeze(draft as ProtomapsBasemapTheme);
 }
 
-/** The colours of the trees (`TreeStyles.palette`). */
-export function themeTreePalette(theme: ProtomapsBasemapTheme): ImmersiveMapTreePalette {
-  return theme.layers.trees.palette;
+/** The palette of each kind, by its field in `TreeStyles`. */
+const treePaletteFields = { broadleaf: "palette", palm: "palmPalette", conifer: "coniferPalette", umbrellaPine: "umbrellaPinePalette", acacia: "acaciaPalette" } as const satisfies Record<TreeKind, keyof TreeStyles>;
+
+/** The colours of a kind of tree (`TreeStyles`). */
+export function themeTreePalette(theme: ProtomapsBasemapTheme, kind: TreeKind): ImmersiveMapTreePalette {
+  return theme.layers.trees[treePaletteFields[kind]];
 }
 
 /**
@@ -992,7 +1011,8 @@ function preparedColors(value: unknown): unknown {
 function preparedPart(theme: ProtomapsBasemapTheme, colors: "alphas" | "none"): unknown {
   const none = colors === "none";
   const layerColors = (value: unknown): unknown => (none ? strippedColors(value) : preparedColors(value));
-  const layersPart = (layers: LayerStyles): unknown => layerColors({ ...layers, trees: { ...layers.trees, palette: null } });
+  const noPalettes = Object.fromEntries(Object.values(treePaletteFields).map((field) => [field, null]));
+  const layersPart = (layers: LayerStyles): unknown => layerColors({ ...layers, trees: { ...layers.trees, ...noPalettes } });
   const signPart = (sign: RouteShieldAppearance | null): unknown => (sign === null ? null : { ...(strippedColors({ ...sign, headerColor: null }) as object), hasHeader: sign.headerColor !== null });
   return {
     ...theme,
@@ -1015,7 +1035,7 @@ function strippedColors(value: unknown): unknown {
 /**
  * Whether two themes prepare the same tiles, read from the themes alone:
  * equal in every value but the ones drawn at frame time (the hillshade, the
- * terrain occlusion, the labels' opacity, the trees' palette) and the
+ * terrain occlusion, the labels' opacity, the trees' palettes) and the
  * colours the frame's palette carries. Of those, the labels', the POI
  * plates', the house numbers' and the route signs' are left out wholly, and
  * the layers' (the ground's and the buildings') keep whether they are

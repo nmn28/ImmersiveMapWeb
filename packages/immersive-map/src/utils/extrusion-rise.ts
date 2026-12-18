@@ -38,9 +38,12 @@ export class ExtrusionRise<Key> {
    * new part takes the place of: the new part goes on from the furthest
    * risen of them, so a part handed over to another (a coarser tile's
    * buildings to its children's when the zoom changes) stays standing, and
-   * only a part on ground nothing stood on rises. Time is in seconds.
+   * only a part on ground nothing stood on rises. `standingSince` says since
+   * when something of another layer stands where a new part comes in,
+   * `undefined` for open ground: the part takes its height, as it takes a
+   * part's of its own. Time is in seconds.
    */
-  advance(keys: Iterable<Key>, time: number, seconds: number, overlaps?: (a: Key, b: Key) => boolean): void {
+  advance(keys: Iterable<Key>, time: number, seconds: number, overlaps?: (a: Key, b: Key) => boolean, standingSince?: (key: Key) => number | undefined): void {
     const isFirstFrame = this.lastTime === undefined;
     this.lastTime = time;
     this.seconds = seconds;
@@ -61,7 +64,7 @@ export class ExtrusionRise<Key> {
             if (overlaps(key, previous.key) && (inherited === undefined || previous.start < inherited)) inherited = previous.start;
           }
         }
-        start = inherited ?? time;
+        start = Math.min(inherited ?? time, standingSince?.(key) ?? time);
       }
       drawn.set(id, { key, start });
     }
@@ -76,6 +79,11 @@ export class ExtrusionRise<Key> {
       }
     }
     this.animating = animating;
+  }
+
+  /** When a part began to rise, in the past of any time for one that stood up at once. `undefined` for a part the frame does not draw. */
+  startTime(key: Key): number | undefined {
+    return this.startTimes.get(this.keyString(key))?.start;
   }
 
   /** 0 to 1, linear in time. 0 for a part the frame does not draw. */

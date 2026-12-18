@@ -8,12 +8,12 @@
  * own archive client, its own Wasm and its own disk cache. What comes back
  * is the tile decoded and checked, ready for the GPU, `missing` for a
  * tile the archive does not hold, or `zoomMissing` for a tile of a zoom the
- * archive holds none of. A failure is a `ModelTileLoadFailure`.
+ * archive holds none of. A failure is a `VersionedTileLoadFailure`.
  */
 
+import { VersionedTileLoadFailure } from "../../tile/loading/versioned/versioned-tile-store.ts";
 import type { Tile } from "../../tile/tile.ts";
 import { workerFailure } from "../../worker/worker-failure.ts";
-import { ModelTileLoadFailure } from "./model-tile-store.ts";
 import type { DecodedModelTile, FromModelTileWorker, ModelTileWorkerConfig, ToModelTileWorker } from "./model-tile-worker-protocol.ts";
 
 type Answer = { readonly kind: "tile"; readonly tile: DecodedModelTile; readonly decodeMilliseconds: number } | { readonly kind: "missing" } | { readonly kind: "zoomMissing" };
@@ -32,9 +32,9 @@ export class ModelTileSource {
     this.post({ type: "init", config });
   }
 
-  /** The tile decoded, `missing`, or `zoomMissing` for a zoom the archive holds no tiles of. Rejects with a `ModelTileLoadFailure`. */
+  /** The tile decoded, `missing`, or `zoomMissing` for a zoom the archive holds no tiles of. Rejects with a `VersionedTileLoadFailure`. */
   load(tile: Tile): Promise<Answer> {
-    if (this.failure !== undefined) return Promise.reject(new ModelTileLoadFailure("unavailable", this.failure.message));
+    if (this.failure !== undefined) return Promise.reject(new VersionedTileLoadFailure("unavailable", this.failure.message));
     const id = this.nextId++;
     return new Promise<Answer>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -70,7 +70,7 @@ export class ModelTileSource {
         this.settle(message.id)?.resolve({ kind: "zoomMissing" });
         return;
       case "failed":
-        this.settle(message.id)?.reject(new ModelTileLoadFailure(message.kind, message.reason));
+        this.settle(message.id)?.reject(new VersionedTileLoadFailure(message.kind, message.reason, message.retryAfter));
         return;
     }
   }
@@ -84,7 +84,7 @@ export class ModelTileSource {
   /** Every load on its way fails, and every later one at once. */
   private fail(error: Error): void {
     this.failure = error;
-    for (const entry of this.pending.values()) entry.reject(new ModelTileLoadFailure("unavailable", error.message));
+    for (const entry of this.pending.values()) entry.reject(new VersionedTileLoadFailure("unavailable", error.message));
     this.pending.clear();
   }
 }

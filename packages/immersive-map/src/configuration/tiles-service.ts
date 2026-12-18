@@ -5,14 +5,16 @@ import { ImmersiveMapAttribution } from "./attribution.ts";
 
 /**
  * The hosted ImmersiveMap tiles: vector tiles built from OpenStreetMap data,
- * under ODbL, and the tiles of building models, each at an address of its
- * own. Both are PMTiles archives too, readable over HTTP range requests. A map of the style files the engine ships renders
- * with both, and `.modelArchive(null)` leaves the models out. The ground
+ * under ODbL, the tiles of the buildings from zoom 13 on, and the tiles of
+ * building models, each at an address of its own. A map of the style files
+ * the engine ships renders with all three, `.modelArchive(null)` leaves the
+ * models out and `.buildingTiles(null)` the buildings. The ground
  * relief on Mapterhorn's open terrain is off until a map asks for it
  * (`.groundRelief({ isEnabled: true })`, `ImmersiveMapTerrainSource.mapterhorn`).
  * Pointing the map elsewhere is one
  * `.tileURLTemplate(template, maximumZoom, headers)`,
- * `.tileArchive(url, headers)` or `.modelArchive(url, headers)` call.
+ * `.tileArchive(url, headers)`, `.buildingTiles(source, headers)` or
+ * `.modelArchive(url, headers)` call.
  */
 export const ImmersiveMapTilesService = Object.freeze({
   /**
@@ -54,6 +56,14 @@ export const ImmersiveMapTilesService = Object.freeze({
    * own that a later request sends back.
    */
   modelTileURLTemplate: "https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile",
+
+  /**
+   * The hosted buildings by address, zooms 13 to 15, with the models that
+   * stand in for some of them named (`ImmersiveMapBuildingTileSource`). The
+   * `1` is the format's version. HTTP 204 is a tile with no buildings, and
+   * each tile carries an ETag that a later request sends back.
+   */
+  buildingTileURLTemplate: "https://tiles.immersivemap.dev/buildings/1/{z}/{x}/{y}.mvt",
 
   /**
    * Manual "invalidate every cached tile" lever: bump to force all clients

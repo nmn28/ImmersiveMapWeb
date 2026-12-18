@@ -42,6 +42,10 @@ export class LruMemoryCache<K, V> {
     return this.slots.keys();
   }
 
+  has(key: K): boolean {
+    return this.slots.has(key);
+  }
+
   /** The value, its recency bumped. */
   value(key: K): V | undefined {
     const slot = this.slots.get(key);

@@ -45,7 +45,7 @@ describe("DebugOverlayHUDSnapshot", () => {
         gpuMilliseconds: undefined,
         drawCount: 0,
         tiles: { visible: 0, ready: 0, requested: 0, rendered: 0 },
-        pending: { terrainTiles: 0, layerMeshes: 0, sceneModelMeshes: 0 },
+        pending: { terrainTiles: 0, layerMeshes: 0, sceneModelMeshes: 0, buildingTiles: 0 },
       },
     });
     expect(snapshot?.coordinateLines).toEqual({ zoom: "z: 5.41", latLon: "lat: 55.756 lon: 37.617" });

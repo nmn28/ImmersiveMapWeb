@@ -29,7 +29,7 @@
  */
 
 import { type VisibleTile, visibleTileKey } from "../../tile/placement/place-tile.ts";
-import { type Tile, tileCovers, tileKey, tileParentAt, tilesShareGround } from "../../tile/tile.ts";
+import { type Tile, tileCovers, tileParentAt, tilesShareGround } from "../../tile/tile.ts";
 import { type ModelTileDetail, modelTileDetailRank, modelTileDetails, modelTileDetailZoom } from "./model-tile-detail.ts";
 
 /** What the store says of a wanted tile: on the GPU, on its way, or not coming this frame (the archive has no models there, or the tile failed and waits out its retry). */
@@ -46,8 +46,6 @@ export interface ModelTileDetailZooms {
 export interface ModelTilePlan {
   /** The tiles the frame draws, each in its copy of the world: the wanted ones that are loaded, and the tiles of other levels drawn in place of the ones that are not. */
   readonly drawn: VisibleTile[];
-  /** The wanted tiles still on their way with nothing drawn in their place, by `tileKey`: the map's buildings under them wait (`SceneModelFrameState.pendingModelTiles`). */
-  readonly waiting: Set<string>;
 }
 
 /**
@@ -85,7 +83,7 @@ export function modelTileZoomOfDetail(detail: ModelTileDetail, missingZooms: Rea
  * The frame's draws. `wanted` are the tiles the frame asked the store for,
  * all of one level's zoom, and `state` the store's answer for each.
  * `holdIfLoaded` says whether a tile of another level is on the GPU, and
- * holds it for the frame if so (`ModelTileStore.heldMesh`): nothing is
+ * holds it for the frame if so (`VersionedTileStore.heldContents`): nothing is
  * loaded for a stand-in. `shown` is what the last frame drew
  * (`ModelTilePlan.drawn`): a coarser tile does not take
  * the place of the finer ones on screen.
@@ -96,7 +94,7 @@ export function planModelTiles(
   holdIfLoaded: (tile: Tile) => boolean,
   shown: readonly VisibleTile[] = [],
 ): ModelTilePlan {
-  const plan: ModelTilePlan = { drawn: [], waiting: new Set() };
+  const plan: ModelTilePlan = { drawn: [] };
   const zoom = wanted[0]?.tile.z;
   if (zoom === undefined) return plan;
   const coarsestZoom = Math.min(modelTileDetailZoom("low"), zoom);
@@ -107,22 +105,16 @@ export function planModelTiles(
   const hasShownTile = (node: VisibleTile): boolean =>
     shown.some((tile) => tile.worldWrap === node.worldWrap && tile.tile.z > node.tile.z && tileCovers(node.tile, tile.tile));
 
-  /** The loaded tiles of the finer levels inside a tile that is not loaded, the nearest level first. False when there are none. */
-  const drawFiner = (node: VisibleTile): boolean => {
-    if (node.tile.z >= finestZoom) return false;
-    let drewAny = false;
+  /** The loaded tiles of the finer levels inside a tile that is not loaded, the nearest level first. */
+  const drawFiner = (node: VisibleTile): void => {
+    if (node.tile.z >= finestZoom) return;
     for (let dy = 0; dy <= 1; dy++) {
       for (let dx = 0; dx <= 1; dx++) {
         const child: VisibleTile = { tile: { x: node.tile.x * 2 + dx, y: node.tile.y * 2 + dy, z: node.tile.z + 1 }, worldWrap: node.worldWrap };
-        if (holdIfLoaded(child.tile)) {
-          plan.drawn.push(child);
-          drewAny = true;
-        } else if (drawFiner(child)) {
-          drewAny = true;
-        }
+        if (holdIfLoaded(child.tile)) plan.drawn.push(child);
+        else drawFiner(child);
       }
     }
-    return drewAny;
   };
 
   /** The draws over the ground of `node`, a tile of the wanted zoom or a coarser tile the wanted `members` lie in. */
@@ -130,7 +122,7 @@ export function planModelTiles(
     if (node.tile.z === zoom) {
       const answer = state(node.tile);
       if (answer === "ready") plan.drawn.push(node);
-      else if (answer === "pending" && !drawFiner(node)) plan.waiting.add(tileKey(node.tile));
+      else if (answer === "pending") drawFiner(node);
       return;
     }
     // Every wanted tile here has its answer: they draw, and a coarser tile

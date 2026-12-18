@@ -18,7 +18,7 @@ import {
   type DrawnModelTilePickEntry,
   type ModelTilePickSnapshot,
 } from "../scene-models/model-tiles/model-tile-render-subsystem.ts";
-import type { ModelTileStore } from "../scene-models/model-tiles/model-tile-store.ts";
+import type { VersionedTileStore } from "../tile/loading/versioned/versioned-tile-store.ts";
 import type { ModelTileMeta } from "../scene-models/model-tiles/model-tile-worker-protocol.ts";
 import type { ModelPipelines } from "../scene-models/pipelines/model-pipelines.ts";
 import { daySettings } from "../testing/day-settings.ts";
@@ -575,7 +575,6 @@ describe("Kit building picking & model-archive/landmark picking", () => {
           primaryOsmId: 55112233,
         },
       ],
-      replacedBuildingIds: { "15": [836474103, 55112233] },
     };
 
     const device = makeFakeGpuDevice();
@@ -614,10 +613,10 @@ describe("Kit building picking & model-archive/landmark picking", () => {
     });
     const fakeStore = {
       missingZooms: new Set<number>(),
-      meshes: () => ({ ready: [mesh], pending: [] }),
-      heldMesh: () => mesh,
+      contents: () => ({ ready: [mesh], pending: [] }),
+      heldContents: () => mesh,
       destroy: () => undefined,
-    } as unknown as ModelTileStore<ModelTileMesh>;
+    } as unknown as VersionedTileStore<ModelTileMesh>;
     const fakePipelines = {
       modelTileDrawLayout: device.createBindGroupLayout({ entries: [] }),
     } as unknown as ModelPipelines;
@@ -640,6 +639,7 @@ describe("Kit building picking & model-archive/landmark picking", () => {
         flatRenderState: cam.flatRenderState,
         projectionView: cam.camera.cameraMatrix!,
         timeSeconds: 10,
+        standingBuildings: [],
         shadowFrameState: undefined,
       }),
       new SceneModelFrameState(),

@@ -26,8 +26,8 @@ export function clampedModelDepthBias(curve: ZoomCurveInput): ImmersiveMapZoomCu
  * each tile carries every model whose origin lies in it, merged into one
  * mesh ready for the GPU, so a tile of models is one draw. It is requested
  * on its own, apart from the map's tiles: the models of the tiles in view
- * are loaded, each stands in for the map's own building once it is loaded,
- * and the models of the tiles left behind are released when the memory
+ * are loaded, each stands in for the building that names it
+ * (`BuildingTilesSettings`) once it is loaded, and the models of the tiles left behind are released when the memory
  * budget is passed.
  *
  * The archive holds its models at up to three levels of detail, each in the
@@ -65,26 +65,24 @@ export interface ModelArchiveSettings {
    * kilometres away as if it were a hundred metres closer. Its place on the
    * screen does not change, only what it covers and is covered by.
    *
-   * It puts a model over the map's own building it stands in for where the
-   * map could not leave that building out, as in the map tiles whose
-   * buildings are merged into groups: the building reaches a little out of
-   * the model, by less than the bias takes the model forward. A building
-   * standing well in front of the model is nearer than that and still covers
-   * it. The cost of a larger share is a model showing over a neighbour that
-   * stands right before it, a tree in front of a wall among them. Zero draws
-   * a model where it stands. The day's file has 0.05 at zoom 14, the models'
-   * zoom, falling to 0.01 by zoom 15.5, where the tiles carry every building
-   * apart and the map leaves the ones the models stand in for out. Every stop is kept within
+   * The building a model stands in for is not drawn while the model is
+   * (`BuildingTilesSettings`), so the day's file has zero: a model is drawn
+   * where it stands. A share above zero puts a model over a building that
+   * names no model and reaches a little into it. A building standing well in
+   * front of the model still covers it. The cost of a larger share is a model
+   * showing over a neighbour that stands right before it, a tree in front of
+   * a wall among them. Every stop is kept within
    * 0...`maximumModelDepthBias`. Applies live.
    */
   readonly depthBias: ImmersiveMapZoomCurve;
   /**
    * The camera zoom the models draw from, at the lightest level of detail.
    * Below it they are not drawn and stand in for no building, and reaching
-   * it they rise out of the ground (`ExtrusionSettings.riseSeconds`). A
-   * level shows where the map draws tiles of the level's zoom or deeper,
-   * and the lightest is in the zoom 14 tiles, so a zoom below that draws
-   * none whatever this says. 14 in the day's file. Applies live.
+   * it they rise out of the ground (`ExtrusionSettings.riseSeconds`). There
+   * are no model tiles under zoom 14: at a lower zoom the lightest level
+   * shows, out of the zoom 14 tiles under the map's, four for a map tile of
+   * zoom 13 and four times as many with each zoom under it. 13 in the day's
+   * file, the buildings' zoom. Applies live.
    */
   readonly minimumZoom: number;
   /**

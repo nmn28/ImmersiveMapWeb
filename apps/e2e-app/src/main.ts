@@ -115,7 +115,7 @@ map.onFrame((event) => {
   lastFrame = event;
   settle.visible = event.visibleTiles;
   // The terrain the relief waits for counts as loading: a settled frame has its mountains.
-  settle.loading = event.loadingTiles + event.pendingTerrainTiles + event.pendingLayerMeshes + event.pendingSceneModelMeshes;
+  settle.loading = event.loadingTiles + event.pendingTerrainTiles + event.pendingLayerMeshes + event.pendingSceneModelMeshes + event.pendingBuildingTiles;
   settle.lastFrame = performance.now();
   frameTimes.push(event.cpuMilliseconds);
   if (frameTimes.length > 300) frameTimes.shift();

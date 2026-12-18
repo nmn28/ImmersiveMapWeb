@@ -93,7 +93,7 @@ export const DebugOverlayText = {
     appendSection("Tiles", [`vis:${tiles.visible}`, `ready:${tiles.ready}`, `req:${tiles.requested}`, `draw:${tiles.rendered}`], lines);
 
     const pending = diagnostics.pending;
-    appendSection("Pending", [`terrain:${pending.terrainTiles}`, `layers:${pending.layerMeshes}`, `models:${pending.sceneModelMeshes}`], lines);
+    appendSection("Pending", [`terrain:${pending.terrainTiles}`, `layers:${pending.layerMeshes}`, `models:${pending.sceneModelMeshes}`, `buildings:${pending.buildingTiles}`], lines);
 
     const labels = diagnostics.labelCounts;
     if (labels !== undefined) appendSection("Labels", [`base:${labels.base}`, `roadG:${labels.roadGlyphs}`, `roadI:${labels.roadInstances}`], lines);

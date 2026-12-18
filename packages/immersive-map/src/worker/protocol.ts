@@ -3,6 +3,7 @@
 
 /** Messages between the map's loader and its tile workers. */
 
+import type { BuildingTileAnswer, BuildingTileWorkerSource } from "../buildings/building-tile-loader.ts";
 import type { GroundReliefEncoding } from "../configuration/terrain-source.ts";
 import type { SystemGlyph, SystemGlyphPicture } from "../labels/glyphs/system-glyph.ts";
 import type { ArchiveFailure } from "../tile/loading/archive-client.ts";
@@ -63,6 +64,9 @@ export type ToWorker =
   | { type: "remove"; tile: Tile }
   /** A terrain tile at `url` (the template already filled in), decoded by `encoding`. `source` names its template for the console. */
   | { type: "terrain"; id: number; tile: Tile; url: string; encoding: GroundReliefEncoding; source: string }
+  /** Where the building tiles are read from now on, `undefined` for nowhere. */
+  | { type: "buildingSource"; source: BuildingTileWorkerSource | undefined }
+  | { type: "building"; id: number; tile: Tile }
   /** The pictures of glyphs the atlas does not have yet, drawn by the worker's canvas. */
   | { type: "glyphs"; id: number; glyphs: SystemGlyph[] }
   | { type: "cancel"; id: number };
@@ -78,6 +82,7 @@ export type FromWorker =
   | { type: "download"; id: number; result: { ok: true; handle: number; etag: string | undefined; bytes: number } | { ok: false; failure: DownloadFailure } }
   | { type: "prepare"; id: number; prepared: PreparedTilePayload | undefined; timings: { parse: number } }
   | { type: "terrain"; id: number; result: TerrainLoadResult }
+  | { type: "building"; id: number; answer: BuildingTileAnswer }
   /** The pictures, in the order of the glyphs asked for. */
   | { type: "glyphs"; id: number; pictures: SystemGlyphPicture[] }
   | { type: "saved"; tile: Tile }

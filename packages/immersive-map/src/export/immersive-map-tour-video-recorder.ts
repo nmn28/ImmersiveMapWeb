@@ -319,7 +319,7 @@ async function preroll(session: OffscreenExportSession, driver: TourVideoTimelin
     // model tile on its way wait for it, so a frame drawn before it lands
     // has neither. Swift's video waits for the tiles and the layers alone,
     // and only its still waits for the model meshes.
-    const hasPendingTiles = report.requestedTiles > 0 || report.pendingLayerMeshes > 0 || report.pendingSceneModelMeshes > 0;
+    const hasPendingTiles = report.requestedTiles > 0 || report.pendingLayerMeshes > 0 || report.pendingSceneModelMeshes > 0 || report.pendingBuildingTiles > 0;
     if (!hasPendingTiles && !report.labelFadeActive && !report.pinAnimationActive && !report.extrusionRiseActive) break;
     if (hasPendingTiles && !session.consumeInvalidation()) await session.waitForInvalidation(100, signal);
     else await yieldToEventLoop();
@@ -338,7 +338,7 @@ async function preroll(session: OffscreenExportSession, driver: TourVideoTimelin
 async function renderSettledFrame(session: OffscreenExportSession, configuration: ImmersiveMapVideoExportConfiguration, signal: AbortSignal): Promise<OffscreenFrameReport> {
   let report = renderOrThrow(session);
   // A model tile is waited for as a map tile is (the buildings under it wait for it too).
-  const isOutstanding = (r: OffscreenFrameReport): boolean => r.requestedTiles > 0 || r.pendingSceneModelMeshes > 0;
+  const isOutstanding = (r: OffscreenFrameReport): boolean => r.requestedTiles > 0 || r.pendingSceneModelMeshes > 0 || r.pendingBuildingTiles > 0;
   if (!isOutstanding(report)) return report;
   const deadline = performance.now() + configuration.tileReadinessTimeout * 1000;
   do {

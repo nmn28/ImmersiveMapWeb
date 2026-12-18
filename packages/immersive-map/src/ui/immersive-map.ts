@@ -52,7 +52,7 @@ import { labelAtlasGlyphs, type LabelAtlasGlyphs, preparedTileCacheNamespace, ti
 import { resolvedOverviewSource } from "../tile/overview/overview-source.ts";
 import { PlacementPipeline } from "../tile/pipelines/placement-pipeline.ts";
 import { FlatTilePipelines } from "../tile/pipelines/tile-pipeline.ts";
-import { BuildingCoveragePlanner } from "../tile/placement/building-coverage-planner.ts";
+import { TreeCoveragePlanner } from "../tile/placement/tree-coverage-planner.ts";
 import { RasterTilePipeline } from "../tile/raster/raster-tile-pipeline.ts";
 import { RasterTileSubsystem } from "../tile/raster/raster-tile-subsystem.ts";
 import { makeMapTile, type MapTile } from "../tile/store/map-tile.ts";
@@ -86,7 +86,9 @@ import { GroundShadowMaskSubsystem } from "../shadows/ground-shadow-mask-subsyst
 import { ShadowFrameRuntime } from "../shadows/shadow-frame-runtime.ts";
 import { themeTreePalette } from "../style/theme.ts";
 import { StandingPipelines } from "../tile/pipelines/standing-pipelines.ts";
-import { BuildingExtrusionSubsystem } from "../tile/subsystems/building-extrusion-subsystem.ts";
+import { BuildingExtrusionSubsystem } from "../buildings/building-extrusion-subsystem.ts";
+import { buildingTileDatabaseName } from "../buildings/building-tile-loader.ts";
+import { BuildingTilesRuntime } from "../buildings/building-tiles-runtime.ts";
 import { StandingFrame, type StandingFrameState } from "../tile/subsystems/standing-frame.ts";
 import { TreeSubsystem } from "../tile/subsystems/tree-subsystem.ts";
 import { TreeModelStore } from "../tile/trees/tree-model-store.ts";
@@ -220,6 +222,7 @@ export interface OffscreenFrameReport {
   readonly pendingTerrainTiles: number;
   readonly pendingLayerMeshes: number;
   readonly pendingSceneModelMeshes: number;
+  readonly pendingBuildingTiles: number;
   readonly labelFadeActive: boolean;
   readonly pinAnimationActive: boolean;
   readonly extrusionRiseActive: boolean;
@@ -372,6 +375,8 @@ export class ImmersiveMapRenderer {
   private readonly shadows: ShadowFrameRuntime;
   private readonly standingFrame: StandingFrame;
   private readonly buildings: BuildingExtrusionSubsystem;
+  /** The building tiles' store, over the tile workers. */
+  private readonly buildingTiles: BuildingTilesRuntime;
   private readonly trees: TreeSubsystem;
   private readonly treeModels: TreeModelStore;
   private readonly starfield: StarfieldRenderSubsystem;
@@ -407,7 +412,7 @@ export class ImmersiveMapRenderer {
    */
   readonly ready: Promise<void>;
   /** What the label subsystems read of the frame being drawn. */
-  private labelInput: Omit<LabelFrameInput, "buildingRise" | "buildingRiseSignature"> | undefined;
+  private labelInput: Omit<LabelFrameInput, "roofs" | "roofsSignature"> | undefined;
   private labelDraw: LabelDrawFrame | undefined;
   private surfaceLabelFrame: SurfaceLabelFrame | undefined;
   /** The labels are off and every one of them has faded out: the label work waits for them to show again. */
@@ -481,7 +486,7 @@ export class ImmersiveMapRenderer {
   private endureFrame: Omit<EndureWorldFrameInput, "shadowFrameState" | "resolvedShadowFrameState"> | undefined;
   /** What the models read of the frame being drawn. */
   private sceneModelFrame: Omit<SceneModelFrameInput, "shadowFrameState"> | undefined;
-  private modelTileFrame: Omit<ModelTileFrameInput, "shadowFrameState"> | undefined;
+  private modelTileFrame: Omit<ModelTileFrameInput, "shadowFrameState" | "standingBuildings"> | undefined;
   /** How an export's map draws, `undefined` for a map on screen. */
   private readonly offscreen: OffscreenMapRendering | undefined;
   /** What the last offscreen frame left to settle. */
@@ -543,7 +548,9 @@ export class ImmersiveMapRenderer {
     // An export's map shares the disk cache of the map on screen and never
     // clears it, and a renderer built again for new settings is no launch.
     const cacheCleared =
-      settings.tiles.cache.clearDiskCachesOnLaunch && options.offscreen === undefined && options.isRecreation !== true ? clearPreparedTileDatabase() : Promise.resolve();
+      settings.tiles.cache.clearDiskCachesOnLaunch && options.offscreen === undefined && options.isRecreation !== true
+        ? Promise.all([clearPreparedTileDatabase(), clearPreparedTileDatabase(buildingTileDatabaseName)]).then(() => undefined)
+        : Promise.resolve();
     // The workers open the cache with their setup, so after it is cleared.
     const glyphsLoading = Promise.all([atlasMetricsLoading, cacheCleared]).then(([metrics]) => metrics.glyphs);
     const workers = makeWorkerPipeline(settings, glyphsLoading, options.workers ?? defaultWorkerCount());
@@ -697,7 +704,7 @@ export class ImmersiveMapRenderer {
     });
     const flattening = settings.tiles.groundFlattening;
     this.tileState = { placements: [], renderSurfaceMode: "flat", flatRenderState: { pan: [0, 0], renderMapSize: 1 }, globe: { panX: 0, panY: 0, radius: 1, transition: 1 } };
-    this.standingState = { placements: [], renderSurfaceMode: "flat", flatRenderState: this.tileState.flatRenderState, timeSeconds: 0, projectionView: new Float64Array(16) };
+    this.standingState = { visibleTiles: [], centerWorldMercator: [0.5, 0.5], groundPlacements: [], treePlacements: [], renderSurfaceMode: "flat", flatRenderState: this.tileState.flatRenderState, timeSeconds: 0, projectionView: new Float64Array(16) };
     const tileState = (): TileFrameState => this.tileState;
     const standingState = (): StandingFrameState => this.standingState;
     const sceneState = (): SceneFrameState | undefined => this.sceneState;
@@ -707,10 +714,12 @@ export class ImmersiveMapRenderer {
     // The ground's shadow mask, in its own pass after the shadow map's.
     this.engine.register(new GroundShadowMaskSubsystem(device, this.shadows.resources));
     // What stands on the flat map: the buildings, then the trees in their
-    // layer. Their frame group carries the camera, the fogs and the shadows.
-    this.standingFrame = new StandingFrame(device, standingPipelines, this.cameraBuffer, this.groundFogBuffer, this.shadows, this.palette.buffer, GroundFogUniform.byteLength);
-    // The models before the buildings: the buildings leave out the ones a
-    // drawn model stands in for, and wait for the model tiles on their way.
+    // layer. Their frame group carries the camera, the fog and the shadows.
+    this.standingFrame = new StandingFrame(device, standingPipelines, this.cameraBuffer, this.shadows, this.palette.buffer, GroundFogUniform.byteLength);
+    // The scene models, which start the frame's model state over, then the
+    // buildings, then the model tiles, which take the height of the
+    // buildings they come in over. The buildings read the models drawn once
+    // every one of them has updated.
     this.models = new ImmersiveMapModelRuntime({
       gpu,
       pipeline: pipelineContextOf(gpu, sampleCount),
@@ -719,7 +728,7 @@ export class ImmersiveMapRenderer {
       settings: () => this.settings,
       controller: options.sceneModels,
       sceneModelFrame: () => ({ ...this.sceneModelFrame!, shadowFrameState: this.shadows.resolvedFrameState }),
-      modelTileFrame: () => ({ ...this.modelTileFrame!, shadowFrameState: this.shadows.resolvedFrameState }),
+      modelTileFrame: () => ({ ...this.modelTileFrame!, standingBuildings: this.buildings.standing, shadowFrameState: this.shadows.resolvedFrameState }),
       requestFrame: () => {
         if (!this.destroyed) this.loop.requestFrame("sceneModelAssetLoaded");
       },
@@ -727,12 +736,23 @@ export class ImmersiveMapRenderer {
         this.selectionHandler.handleFeatureDidChange();
       },
     });
-    this.models.register(this.engine);
-    this.buildings = new BuildingExtrusionSubsystem(device, standingPipelines, this.standingFrame, () => this.settings.scene.extrusion, standingState, {
-      state: this.models.state,
-      isLive: (resident) => this.gpuTiles.get(tileKey(resident.tile))?.gpu === resident.gpu,
-    });
-    this.engine.register(this.buildings);
+    this.buildingTiles = new BuildingTilesRuntime(
+      device,
+      () => {
+        if (!this.destroyed) this.loop.requestFrame("tileAvailable");
+      },
+      location.href,
+    );
+    this.buildings = new BuildingExtrusionSubsystem(
+      device,
+      standingPipelines,
+      this.standingFrame,
+      () => this.settings.scene.extrusion,
+      standingState,
+      () => this.buildingTiles.store,
+      this.models.state,
+    );
+    this.models.register(this.engine, () => this.engine.register(this.buildings));
     // Before the ground of either surface: the planner's decision in the stencil.
     this.placementStencil = new PlacementStencilSubsystem(device, placement, tileState, this.reliefGpu, flattening);
     this.engine.register(this.placementStencil);
@@ -749,7 +769,7 @@ export class ImmersiveMapRenderer {
       this.reliefCasters = new GroundReliefShadowCasterSubsystem(device, pipelines.drawLayout, this.reliefGpu, flattening, tileState, () => this.shadows.frameState);
       this.engine.register(this.reliefCasters);
     }
-    // After the ground's subsystem: the trees' shadow discs lie over the roads.
+    // After the ground shadow mask's subsystem: the trees lay their shadows over its triangle.
     this.treeModels = new TreeModelStore(device, () => this.loop.requestFrame("sceneModelAssetLoaded"));
     this.trees = new TreeSubsystem(
       device,
@@ -759,8 +779,9 @@ export class ImmersiveMapRenderer {
       () => this.settings.scene.trees,
       () => this.settings.scene.extrusion.riseSeconds,
       () => this.settings.scene.light,
-      () => themeTreePalette(this.settings.data.mapStyle.theme),
+      (kind) => themeTreePalette(this.settings.data.mapStyle.theme, kind),
       standingState,
+      this.buildings.roofs,
       this.models.state,
       (gpu) => {
         for (const resident of this.gpuTiles.values()) {
@@ -1029,7 +1050,7 @@ export class ImmersiveMapRenderer {
     );
     this.engine.register(new SurfaceLabelSubsystem(labelGpu, () => this.surfaceLabelFrame));
     const labelInput = (): LabelFrameInput | undefined =>
-      this.labelInput === undefined ? undefined : { ...this.labelInput, buildingRise: this.buildings.riseCoverage, buildingRiseSignature: this.buildings.riseSignature };
+      this.labelInput === undefined ? undefined : { ...this.labelInput, roofs: this.buildings.roofs, roofsSignature: this.buildings.roofsSignature };
     this.engine.register(new ScreenLabelSubsystem(labelGpu, this.labelPrepare, labelInput, () => this.labelDraw));
     this.loop.requestFrame("externalStateChanged");
   }
@@ -1076,8 +1097,9 @@ export class ImmersiveMapRenderer {
       store: this.store,
       loader: this.loader,
       terrainDemand: this.relief?.store,
-      buildingsMinimumTileZoom: BuildingCoveragePlanner.minimumDrawZoom(this.settings),
+      treesMinimumTileZoom: TreeCoveragePlanner.minimumSourceZoom(this.settings),
     });
+    this.buildingTiles.connect(workers, this.settings);
     workers.onArchiveDepth = (maxZoom) => {
       if (this.destroyed || !this.archiveDepths.observe(maxZoom, this.archiveRevision)) return;
       const next = this.settings.resolvingArchiveDepth(maxZoom);
@@ -1093,7 +1115,7 @@ export class ImmersiveMapRenderer {
 
   /**
    * The archive turned out deeper or shallower than the depth the map was
-   * planned by: the coverage, the parse (the buildings' deepest zoom, the
+   * planned by: the coverage, the parse (the trees' deepest zoom, the
    * ground flattening) and the disk cache's namespace all follow it, so the
    * workers and every tile are rebuilt under the corrected settings, as the
    * Swift host re-applies its settings on `TileArchiveDepths.didChange`.
@@ -1165,6 +1187,7 @@ export class ImmersiveMapRenderer {
     this.labelPrepare?.adopt(settings.data.labels);
     this.adoptPinSettings(settings);
     this.models.applySettings(settings);
+    this.buildingTiles.applySettings(settings);
     this.adoptRasterization(settings.tiles.rasterization);
     if (settings.data.labels.isEnabled) this.labelsFadedOut = false;
     this.loop.requestFrame("externalStateChanged");
@@ -1598,13 +1621,14 @@ export class ImmersiveMapRenderer {
   }
 
   /** Tears everything down: the loop, the listeners, the workers, the GPU resources and the canvas. */
-  /** The network is back after being away: the tiles, the terrain and the models that failed without it are asked again. */
+  /** The network is back after being away: the tiles, the terrain, the models and the buildings that failed without it are asked again. */
   private networkDidReturn(): void {
     if (this.destroyed) return;
     // The loader is made once the workers are: an event before that finds nothing waiting.
     (this.loader as TileLoader<DownloadHandle> | undefined)?.networkDidReturn();
     this.relief?.store.networkDidReturn();
     (this.models as ImmersiveMapModelRuntime | undefined)?.networkDidReturn();
+    (this.buildingTiles as BuildingTilesRuntime | undefined)?.networkDidReturn();
   }
 
   destroy(): void {
@@ -1646,6 +1670,7 @@ export class ImmersiveMapRenderer {
     this.palette.destroy();
     this.shadows.destroy();
     this.buildings.destroy();
+    this.buildingTiles.destroy();
     this.standingFrame.destroy();
     this.trees.destroy();
     this.treeModels.destroy();
@@ -1808,7 +1833,10 @@ export class ImmersiveMapRenderer {
       relief: reliefFrame,
     };
     this.standingState = {
-      placements: placement.buildingPlaceTilesContext.tilePlacements,
+      visibleTiles: visibleContent.visibleTiles,
+      centerWorldMercator: center,
+      groundPlacements: placement.placeTilesContext.tilePlacements,
+      treePlacements: placement.treePlaceTilesContext.tilePlacements,
       renderSurfaceMode: presentation.renderSurfaceMode,
       flatRenderState: presentation.flatRenderState,
       timeSeconds: now,
@@ -1939,7 +1967,7 @@ export class ImmersiveMapRenderer {
       const modelCasters =
         endureSentinel === null ? this.models.state.staticShadowCasters : [...this.models.state.staticShadowCasters, endureSentinel];
       return this.shadows.plan({
-        buildingPlacements: this.buildings.drawnPlacements,
+        buildingPlacements: this.buildings.casters,
         buildingRiseSignature: this.buildings.shadowRiseSignature,
         modelCasters,
         hasMovingModelCasters: this.models.state.hasMovingShadowCasters || this.endureWorld.hasDynamicShadowCasters,
@@ -1998,6 +2026,7 @@ export class ImmersiveMapRenderer {
         pendingTerrainTiles: relief?.state.pendingTerrainTileCount ?? 0,
         pendingLayerMeshes: this.layerRuntime.subsystem.pendingCount,
         pendingSceneModelMeshes: this.models.pendingCount,
+        pendingBuildingTiles: this.buildings.pendingCount,
         labelFadeActive: this.labelPrepare?.hasActiveFadeAnimations ?? false,
         pinAnimationActive: this.pinsRenderer?.hasActiveAnimations ?? false,
         extrusionRiseActive: this.buildings.isRising || this.trees.isRising,
@@ -2030,7 +2059,7 @@ export class ImmersiveMapRenderer {
         terrainFollowReport: renderCamera.lastTerrainFollowReport ?? undefined,
         timings: { frameDeltaSeconds: deltaTime, cpuMilliseconds: performance.now() - cpuStart, gpuMilliseconds: this.engine.gpuMilliseconds, drawCount: this.engine.drawParameters.recordCount },
         tiles: { visible: placement.visibleTilesCount, ready: placement.readyTilesCount, requested: placement.requestedTilesCount, rendered: placement.renderedTilesCount },
-        pending: { terrainTiles: relief?.state.pendingTerrainTileCount ?? 0, layerMeshes: this.layerRuntime.subsystem.pendingCount, sceneModelMeshes: this.models.pendingCount },
+        pending: { terrainTiles: relief?.state.pendingTerrainTileCount ?? 0, layerMeshes: this.layerRuntime.subsystem.pendingCount, sceneModelMeshes: this.models.pendingCount, buildingTiles: this.buildings.pendingCount },
         ...this.debugLabelReport(height),
       });
     }
@@ -2047,6 +2076,7 @@ export class ImmersiveMapRenderer {
         pendingTerrainTiles: relief?.state.pendingTerrainTileCount ?? 0,
         pendingLayerMeshes: this.layerRuntime.subsystem.pendingCount,
         pendingSceneModelMeshes: this.models.pendingCount,
+        pendingBuildingTiles: this.buildings.pendingCount,
         drawnAppLayers: this.layerRuntime.subsystem.drawnLayerCount,
         drawnTileGridTiles: this.tileGridRuntime.subsystem.drawnTileCount,
       });

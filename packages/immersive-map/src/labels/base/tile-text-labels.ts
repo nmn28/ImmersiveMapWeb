@@ -21,10 +21,8 @@ export interface TileTextLabels {
   readonly count: number;
   /** The anchor as a share of the tile, (0, 0) north-west, two per label. */
   readonly uv: Float32Array;
-  /** The roof over the anchor in tile units (a 4096 extent), zero on open ground. */
-  readonly roofHeight: Float32Array;
-  /** 1 where the label draws on that roof. */
-  readonly liftsToRoof: Uint8Array;
+  /** The building whose roof the label stands on, by its feature id, 0 for one on the ground. */
+  readonly buildingFeatureIds: BigUint64Array;
   /** The collision box in layout points, two per label. */
   readonly sizePoints: Float32Array;
   readonly ranks: BaseLabelRanks;
@@ -43,8 +41,7 @@ export function makeTileTextLabels(meta: TextLabelSetMeta): TileTextLabels {
   const inputs = meta.placementInputs;
   const count = inputs.length;
   const uv = new Float32Array(count * 2);
-  const roofHeight = new Float32Array(count);
-  const liftsToRoof = new Uint8Array(count);
+  const buildingFeatureIds = new BigUint64Array(count);
   const sizePoints = new Float32Array(count * 2);
   const ranks = makeBaseLabelRanks(count);
   const keys = new BigUint64Array(count);
@@ -55,8 +52,7 @@ export function makeTileTextLabels(meta: TextLabelSetMeta): TileTextLabels {
     const input = inputs[index]!;
     uv[index * 2] = input.uv[0];
     uv[index * 2 + 1] = input.uv[1];
-    roofHeight[index] = input.roofHeight;
-    liftsToRoof[index] = input.liftsToRoof ? 1 : 0;
+    buildingFeatureIds[index] = parseLabelKey(input.buildingFeatureId);
     sizePoints[index * 2] = input.labelSizePoints[0];
     sizePoints[index * 2 + 1] = input.labelSizePoints[1];
     const key = parseLabelKey(input.key);
@@ -70,5 +66,5 @@ export function makeTileTextLabels(meta: TextLabelSetMeta): TileTextLabels {
     maxCameraZoom[index] = input.maxCameraZoom ?? Infinity;
     isLocal[index] = input.isLocal ? 1 : 0;
   }
-  return { count, uv, roofHeight, liftsToRoof, sizePoints, ranks, keys, minCameraZoom, maxCameraZoom, isLocal, rankOrder: sortedRankOrder(ranks, count) };
+  return { count, uv, buildingFeatureIds, sizePoints, ranks, keys, minCameraZoom, maxCameraZoom, isLocal, rankOrder: sortedRankOrder(ranks, count) };
 }

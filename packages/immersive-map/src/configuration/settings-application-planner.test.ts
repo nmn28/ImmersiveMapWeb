@@ -192,15 +192,10 @@ describe("planSettingsApplication", () => {
     expect(kept.data.modelArchive.depthBias).toEqual(zoomCurve(0.02));
   });
 
-  /** The default bias is there at the models' zoom and down to a trace from zoom 15.5. */
-  test("the default model depth bias falls by zoom 15.5", () => {
+  /** No building stands under a drawn model, so there is nothing to bring it in front of. */
+  test("the default model depth bias is none at every zoom", () => {
     const archive = modelArchiveSettings({ archiveURL: "https://tiles.example.com/models.pmtiles" });
-    expect(modelDepthBias(archive, 13)).toBe(0.05);
-    expect(modelDepthBias(archive, 14)).toBe(0.05);
-    expect(modelDepthBias(archive, 15.5)).toBe(0.01);
-    expect(modelDepthBias(archive, 18)).toBe(0.01);
-    expect(modelDepthBias(archive, 14.75)).toBeGreaterThan(0.01);
-    expect(modelDepthBias(archive, 14.75)).toBeLessThan(0.05);
+    for (const zoom of [13, 14.75, 15.5, 18]) expect(modelDepthBias(archive, zoom)).toBe(0);
   });
 
   /** A change of the bias alone applies live. */
@@ -215,8 +210,8 @@ describe("planSettingsApplication", () => {
   /** The zooms the models and their levels of detail show from are read each frame, as the bias is, and the budget trims the store in place. */
   test("a change of the models' zooms or the archive's budget applies live", () => {
     const previous = settings.modelArchive("https://tiles.example.com/models.pmtiles");
-    expect(previous.data.modelArchive).toMatchObject({ minimumZoom: 14, mediumDetailZoom: 15, highDetailZoom: 16, detailSwitchMargin: 0.15 });
-    const zooms = planSettingsApplication(previous, previous.modelArchiveSettings({ minimumZoom: 13, mediumDetailZoom: 14.5, highDetailZoom: 16, detailSwitchMargin: 0 }));
+    expect(previous.data.modelArchive).toMatchObject({ minimumZoom: 13, mediumDetailZoom: 15, highDetailZoom: 16, detailSwitchMargin: 0.15 });
+    const zooms = planSettingsApplication(previous, previous.modelArchiveSettings({ minimumZoom: 14, mediumDetailZoom: 14.5, highDetailZoom: 16, detailSwitchMargin: 0 }));
     expect(zooms.changedDomains).toEqual(domains("modelArchive"));
     expect(zooms.actions).toEqual(actions("liveApply"));
     expect(zooms.requiresRendererRecreation).toBe(false);

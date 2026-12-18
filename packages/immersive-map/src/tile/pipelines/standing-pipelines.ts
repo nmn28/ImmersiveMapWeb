@@ -4,28 +4,29 @@
 /**
  * The pipelines of what stands on the flat map: the Swift
  * `ExtrudedTilePipeline` (the buildings into the world pass and depth-only
- * into the shadow map) and `TreePipeline` (the trees and their shadow
- * discs), with the depth-stencil states of `SharedRenderResources` they
- * draw under:
+ * into the shadow map) and `TreePipeline` (the trees and their shadows),
+ * with the depth-stencil states of `SharedRenderResources` they draw under:
  *
  * - the buildings and the trees: the scene depth (less-equal, written), and
  *   the surface mask bit raised where they land (`extrudedStencilTestState`),
  *   so nothing lying on the ground paints over them;
  * - the casters: the scene depth into the shadow map's depth16unorm slice;
- * - the discs: the ground's depth test (less, not written), so a disc stays
- *   off a building standing nearer than its ground, multiplied into the
- *   colour.
+ * - the trees' shadows: none. Each is the tree's model laid flat on the
+ *   ground along the sun's rays, written into the ground shadow mask's pass,
+ *   the darker of it and what the mask has (a minimum blend).
  *
  * Their frame group (`standingFrameLayout`, tile/shaders/standing-frame.wgsl)
- * holds the camera, the fogs, the shadows and the trees' frame. The draws
+ * holds the camera, the fog, the shadows and the trees' frame. The draws
  * read the shared per-draw records (`drawLayout`), the trees'
  * tile a dynamic uniform offset each (their instance index is the tree's).
  */
 
+import { EXTRUDED_VERTEX_STRIDE } from "../../buildings/building-tile-format.ts";
 import groundFog from "../../ground-fog/shaders/ground-fog.wgsl?raw";
 import shadowLibrary from "../../shadows/shaders/shadow.wgsl?raw";
 import { colorCurveValue } from "../../configuration/zoom-curve.ts";
 import type { ImmersiveMapTreePalette } from "../../style/theme.ts";
+import { GroundShadowMask } from "../../shadows/ground-shadow-mask.ts";
 import { ShadowCascadeAtlas } from "../../shadows/shadow-cascade-atlas.ts";
 import standingFrame from "../shaders/standing-frame.wgsl?raw";
 import extruded from "../shaders/tile-extruded.wgsl?raw";
@@ -37,27 +38,29 @@ import { stageEntry } from "../../render/core/stage-constants.ts";
 import { TILE_PALETTE_COLOR_BYTES } from "../palette/tile-palette-layout.ts";
 import { ArenaStride } from "../store/tile-gpu.ts";
 
-/** The 12-byte extruded vertex (the Swift `ExtrudedVertexIn`). */
-export const EXTRUDED_VERTEX_STRIDE = 12;
 /** The 16-byte tree instance of the arena (the Swift `TreeInstance`). */
 export const TREE_INSTANCE_STRIDE = 16;
 /** One tree tile's uniform slot: the dynamic offsets' alignment. */
 export const TREE_TILE_SLOT_BYTES = 256;
-/** The tree tile's uniform (trees.wgsl `TreeTile`): a matrix and the height scale. */
-export const TREE_TILE_BYTES = 80;
-
 /**
- * The trees' frame uniform (standing-frame.wgsl `TreeFrame`): five vec4f,
- * the light, the crown's colour, the crown's shade, the trunk's colour, and
- * the crown's radius and centre height in the model's metres.
+ * One draw of a tile's trees (trees.wgsl `TreeTile`), of one kind: the
+ * tile's matrix, the height scale, which of the tile's trees are the kind's,
+ * and the kind's colours.
  */
+export const TreeTileUniformLayout = {
+  byteLength: 128,
+  matrix: 0,
+  heightScale: 64,
+  share: 68,
+  crownColor: 80,
+  crownShadeColor: 96,
+  trunkColor: 112,
+} as const;
+
+/** The trees' frame uniform (standing-frame.wgsl `TreeFrame`): the direction towards the light. */
 export const TreeFrameUniformLayout = {
-  byteLength: 80,
+  byteLength: 16,
   lightDirection: 0,
-  crownColor: 16,
-  crownShadeColor: 32,
-  trunkColor: 48,
-  crown: 64,
 } as const;
 
 /**
@@ -121,15 +124,10 @@ function surfaceMaskDepthStencil(format: GPUTextureFormat): GPUDepthStencilState
   };
 }
 
-/** The ground's depth test, nothing written. */
-function groundDepthStencil(format: GPUTextureFormat): GPUDepthStencilState {
-  return { format, depthWriteEnabled: false, depthCompare: "less", stencilWriteMask: 0 };
-}
-
-/** The colour multiplied into the ground under it, the alpha kept. */
-const multiplyBlend: GPUBlendState = {
-  color: { operation: "add", srcFactor: "dst", dstFactor: "zero" },
-  alpha: { operation: "add", srcFactor: "zero", dstFactor: "one" },
+/** The darker of two shadows: nothing on the ground darkens twice. */
+const darkerBlend: GPUBlendState = {
+  color: { operation: "min", srcFactor: "one", dstFactor: "one" },
+  alpha: { operation: "min", srcFactor: "one", dstFactor: "one" },
 };
 
 export class StandingPipelines {
@@ -161,8 +159,7 @@ export class StandingPipelines {
         { binding: 2, visibility: fragment, buffer: {} },
         { binding: 3, visibility: fragment, texture: { sampleType: "depth", viewDimension: "2d-array" } },
         { binding: 4, visibility: fragment, sampler: { type: "comparison" } },
-        { binding: 5, visibility: fragment, buffer: {} },
-        { binding: 6, visibility: both, buffer: {} },
+        { binding: 5, visibility: both, buffer: {} },
         // The frame's palette (tile/palette/tile-palette.ts): the buildings' colours among it.
         { binding: 7, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage", minBindingSize: TILE_PALETTE_COLOR_BYTES } },
       ],
@@ -173,7 +170,7 @@ export class StandingPipelines {
     });
     this.treeTileLayout = device.createBindGroupLayout({
       label: "tree tile",
-      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { hasDynamicOffset: true, minBindingSize: TREE_TILE_BYTES } }],
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { hasDynamicOffset: true, minBindingSize: TreeTileUniformLayout.byteLength } }],
     });
     this.liftsLayout = device.createBindGroupLayout({
       label: "building lifts",
@@ -286,31 +283,52 @@ export class StandingPipelines {
       treeShadow: {
         label: "tree shadows",
         layout: treeLayout,
-        vertex: { module: treeModule, entryPoint: "treeShadowVertex", buffers: [treeInstanceLayout] },
-        fragment: { module: treeModule, entryPoint: "treeShadowFragment", targets: [{ format: colorFormat, blend: multiplyBlend }] },
+        vertex: { module: treeModule, entryPoint: "treeShadowVertex", buffers: [treeModelVertexLayout, treeInstanceLayout] },
+        fragment: { module: treeModule, entryPoint: "treeShadowFragment", targets: [{ format: GroundShadowMask.format, blend: darkerBlend }] },
         primitive: { topology: "triangle-list", cullMode: "none" },
-        depthStencil: groundDepthStencil(depthStencilFormat),
-        multisample,
       },
     };
   }
 }
 
-/** Writes the trees' frame uniform: the light normalized, the palette at the camera zoom, the crown by the model. */
-export function writeTreeFrameUniform(
-  target: Float32Array,
-  light: readonly [number, number, number],
-  palette: ImmersiveMapTreePalette,
-  zoom: number,
-  crownRadiusMetres: number,
-  crownCentreHeightMetres: number,
-): void {
-  const L = TreeFrameUniformLayout;
+/** Writes the trees' frame uniform: the light normalized. */
+export function writeTreeFrameUniform(target: Float32Array, light: readonly [number, number, number]): void {
   const length = Math.hypot(light[0], light[1], light[2]) || 1;
-  target.fill(0);
-  target.set([light[0] / length, light[1] / length, light[2] / length, 0], L.lightDirection / 4);
-  target.set([...colorCurveValue(palette.crownColor, zoom), 1], L.crownColor / 4);
-  target.set([...colorCurveValue(palette.crownShadeColor, zoom), 1], L.crownShadeColor / 4);
-  target.set([...colorCurveValue(palette.trunkColor, zoom), 1], L.trunkColor / 4);
-  target.set([crownRadiusMetres, crownCentreHeightMetres, 0, 0], L.crown / 4);
+  target.set([light[0] / length, light[1] / length, light[2] / length, 0], TreeFrameUniformLayout.lightDirection / 4);
+}
+
+/** One draw of a tile's trees, as `writeTreeTileUniform` takes it. */
+export interface TreeTileDraw {
+  /** The tile's corner and its side in the flat world. */
+  readonly origin: readonly [number, number];
+  readonly size: number;
+  /** How far the tile has risen, 0 to 1. */
+  readonly riseScale: number;
+  /** Which of the tile's trees the draw takes (`TreeStand.share`). */
+  readonly share: number;
+  /** The height of the kind's model. */
+  readonly heightMetres: number;
+  /** The kind's colours, read at `zoom`. */
+  readonly palette: ImmersiveMapTreePalette;
+  readonly zoom: number;
+}
+
+/** Writes one draw's uniform at `byteOffset` of a buffer seen as floats and as integers. */
+export function writeTreeTileUniform(floats: Float32Array, integers: Uint32Array, byteOffset: number, draw: TreeTileDraw): void {
+  const L = TreeTileUniformLayout;
+  const at = (offset: number): number => (byteOffset + offset) / 4;
+  const scale = draw.size / 4096;
+  floats.fill(0, at(0), at(L.byteLength));
+  const matrix = at(L.matrix);
+  floats[matrix] = scale;
+  floats[matrix + 5] = scale;
+  floats[matrix + 10] = scale;
+  floats[matrix + 12] = draw.origin[0];
+  floats[matrix + 13] = draw.origin[1];
+  floats[matrix + 15] = 1;
+  floats[at(L.heightScale)] = draw.riseScale / draw.heightMetres;
+  integers[at(L.share)] = draw.share;
+  floats.set([...colorCurveValue(draw.palette.crownColor, draw.zoom), 1], at(L.crownColor));
+  floats.set([...colorCurveValue(draw.palette.crownShadeColor, draw.zoom), 1], at(L.crownShadeColor));
+  floats.set([...colorCurveValue(draw.palette.trunkColor, draw.zoom), 1], at(L.trunkColor));
 }

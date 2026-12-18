@@ -3,7 +3,7 @@ name = "frame-wasm"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
-description = "The per-frame logic the main thread runs in Wasm : the tile placement planner, the label collisions, the pin collision layout, the tile coverage and the tile grid."
+description = "The per-frame logic the main thread runs in Wasm : the tile placement planner, the label collisions, the pin collision layout, the tile coverage, the building tiles' coverage and the tile grid."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -16,6 +16,7 @@ map-visibility.workspace = true
 text-layout.workspace = true
 tile-loading.workspace = true
 map-style.workspace = true
+tile-parse.workspace = true
 serde_json = "1"
 
 [dev-dependencies]

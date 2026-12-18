@@ -45,7 +45,7 @@ import type { GlobeUniform } from "../../globe/globe-uniform.ts";
 import type { Mat4 } from "../../math/matrix.ts";
 import type { Vec2, Vec3 } from "../../math/vec.ts";
 import type { FlatRenderState, ScreenSpaceProjectionMode } from "../../presentation/resolved-presentation-state.ts";
-import type { BuildingRiseCoverage } from "../../tile/placement/building-rise-coverage.ts";
+import type { BuildingRoofs } from "../../buildings/building-coverage.ts";
 import type { PlaceTile, VisibleTile } from "../../tile/placement/place-tile.ts";
 import { BaseLabelCache, type LabelSourceTile, LabelFrameRecordLayout } from "../base/base-label-cache.ts";
 import { BaseLabelFadeState } from "../base/base-label-fade-state.ts";
@@ -84,10 +84,10 @@ export interface LabelFrameInput {
   readonly centerWorldMercator: Vec2;
   /** The frame's tile zoom, what a road tile's underzoom is counted from. */
   readonly tileZoomLevel: number;
-  /** How far the buildings drawn over each point have risen: what a label on a roof rises by. */
-  readonly buildingRise: BuildingRiseCoverage;
-  /** Changes whenever the rise does, so the labels on the roofs are placed again. */
-  readonly buildingRiseSignature: number;
+  /** The roofs of the buildings the frame draws, as far as they have risen: what a label naming one stands on. */
+  readonly roofs: BuildingRoofs;
+  /** Changes whenever the roofs do, so the labels on them are placed again. */
+  readonly roofsSignature: number;
   /** The frame's ground relief, `undefined` on a map without one: the labels ride it where the frame is on it. */
   readonly relief?: GroundReliefFrame | undefined;
   /** The frame's number, for the base label trace. Without it the trace counts the frames itself. */
@@ -461,7 +461,7 @@ export class BaseLabelPrepare {
       maximumDistanceScale: distanceScale,
     };
     if (frame.screenSpaceProjectionMode === "flat" || frame.globeConstants === undefined) {
-      projectFlatLabels(cache, { ...common, slotOrigins: this.writeSlotOrigins(frame), buildingRise: frame.buildingRise, groundLift: this.groundLift(frame) }, spans, out);
+      projectFlatLabels(cache, { ...common, slotOrigins: this.writeSlotOrigins(frame), roofs: frame.roofs, groundLift: this.groundLift(frame) }, spans, out);
     } else {
       projectGlobeLabels(cache, { ...common, globe: frame.globe, ...frame.globeConstants }, spans, out);
     }
@@ -666,8 +666,8 @@ export class BaseLabelPrepare {
     f[10] = frame.globe.radius;
     f[11] = frame.globe.panX;
     f[12] = frame.globe.panY;
-    // The labels on the roofs rise with the buildings.
-    f[13] = frame.buildingRiseSignature;
+    // The labels on the roofs stand on the buildings the frame draws, and rise with them.
+    f[13] = frame.roofsSignature;
     // The labels on the relief are placed again when its terrain changes,
     // when the datum moves and as it rises or collapses.
     const relief = frame.relief?.isActive === true ? frame.relief : undefined;

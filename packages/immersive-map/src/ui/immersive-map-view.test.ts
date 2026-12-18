@@ -63,6 +63,7 @@ describe("makeFrameEvent", () => {
       pendingTerrainTiles: 2,
       pendingLayerMeshes: 1,
       pendingSceneModelMeshes: 0,
+      pendingBuildingTiles: 0,
       drawnAppLayers: 4,
       drawnTileGridTiles: 0,
       transition: 1,
@@ -71,7 +72,7 @@ describe("makeFrameEvent", () => {
   });
 
   test("nothing on its way is no pending work, any count of it is", () => {
-    const frame = (requested: number, terrain: number, layers: number, models = 0) =>
+    const frame = (requested: number, terrain: number, layers: number, models = 0, buildings = 0) =>
       makeFrameEvent({
         frameNumber: 1,
         cpuStart: 0,
@@ -83,8 +84,9 @@ describe("makeFrameEvent", () => {
         pendingTerrainTiles: terrain,
         pendingLayerMeshes: layers,
         pendingSceneModelMeshes: models,
+        pendingBuildingTiles: buildings,
       }).hasPendingWork;
-    expect([frame(0, 0, 0), frame(1, 0, 0), frame(0, 1, 0), frame(0, 0, 1), frame(0, 0, 0, 1)]).toEqual([false, true, true, true, true]);
+    expect([frame(0, 0, 0), frame(1, 0, 0), frame(0, 1, 0), frame(0, 0, 1), frame(0, 0, 0, 1), frame(0, 0, 0, 0, 1)]).toEqual([false, true, true, true, true, true]);
   });
 
   test("a clock that steps back gives no negative time", () => {

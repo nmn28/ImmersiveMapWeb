@@ -3,19 +3,16 @@
 
 /**
  * What the models tell the rest of a frame, a port of the Swift
- * `SceneModelFrameState`, `ReplacedBuildings` and `StaticModelCasterKey`
- * (`FrameContextSharedState`): the map's buildings the drawn models stand
- * in for, the model tiles still on their way (the buildings under them
- * wait), and what the models cast into the shadow map. It lives in Render
- * because both the models and the buildings read it, and neither reaches
- * into the other.
+ * `SceneModelFrameState` and `StaticModelCasterKey`: the ids of the models
+ * the frame draws, whose buildings it leaves out, and what the models cast
+ * into the shadow map. It lives in Render because both the models and the
+ * buildings read it, and neither reaches into the other.
  */
 
 import { ImmersiveMapProjection } from "../../geo/immersive-map-projection.ts";
 import type { ShadowCasterKeyPlacement } from "../../shadows/shadow-map-reuse-controller.ts";
-import { modelTileDetails, modelTileDetailZoom } from "../../scene-models/model-tiles/model-tile-detail.ts";
 import { quarterChild } from "../../tile/tile-quarters.ts";
-import { type Tile, tileCovers, tileFromKey, tileKey, tileParentAt } from "../../tile/tile.ts";
+import { type Tile, tileKey, tileParentAt } from "../../tile/tile.ts";
 
 /**
  * Geographic 3D AABB of one currently drawn archive model:
@@ -221,8 +218,8 @@ export class ReplacedBuildings {
 
 /**
  * The models' part of one frame. The scene models' subsystem starts it
- * over each frame and the model tiles' subsystem adds to it, both before
- * the buildings update.
+ * over each frame and the model tiles' subsystem adds to it. The buildings
+ * read it once every subsystem has updated.
  */
 export class SceneModelFrameState {
   /** A scene model is animating: the frames keep coming. */
@@ -238,49 +235,18 @@ export class SceneModelFrameState {
    */
   staticShadowCasters: ShadowCasterKeyPlacement[] = [];
   /**
-   * The map's own buildings this frame leaves out. A building is named
-   * only once its model is loaded and shown, so there is never a frame
-   * with neither.
+   * The ids of the models of the model archive the frame draws. A building
+   * that names one is left out of the same frame, its shadow too. A model is
+   * here only once it is loaded and shown, so there is never a frame with
+   * neither.
    */
+  drawnModelIDs: ReadonlySet<string> = new Set();
+  /** Primary OSM building IDs of currently drawn archive models (extracted from `ModelTilePickableModel.primaryOsmId`). */
+  drawnModelPrimaryOsmIds: ReadonlySet<number> = new Set();
+  /** Legacy zoom-keyed replaced building IDs (kept for compatibility with `ReplacedBuildings` callers). */
   replacedBuildings: ReplacedBuildings = ReplacedBuildings.none;
   /** At least one model draws in the world pass this frame. */
   hasDrawnModels = false;
-  /**
-   * The model tiles still on their way this frame with nothing drawn in
-   * their place, by `tileKey`, each of the zoom of its level of detail
-   * (`modelTileDetailZoom`): the buildings under them wait, so the ones a
-   * model stands in for are left out from their first frame instead of
-   * standing until the model comes. A tile whose ground another level's
-   * tiles draw meanwhile is not here: those models have the buildings out
-   * already.
-   */
-  pendingModelTiles: ReadonlySet<string> = new Set();
-  /**
-   * The zoom of the frame's finest map tiles
-   * (`VisibleContentState.tileZoomLevel`), infinite while the models are
-   * not raised: a map tile of it stands for its ground at the finer levels'
-   * zooms too.
-   */
-  baseMapZoom = Number.POSITIVE_INFINITY;
-
-  /**
-   * Whether a model tile over a map tile's ground is still on its way: the
-   * one the map tile lies in, of any level of detail, or, for a map tile of
-   * the frame's base zoom, one of the finer model tiles under it, which that
-   * map tile asked for (`wantedModelTiles`). Any other map tile coarser than
-   * the model tile does not wait for it, as a map tile coarser than every
-   * level never did.
-   */
-  isModelTilePending(mapTile: Tile): boolean {
-    if (this.pendingModelTiles.size === 0) return false;
-    if (mapTile.z >= this.baseMapZoom) {
-      for (const key of this.pendingModelTiles) if (tileCovers(mapTile, tileFromKey(key))) return true;
-    }
-    return modelTileDetails.some((detail) => {
-      const parent = tileParentAt(mapTile, modelTileDetailZoom(detail));
-      return parent !== undefined && this.pendingModelTiles.has(tileKey(parent));
-    });
-  }
   /** Whether a model tile is still rising out of the ground. */
   isRising = false;
   /**
@@ -376,8 +342,8 @@ export class SceneModelFrameState {
    * buildings and props where ModelArchive meshes are active.
    */
   modelArchiveReplacedOsmIds(): number[] {
-    if (this.replacedBuildings.byMapTileZoom.size === 0) return [];
-    const merged = new Set<number>();
+    if (this.drawnModelPrimaryOsmIds.size === 0 && this.replacedBuildings.byMapTileZoom.size === 0) return [];
+    const merged = new Set<number>(this.drawnModelPrimaryOsmIds);
     for (const ids of this.replacedBuildings.byMapTileZoom.values()) {
       for (const id of ids) merged.add(id);
     }
@@ -391,10 +357,10 @@ export class SceneModelFrameState {
     this.hasShadowCasters = false;
     this.hasMovingShadowCasters = false;
     this.staticShadowCasters = [];
+    this.drawnModelIDs = new Set();
+    this.drawnModelPrimaryOsmIds = new Set();
     this.replacedBuildings = ReplacedBuildings.none;
     this.hasDrawnModels = false;
-    this.pendingModelTiles = new Set();
-    this.baseMapZoom = Number.POSITIVE_INFINITY;
     this.isRising = false;
   }
 }
