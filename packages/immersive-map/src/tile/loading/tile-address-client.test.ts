@@ -69,6 +69,35 @@ describe("TileAddressClient", () => {
     expect((error as ArchiveFailure).failure).toEqual({ kind: "http", statusCode: 503, body: "", retryAfter: 7 });
   });
 
+  test("a signed CloudFront template preserves its query string on every tile request and conditional 304", async () => {
+    const signedTemplate = "https://assets.endure.health/tiles/models/v7/{z}/{x}/{y}.tile?Policy=eyJabc~1&Signature=def_2~&Key-Pair-Id=K123";
+    const client = new TileAddressClient({ template: signedTemplate, base: "https://app.endure.health/", maximumZoom: Infinity });
+    const asked200 = host(200, new Uint8Array([1, 2]), { ETag: '"cf-1"' });
+    expect(await client.conditionalTileBytes({ x: 9904, y: 5121, z: 14 }, undefined)).toEqual({
+      kind: "tile",
+      bytes: new Uint8Array([1, 2]),
+      etag: '"cf-1"',
+    });
+    expect(asked200).toEqual([
+      { url: "https://assets.endure.health/tiles/models/v7/14/9904/5121.tile?Policy=eyJabc~1&Signature=def_2~&Key-Pair-Id=K123", headers: {} },
+    ]);
+    const asked304 = host(304);
+    expect(await client.conditionalTileBytes({ x: 9904, y: 5121, z: 14 }, '"cf-1"')).toEqual({ kind: "notModified" });
+    expect(asked304).toEqual([
+      {
+        url: "https://assets.endure.health/tiles/models/v7/14/9904/5121.tile?Policy=eyJabc~1&Signature=def_2~&Key-Pair-Id=K123",
+        headers: { "If-None-Match": '"cf-1"' },
+      },
+    ]);
+  });
+
+  test.each([403, 500])("HTTP %i fails loudly with ArchiveFailure", async (status) => {
+    host(status, new TextEncoder().encode("error"));
+    await expect(new TileAddressClient(addresses).conditionalTileBytes({ x: 1, y: 2, z: 14 }, undefined)).rejects.toMatchObject({
+      failure: { kind: "http", statusCode: status },
+    });
+  });
+
   test("a request that does not arrive is a network failure", async () => {
     vi.stubGlobal("fetch", () => Promise.reject(new TypeError("offline")));
     await expect(new TileAddressClient(addresses).tileBytes(0, 0, 0)).rejects.toMatchObject({ failure: { kind: "network" } });

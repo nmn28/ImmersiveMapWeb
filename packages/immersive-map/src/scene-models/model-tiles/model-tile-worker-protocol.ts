@@ -19,8 +19,14 @@ export type ModelTileTextureMode = "astc" | "rgba8";
 export interface ModelTileWorkerConfig {
   /** The archive's absolute URL. */
   readonly archiveURL: string;
-  /** Where the tiles the archive lists are by address, undefined for an archive they are read out of. */
+  /** Where the tiles are read by address, undefined for a PMTiles archive. */
   readonly tileAddresses: TileAddresses | undefined;
+  /**
+   * Stable IndexedDB cache namespace (query strings stripped so ETag caching
+   * survives rotating signed CloudFront query strings). Defaults to
+   * `cacheNamespaceForURL(archiveURL)` when omitted.
+   */
+  readonly cacheNamespace?: string;
   readonly requestHeaders: Readonly<Record<string, string>>;
   /** The byte quota of the tiles kept on disk, 0 for none. */
   readonly diskCacheSizeInBytes: number;

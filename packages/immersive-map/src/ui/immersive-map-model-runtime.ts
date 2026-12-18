@@ -15,7 +15,6 @@
  */
 
 import { modelDepthBias } from "../configuration/model-archive-settings.ts";
-import { ImmersiveMapTilesService } from "../configuration/tiles-service.ts";
 import type { ImmersiveMapSettings } from "../configuration/immersive-map-settings.ts";
 import type { GpuContext } from "../render/core/gpu-context.ts";
 import { SceneModelFrameState } from "../render/core/scene-model-frame-state.ts";
@@ -23,6 +22,7 @@ import type { FrameEngine } from "../render/frame-engine.ts";
 import type { ImmersiveMapSceneModelTapEvent } from "../scene-models/immersive-map-scene-model-tap-event.ts";
 import type { ResolvedSceneModelSource } from "../scene-models/immersive-map-scene-model.ts";
 import { ImmersiveMapSceneModelsController } from "../scene-models/immersive-map-scene-models-controller.ts";
+import { resolveModelTileSourceConfig } from "../scene-models/model-tiles/addressed-model-tiles.ts";
 import { ModelTileMesh, ModelTileUploader } from "../scene-models/model-tiles/model-tile-mesh.ts";
 import { type ModelTileFrameInput, ModelTileRenderSubsystem } from "../scene-models/model-tiles/model-tile-render-subsystem.ts";
 import { ModelTileSource } from "../scene-models/model-tiles/model-tile-source.ts";
@@ -198,12 +198,11 @@ export class ImmersiveMapModelRuntime {
     const { options, pipelines } = this;
     const { device } = options.gpu;
     const archive = settings.data.modelArchive;
+    const resolved = resolveModelTileSourceConfig(archiveURL, location.href);
     const source = new ModelTileSource({
-      archiveURL: new URL(archiveURL, location.href).href,
-      tileAddresses:
-        archiveURL === ImmersiveMapTilesService.modelArchiveURL
-          ? { template: ImmersiveMapTilesService.modelTileURLTemplate, base: location.href, maximumZoom: Infinity }
-          : undefined,
+      archiveURL: resolved.archiveURL,
+      tileAddresses: resolved.tileAddresses,
+      cacheNamespace: resolved.cacheNamespace,
       requestHeaders: { ...requestHeaders },
       diskCacheSizeInBytes: settings.tiles.cache.preparedTileCacheEnabled ? archive.diskCacheSizeInBytes : 0,
       clearsDiskCache: settings.tiles.cache.clearDiskCachesOnLaunch,

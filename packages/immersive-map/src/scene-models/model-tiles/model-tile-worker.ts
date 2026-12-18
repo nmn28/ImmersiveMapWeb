@@ -37,13 +37,13 @@ import { ArchiveFailure, type ArchiveModule, PMTilesArchiveClient } from "../../
 import { TileAddressClient } from "../../tile/loading/tile-address-client.ts";
 import { clearPreparedTileDatabase, openPreparedTileDatabase, PreparedTileDiskCache } from "../../tile/loading/prepared-tile-cache.ts";
 import { type Tile, tileKey } from "../../tile/tile.ts";
-import { type AddressedTile, addressedTileBytes } from "./addressed-model-tiles.ts";
+import { type AddressedTile, addressedTileBytes, cacheNamespaceForURL } from "./addressed-model-tiles.ts";
 import { type FromModelTileWorker, type ModelTileMeta, modelTileDatabaseName, type ModelTileWorkerConfig, type ToModelTileWorker } from "./model-tile-worker-protocol.ts";
 
 declare const self: DedicatedWorkerGlobalScope;
 
 interface State {
-  archive: PMTilesArchiveClient;
+  archive: PMTilesArchiveClient | undefined;
   addresses: TileAddressClient | undefined;
   cache: PreparedTileDiskCache<null> | undefined;
   /** The tiles by address the host has answered for in this session: their copies on disk are the host's. */
@@ -60,28 +60,31 @@ function post(message: FromModelTileWorker, transfer: Transferable[] = []): void
 async function initialize(config: ModelTileWorkerConfig): Promise<State> {
   await init({ module_or_path: new URL("../../wasm/model_wasm/model_wasm_bg.wasm", import.meta.url) });
   const module: ArchiveModule = { Archive, LocateKind, tileId: (z, x, y) => Archive.tileId(z, x, y) };
-  const archive = new PMTilesArchiveClient(module, config.archiveURL, config.requestHeaders);
+  const addresses = config.tileAddresses === undefined ? undefined : new TileAddressClient(config.tileAddresses, config.requestHeaders);
+  // In addressed mode, never construct a PMTiles client (no silent fallback to .pmtiles).
+  const archive = addresses === undefined ? new PMTilesArchiveClient(module, config.archiveURL, config.requestHeaders) : undefined;
   let cache: PreparedTileDiskCache<null> | undefined;
   if (config.diskCacheSizeInBytes > 0) {
     try {
       if (config.clearsDiskCache) await clearPreparedTileDatabase(modelTileDatabaseName);
       const db = await openPreparedTileDatabase(modelTileDatabaseName);
+      // Strip rotating query strings (e.g. CloudFront signed URLs) from the cache namespace so ETag revalidation survives signature refreshes.
+      const namespace = config.cacheNamespace ?? cacheNamespaceForURL(config.archiveURL);
       // No time to live: an entry goes by the quota, or when its archive was uploaded again.
-      cache = new PreparedTileDiskCache<null>(db, config.archiveURL, { byteQuota: config.diskCacheSizeInBytes, timeToLive: Infinity });
+      cache = new PreparedTileDiskCache<null>(db, namespace, { byteQuota: config.diskCacheSizeInBytes, timeToLive: Infinity });
     } catch {
       // The cache is an optimisation: without it every tile comes from the archive.
       cache = undefined;
     }
   }
   post({ type: "ready" });
-  const addresses = config.tileAddresses === undefined ? undefined : new TileAddressClient(config.tileAddresses, config.requestHeaders);
   return { archive, addresses, cache, confirmed: new Set(), textureMode: config.textureMode === "astc" ? 0 : 1 };
 }
 
 /** The archive's ETag, `undefined` without an answer (no network, or a host that sends none). */
-async function archiveETag(s: State): Promise<string | undefined> {
+async function archiveETag(archive: PMTilesArchiveClient): Promise<string | undefined> {
   try {
-    return await s.archive.archiveETag();
+    return await archive.archiveETag();
   } catch {
     return undefined;
   }
@@ -95,10 +98,11 @@ async function archiveETag(s: State): Promise<string | undefined> {
  */
 async function tileBytes(s: State, tile: Tile): Promise<AddressedTile> {
   if (s.addresses !== undefined) return addressedTileBytes(s.addresses, s.cache, s.confirmed, tile);
-  const etag = s.cache === undefined ? undefined : await archiveETag(s);
+  const archive = s.archive!;
+  const etag = s.cache === undefined ? undefined : await archiveETag(archive);
   const cached = await s.cache?.get(tile, etag).catch(() => undefined);
   if (cached !== undefined && cached.arena.byteLength > 0) return { bytes: new Uint8Array(cached.arena), fromDisk: true };
-  const outcome = await s.archive.tileBytes(tile.z, tile.x, tile.y);
+  const outcome = await archive.tileBytes(tile.z, tile.x, tile.y);
   if (outcome.kind === "outsideZoomRange") return "zoomMissing";
   if (outcome.kind !== "tile" || outcome.bytes.byteLength === 0) return undefined;
   if (s.cache !== undefined) {
