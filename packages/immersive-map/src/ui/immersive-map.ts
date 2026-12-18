@@ -45,7 +45,7 @@ import type { SceneFrameState } from "../render/scene-frame-state.ts";
 import type { ResolvedPresentationState } from "../presentation/resolved-presentation-state.ts";
 import { HorizonRenderSubsystem } from "../horizon/horizon-render-subsystem.ts";
 import { StarfieldRenderSubsystem } from "../starfield/starfield-render-subsystem.ts";
-import { themeBaseColors } from "../style/theme.ts";
+import { type ImmersiveMapBaseColors, themeBaseColors } from "../style/theme.ts";
 import { OVERVIEW_FADE_BYTES, writeOverviewFade } from "../tile/drawers/flat-map-surface-drawer.ts";
 import { defaultMaxConcurrentDiskLoads, TileLoader } from "../tile/loading/tile-loader.ts";
 import { labelAtlasGlyphs, type LabelAtlasGlyphs, preparedTileCacheNamespace, tileParserConfig } from "../tile/loading/tile-parser-config.ts";
@@ -361,6 +361,8 @@ export class ImmersiveMapRenderer {
   private readonly globeBuffer: GPUBuffer;
   /** The frame's palette: the colours the tiles name, written each frame. */
   private readonly palette: TilePaletteFrame;
+  /** What no tile paints, at the zoom of the frame last prepared. */
+  private baseColors: ImmersiveMapBaseColors;
   private readonly globeStaging = new Float32Array(GlobeFrameUniformLayout.byteLength / 4);
   private readonly gpuCameraMatrix: Mat4 = new Float64Array(16);
   /** The tile pipelines' frame group, built again when a shadow texture is made again. */
@@ -656,6 +658,7 @@ export class ImmersiveMapRenderer {
     this.groundFogBuffer = device.createBuffer({ label: "ground fog", size: GroundFogUniform.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.globeBuffer = device.createBuffer({ label: "globe", size: GlobeFrameUniformLayout.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.palette = new TilePaletteFrame(device);
+    this.baseColors = themeBaseColors(this.settings.data.mapStyle.theme, 0);
     this.shadows = new ShadowFrameRuntime(device);
     // The ground relief: the terrain store, its frame state and its GPU side
     // (the occlusion of the sky is computed on the GPU).
@@ -735,7 +738,7 @@ export class ImmersiveMapRenderer {
     this.engine.register(this.placementStencil);
     // The far rings' textures, then the vector ground, on either surface:
     // each source paints the ground its mark names, in whatever order.
-    this.rasterTiles = new RasterTileSubsystem(device, rasterPipeline, tileState, () => themeBaseColors(this.settings.data.mapStyle.theme).map, this.reliefGpu, flattening);
+    this.rasterTiles = new RasterTileSubsystem(device, rasterPipeline, tileState, () => this.baseColors.map, this.reliefGpu, flattening);
     this.rasterization = settings.tiles.rasterization;
     this.resampleRaster = (rasterization) =>
       this.rasterTiles.currentPipeline.resampled({ device, colorFormat: gpu.colorFormat, depthStencilFormat: gpu.depthStencilFormat, sampleCount }, pipelines, rasterization, gpu.capabilities.clipDistances);
@@ -782,7 +785,7 @@ export class ImmersiveMapRenderer {
     });
     this.layers = this.layerRuntime.controller;
     this.engine.register(this.layerRuntime.subsystem);
-    this.globeCaps = new GlobeCapSubsystem(pipelineContextOf(gpu, sampleCount), pipelines, tileState, () => themeBaseColors(this.settings.data.mapStyle.theme));
+    this.globeCaps = new GlobeCapSubsystem(pipelineContextOf(gpu, sampleCount), pipelines, tileState, () => this.baseColors);
     this.engine.register(this.globeCaps);
     this.horizon = new HorizonRenderSubsystem(sceneGpu, sceneState);
     this.engine.register(this.horizon);
@@ -1825,12 +1828,9 @@ export class ImmersiveMapRenderer {
     queue.writeBuffer(this.overviewFadeBuffer, 0, this.overviewFadeStaging);
     // Only the sphere's shaders read the globe uniform: a flat frame leaves it as it was.
     this.globeConstants = presentation.renderSurfaceMode !== "flat" ? this.writeGlobeUniform(presentation, projectionView) : undefined;
-    // The palette: the globe's look of the ground handed over to the
-    // plane's with the air at the semantic transition, as the labels' (1 on
-    // the plane, the Swift `FrameContext.groundHandover`), a look switched
-    // at a camera zoom read at the planning zoom.
-    const paletteHandover = presentation.renderSurfaceMode === "spherical" ? airHandover(settings.presentation, presentation.presentationState.transition) : 1;
-    this.palette.write(settings.data.mapStyle, paletteHandover, cameraFrame.planningZoom);
+    // The style's colours follow the planning zoom, and nothing of the surface.
+    this.palette.write(settings.data.mapStyle, cameraFrame.planningZoom);
+    this.baseColors = themeBaseColors(settings.data.mapStyle.theme, cameraFrame.planningZoom);
     this.pinFrame = { cameraUniform: { matrix: projectionView, eye: cameraFrame.cameraEye }, presentation, screenMatrix: cameraFrame.cameraMatrices.screen, timeSeconds: now };
     this.layerFrame = layerFrameOf(presentation, cameraFrame, reliefFrame?.isActive ?? false);
     this.tileGridFrame = tileGridFrameOf(presentation, cameraFrame);
@@ -1892,7 +1892,7 @@ export class ImmersiveMapRenderer {
     const setup: FrameSetup = {
       ...this.frameSetup,
       availability: { ...this.frameSetup.availability, renderSurfaceMode: presentation.renderSurfaceMode },
-      clearColor: frameClearColor(transition, settings.presentation, settings.scene.space, themeBaseColors(settings.data.mapStyle.theme).map),
+      clearColor: frameClearColor(transition, settings.presentation, settings.scene.space, cameraFrame.planningZoom, this.baseColors.map),
       ...(endurePost === undefined ? {} : { endurePost }),
       // The road names hide behind the buildings from their zoom on, on the
       // flat map: the overlay tests them against the world's depth.
@@ -1906,7 +1906,7 @@ export class ImmersiveMapRenderer {
       settings,
       cameraFrame,
       presentation,
-      mapColor: themeBaseColors(settings.data.mapStyle.theme).map,
+      mapColor: this.baseColors.map,
       timeSeconds: now,
       groundRelief: reliefFrame === undefined ? undefined : { isActive: reliefFrame.isActive, datumMetres: reliefFrame.datumMetres },
       mountainousness: relief?.terrainSurroundings?.mountainousness ?? 0,

@@ -2,31 +2,62 @@
 // SPDX-License-Identifier: MIT
 
 /**
- * A model tile read from its address, where the archive's directory lists it
- * (the Swift `ModelTileSource.archiveBytes`): a tile that is not listed costs
- * no request, and one that is comes of the version the directory is of, whose
- * ETag the answer carries.
+ * A model tile read from its address, the Swift `ModelTileSource.addressedTile`:
+ * no archive is read. A tile of a zoom the models are baked at
+ * (`ModelTileDetail`) is asked of its address, HTTP 204 is a tile with no
+ * models, and each tile is kept on disk with the ETag it came with. Asked
+ * again in a later session it is asked with that ETag (`If-None-Match`), and
+ * HTTP 304 serves the copy on disk. A tile asked once in a session is not
+ * asked again in it, and with no network the copy on disk serves.
  */
 
-import { ArchiveFailure, type ArchiveOutcome, type PMTilesArchiveClient } from "../../tile/loading/archive-client.ts";
-import type { TileAddressClient } from "../../tile/loading/tile-address-client.ts";
-import type { Tile } from "../../tile/tile.ts";
+import type { ConditionalOutcome } from "../../tile/loading/tile-address-client.ts";
+import { tileKey, type Tile } from "../../tile/tile.ts";
+import { modelTileDetailOfZoom } from "./model-tile-detail.ts";
+
+/** The disk cache, as far as tiles by address use it. */
+export interface AddressedTileCache {
+  get(tile: Tile): Promise<{ arena: ArrayBuffer; sourceETag: string | undefined } | undefined>;
+  put(tile: Tile, entry: { arena: ArrayBuffer; meta: null; sourceETag: string | undefined }): Promise<void>;
+  remove(tile: Tile): Promise<void>;
+}
+
+export type AddressedTile = { bytes: Uint8Array; fromDisk: boolean } | "zoomMissing" | undefined;
 
 export async function addressedTileBytes(
-  archive: Pick<PMTilesArchiveClient, "presence" | "archiveETag" | "forgetIndex">,
-  addresses: Pick<TileAddressClient, "tileBytes">,
+  addresses: { conditionalTileBytes(tile: Tile, etag: string | undefined): Promise<ConditionalOutcome> },
+  cache: AddressedTileCache | undefined,
+  confirmed: Set<string>,
   tile: Tile,
-): Promise<ArchiveOutcome> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const presence = await archive.presence(tile.z, tile.x, tile.y);
-    if (presence !== "held") return { kind: presence };
-    const etag = await archive.archiveETag();
-    const outcome = await addresses.tileBytes(tile.z, tile.x, tile.y, undefined, etag?.replaceAll('"', ""));
-    if (outcome.kind === "tile") return { ...outcome, etag };
-    if (outcome.kind !== "missing") return outcome;
-    // Listed, and not there: published again since the directory was read.
-    archive.forgetIndex();
+): Promise<AddressedTile> {
+  if (modelTileDetailOfZoom(tile.z) === undefined) return "zoomMissing";
+  const key = tileKey(tile);
+  const cached = await cache?.get(tile).catch(() => undefined);
+  const kept = cached !== undefined && cached.arena.byteLength > 0 ? cached : undefined;
+  if (kept !== undefined && confirmed.has(key)) return { bytes: new Uint8Array(kept.arena), fromDisk: true };
+  let answer: ConditionalOutcome;
+  try {
+    answer = await addresses.conditionalTileBytes(tile, kept?.sourceETag || undefined);
+  } catch (error) {
+    // No network, or a host in trouble: the copy on disk serves until the host answers.
+    if (kept === undefined) throw error;
+    return { bytes: new Uint8Array(kept.arena), fromDisk: true };
   }
-  // Tried again later: a place the directory lists is not one with no models.
-  throw new ArchiveFailure({ kind: "http", statusCode: 404, body: "", retryAfter: undefined });
+  confirmed.add(key);
+  switch (answer.kind) {
+    case "notModified":
+      // Asked with an ETag only for a tile on disk.
+      return { bytes: new Uint8Array(kept!.arena), fromDisk: true };
+    case "missing":
+      if (cached !== undefined) await cache?.remove(tile).catch(() => undefined);
+      return undefined;
+    case "tile":
+      if (answer.bytes.byteLength === 0) {
+        if (cached !== undefined) await cache?.remove(tile).catch(() => undefined);
+        return undefined;
+      }
+      // The save keeps its own copy: the bytes are decoded here and their blocks transferred.
+      if (cache !== undefined) void cache.put(tile, { arena: answer.bytes.slice().buffer, meta: null, sourceETag: answer.etag }).catch(() => undefined);
+      return { bytes: answer.bytes, fromDisk: false };
+  }
 }

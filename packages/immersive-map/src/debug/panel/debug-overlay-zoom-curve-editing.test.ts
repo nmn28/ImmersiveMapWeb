@@ -7,7 +7,7 @@
 import { describe, expect, test } from "vitest";
 import { closedRange } from "../../math/closed-range.ts";
 import { zoomCurve } from "../../configuration/zoom-curve.ts";
-import { DebugOverlayZoomCurveAxes as Axes, DebugOverlayZoomCurveEditing as Editing, DebugOverlayZoomCurveGraph as Graph } from "./debug-overlay-zoom-curve-editing.ts";
+import { curveWithValueAt, DebugOverlayZoomCurveAxes as Axes, DebugOverlayZoomCurveEditing as Editing, DebugOverlayZoomCurveGraph as Graph } from "./debug-overlay-zoom-curve-editing.ts";
 
 const rect = { x: 0, y: 0, width: 220, height: 100 };
 const axes = Axes.of(closedRange(0, 22), closedRange(0, 1));
@@ -32,6 +32,18 @@ describe("DebugOverlayZoomCurveAxes", () => {
     const metres = Axes.of(closedRange(0, 22), closedRange(10, 2_000_000), { isLogarithmic: true });
     const value = Axes.value(metres, 42, rect);
     expect(Number(value.toPrecision(2))).toBeCloseTo(value, 6);
+  });
+});
+
+describe("curveWithValueAt", () => {
+  test("a value the same at every zoom stays one", () => {
+    expect(curveWithValueAt(zoomCurve(0.5), 9, 0.7)).toEqual(zoomCurve(0.7));
+    expect(curveWithValueAt([0, 0, 1], 9, [1, 0, 0])).toEqual([1, 0, 0]);
+  });
+
+  test("the stop nearest to the camera's zoom takes the value and the others stay", () => {
+    expect(curveWithValueAt(zoomCurve({ 5: 1, 7: 2, interpolation: "step" }), 6.6, 3)).toEqual(zoomCurve({ 5: 1, 7: 3, interpolation: "step" }));
+    expect(curveWithValueAt({ 5: [0, 0, 0], 7: [1, 1, 1] }, 2, [1, 0, 0])).toEqual({ 5: [1, 0, 0], 7: [1, 1, 1] });
   });
 });
 
@@ -62,6 +74,10 @@ describe("DebugOverlayZoomCurveEditing", () => {
   test("the last stop stays", () => {
     expect(Editing.removingStop(curve, 0)).toEqual(zoomCurve({ 13: 1 }));
     expect(Editing.removingStop(zoomCurve({ 13: 1 }), 0)).toBeUndefined();
+    const steps = zoomCurve({ 11: 0.5, 13: 1, interpolation: "step" });
+    for (const edited of [Editing.settingStop(steps, 12, 0.2).curve, Editing.movingStop(steps, 0, 12, 0.5).curve, Editing.removingStop(steps, 0)]) {
+      expect(edited?.interpolation, "an edit of the stops keeps how they run").toBe("step");
+    }
   });
 });
 

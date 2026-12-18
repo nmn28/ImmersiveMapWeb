@@ -22,10 +22,11 @@ describe("GlobeCapPalette", () => {
   });
 
   test("the built-in style's caps are its theme's water and ice", () => {
-    const palette = GlobeCapPalette.make(themeBaseColors(daySettings.data.mapStyle.theme));
+    const base = themeBaseColors(daySettings.data.mapStyle.theme, 3);
+    const palette = GlobeCapPalette.make(base);
     const opaque = (c: readonly number[]) => [c[0], c[1], c[2], 1];
-    expect(palette.north).toEqual(opaque(daySettings.data.mapStyle.theme.layers.water));
-    expect(palette.south).toEqual(opaque(daySettings.data.mapStyle.theme.layers.ice));
+    expect(palette.north).toEqual(opaque(base.northCap));
+    expect(palette.south).toEqual(opaque(base.southCap));
   });
 });
 

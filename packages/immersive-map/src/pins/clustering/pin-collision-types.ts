@@ -11,7 +11,7 @@
 
 import type { ScreenPointOutput } from "../../geo/geo-screen-projection-math.ts";
 import type { ImmersiveMapPin } from "../immersive-map-pin.ts";
-import { clamp } from "./pin-collision-math.ts";
+import { clamp } from "../../math/scalar.ts";
 
 /** A pin projected onto the screen, before collision resolution. */
 export interface ProjectedPin {

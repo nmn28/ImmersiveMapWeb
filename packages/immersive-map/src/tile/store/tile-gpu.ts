@@ -197,8 +197,6 @@ export const roadLayerKey = (structure: RoadStructureKind, role: RoadPassRole) =
 export const PolygonStyleFlag = {
   /** The colour is opaque: the alpha a frame resolves it to is the zoom fade's. */
   opaque: 1,
-  /** The globe draws the colour with less than its whole alpha. */
-  globeVeiled: 2,
 } as const;
 
 /** Reads a road layer's style tables out of the arena before upload. */

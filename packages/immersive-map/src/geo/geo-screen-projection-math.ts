@@ -9,6 +9,7 @@ import type { Vec2, Vec3 } from "../math/vec.ts";
 import type { ResolvedPresentationState, ScreenSpaceProjectionMode } from "../presentation/resolved-presentation-state.ts";
 import type { GeoProjectionBasis } from "./geo-projection-basis.ts";
 import { ImmersiveMapProjection } from "./immersive-map-projection.ts";
+import { smooth } from "../math/scalar.ts";
 
 /**
  * A projected point: drawable pixels (origin bottom-left, y up), the NDC
@@ -177,8 +178,7 @@ function globeVisibilityAlpha(
   let alpha = horizonAlphaOf(wx, wy, wz, constants.cameraUniform.eye, globe.transition, globe.radius);
   if (globe.transition > 0) {
     const clearance = cutClearanceOf(sx, sy, sz, fx, fy, globe.transition, globe.radius);
-    const t = Math.min(Math.max(clearance / 0.05, 0.0), 1.0);
-    alpha *= t * t * (3.0 - 2.0 * t);
+    alpha *= smooth(clearance / 0.05);
   }
   return alpha;
 }

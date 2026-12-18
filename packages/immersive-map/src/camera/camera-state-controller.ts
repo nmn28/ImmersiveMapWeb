@@ -13,6 +13,7 @@ import { ImmersiveMapCameraState } from "./immersive-map-camera-state.ts";
 import { PinchZoomMath } from "./pinch-zoom-math.ts";
 import { CameraTerrainFollow } from "./relief/camera-terrain-follow.ts";
 import { SurfaceScaleMath } from "./surface-scale-math.ts";
+import { smoothstep } from "../math/scalar.ts";
 
 /**
  * How the camera's last move over the terrain was settled
@@ -669,6 +670,5 @@ export class CameraStateController {
 }
 
 function horizontalCompensationRamp(zoom: number): number {
-  const progress = Math.min(Math.max((zoom - horizontalPanCompensationStartZoom) / (horizontalPanCompensationEndZoom - horizontalPanCompensationStartZoom), 0.0), 1.0);
-  return progress * progress * (3.0 - 2.0 * progress);
+  return smoothstep(horizontalPanCompensationStartZoom, horizontalPanCompensationEndZoom, zoom);
 }

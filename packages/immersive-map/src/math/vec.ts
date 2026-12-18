@@ -99,15 +99,3 @@ export function mix3(from: Vec3, to: Vec3, t: number): Vec3 {
 export function equals3(a: Vec3, b: Vec3): boolean {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 }
-
-// MARK: - Scalars
-
-/** `simd_clamp` for a scalar. */
-export function clamp(value: number, lower: number, upper: number): number {
-  return Math.min(Math.max(value, lower), upper);
-}
-
-/** The Hermite smoothstep of an already clamped `t` in [0, 1]. */
-export function smoothstepUnit(t: number): number {
-  return t * t * (3 - 2 * t);
-}

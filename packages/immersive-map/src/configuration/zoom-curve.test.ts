@@ -4,7 +4,7 @@
 // Ported from `ImmersiveMapZoomCurveTests` (GroundFogTests.swift).
 
 import { describe, expect, test } from "vitest";
-import { zoomCurve, zoomCurveConstantValue, zoomCurveStops, zoomCurveValue } from "./zoom-curve.ts";
+import { colorCurveValue, mapZoomCurve, zoomCurve, zoomCurveConstantValue, zoomCurveStops, zoomCurveValue } from "./zoom-curve.ts";
 
 describe("ImmersiveMapZoomCurve", () => {
   test("a single value is the same at every zoom", () => {
@@ -36,17 +36,43 @@ describe("ImmersiveMapZoomCurve", () => {
 
   /** Geometrically the value changes by the same ratio for every step of zoom, and a stop not above zero falls back to the smoothstep. */
   test("geometric stops keep a ratio per zoom", () => {
-    const curve = zoomCurve({ 12: 3200, 16: 200 });
-    expect(zoomCurveValue(curve, 13, "geometric")).toBeCloseTo(1600, 2);
-    expect(zoomCurveValue(curve, 14, "geometric")).toBeCloseTo(800, 2);
-    expect(zoomCurveValue(curve, 15, "geometric")).toBeCloseTo(400, 2);
-    const withZero = zoomCurve({ 12: 0, 16: 1 });
-    expect(zoomCurveValue(withZero, 14, "geometric")).toBeCloseTo(0.5, 6);
+    const curve = zoomCurve({ 12: 3200, 16: 200, interpolation: "geometric" });
+    expect(zoomCurveValue(curve, 13)).toBeCloseTo(1600, 2);
+    expect(zoomCurveValue(curve, 14)).toBeCloseTo(800, 2);
+    expect(zoomCurveValue(curve, 15)).toBeCloseTo(400, 2);
+    const withZero = zoomCurve({ 12: 0, 16: 1, interpolation: "geometric" });
+    expect(zoomCurveValue(withZero, 14)).toBeCloseTo(0.5, 6);
   });
 
   test("a curve needs a stop, and its zooms are written canonically", () => {
     expect(() => zoomCurve({})).toThrow(RangeError);
     expect(zoomCurve({ 15.5: 1, 14: 2 })).toEqual({ 14: 2, 15.5: 1 });
     expect(zoomCurve(2)).toEqual({ 0: 2 });
+  });
+
+  test("a linear curve runs evenly, and one in steps holds a stop up to the next", () => {
+    const ramp = zoomCurve({ 12: 0, 16: 1, interpolation: "linear" });
+    expect(zoomCurveValue(ramp, 13)).toBeCloseTo(0.25, 6);
+    const steps = zoomCurve({ 0: 1, 5: 2, 7: 3, interpolation: "step" });
+    expect([0, 4.99, 5, 6.99, 7, 20].map((zoom) => zoomCurveValue(steps, zoom))).toEqual([1, 1, 2, 2, 3, 3]);
+  });
+
+  test("a curve keeps its interpolation, and a smooth one leaves it out", () => {
+    expect(zoomCurve({ 12: 0, 16: 1, interpolation: "step" })).toEqual({ 12: 0, 16: 1, interpolation: "step" });
+    expect(zoomCurve({ 12: 0, 16: 1, interpolation: "smooth" })).toEqual({ 12: 0, 16: 1 });
+    expect(mapZoomCurve(zoomCurve({ 12: 0, 16: 1, interpolation: "step" }), (value) => value * 2)).toEqual({ 12: 0, 16: 2, interpolation: "step" });
+  });
+});
+
+describe("colorCurveValue", () => {
+  test("black up to zoom 5, white up to 7 and violet from there", () => {
+    const [black, white, violet] = [[0, 0, 0], [1, 1, 1], [0.5, 0, 0.5]] as const;
+    const curve = { 0: black, 5: white, 7: violet, interpolation: "step" } as const;
+    expect([0, 4.99, 5, 6.99, 7, 20].map((zoom) => colorCurveValue(curve, zoom))).toEqual([black, black, white, white, violet, violet]);
+  });
+
+  test("a colour blends channel by channel, and a bare one is the same at every zoom", () => {
+    expect(colorCurveValue({ 6: [0, 1, 0.5, 0], 7: [1, 0, 0.5, 1] }, 6.5)).toEqual([0.5, 0.5, 0.5, 0.5]);
+    expect(colorCurveValue([0.1, 0.2, 0.3], 9)).toEqual([0.1, 0.2, 0.3]);
   });
 });

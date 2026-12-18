@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { CameraFlightOptions } from "../../camera/immersive-map-camera-position.ts";
+import { TwoFingerGestureArbiter } from "../../math/two-finger-gesture-arbiter.ts";
 import { TwoFingerTiltGestureMath } from "../../math/two-finger-tilt-gesture-math.ts";
 import type { Vec2 } from "../../math/vec.ts";
 import type { ImmersiveMapCameraRuntimes } from "../camera/immersive-map-camera-runtimes.ts";
@@ -106,14 +107,6 @@ interface TrackedPointer {
   samples: [number, number, number][];
 }
 
-/**
- * Where the two-finger drag stands between competing readings: it starts
- * undecided, commits to tilting once the movement is clearly vertical, and
- * once rejected stays inert until the fingers lift, leaving the drag to the
- * pinch and rotation running alongside it.
- */
-type TiltPhase = "undecided" | "tilting" | "rejected";
-
 interface TwoFingerState {
   readonly first: number;
   readonly second: number;
@@ -123,7 +116,11 @@ interface TwoFingerState {
   accumulatedRotation: number;
   lastCentroid: Vec2;
   tiltTranslation: Vec2;
-  tiltPhase: TiltPhase;
+  /** Which one meaning the fingers have: zoom and rotation, or tilt, never both. */
+  readonly arbiter: TwoFingerGestureArbiter;
+  /** The finger that moved since the arbiter last looked, while it waits for the other's report. */
+  unobservedPointer: number | null;
+  tiltActive: boolean;
   pinchActive: boolean;
   rotationActive: boolean;
   lastTime: number;
@@ -143,9 +140,10 @@ type SingleMode = "none" | "pan" | "tilt";
  * - mouse right-button drag, or Alt (Option) with the left button: vertical
  *   tilts (down tilts further, by `tiltGestureSensitivity`), horizontal
  *   rotates by half a turn across the width;
- * - two touches: pinch to zoom at their centre, twist to rotate
- *   (`rotationGestureSensitivity`), and a side-by-side vertical drag to tilt
- *   (`TwoFingerTiltGestureMath`), all three at once;
+ * - two touches: pinch to zoom at their centre and twist to rotate
+ *   (`rotationGestureSensitivity`), or a side-by-side vertical drag to tilt
+ *   (`TwoFingerTiltGestureMath`), one or the other until the fingers lift
+ *   (`TwoFingerGestureArbiter`);
  * - wheel: zoom at the cursor, a trackpad pinch (`ctrlKey`) or Safari's
  *   gesture events scaling and rotating;
  * - tap or click: `onTap`, once no second one follows. A double tap or
@@ -337,7 +335,7 @@ export class MapGestureController {
     }
     if (this.twoFinger !== null) {
       if (pointer.id === this.twoFinger.first || pointer.id === this.twoFinger.second) {
-        this.moveTwoFinger(time);
+        this.moveTwoFinger(time, pointer.id);
       }
       return;
     }
@@ -505,14 +503,16 @@ export class MapGestureController {
       accumulatedRotation: 0,
       lastCentroid: centroid(a.position, b.position),
       tiltTranslation: [0, 0],
-      tiltPhase: TwoFingerTiltGestureMath.touchLayoutAllowsTilt(a.position, b.position) ? "undecided" : "rejected",
+      arbiter: new TwoFingerGestureArbiter(a.position, b.position),
+      unobservedPointer: null,
+      tiltActive: false,
       pinchActive: false,
       rotationActive: false,
       lastTime: time,
     };
   }
 
-  private moveTwoFinger(time: number): void {
+  private moveTwoFinger(time: number, movedPointer: number): void {
     const state = this.twoFinger!;
     const a = this.pointers.get(state.first);
     const b = this.pointers.get(state.second);
@@ -527,9 +527,24 @@ export class MapGestureController {
     const deltaTime = time - state.lastTime;
     state.lastTime = time;
 
+    // The browser reports the fingers one at a time, and between the two
+    // reports of a drag the fingers look turned. The arbiter looks once the
+    // other finger has reported too, or once this one moves again while the
+    // other stays.
+    if (state.unobservedPointer === null) {
+      state.unobservedPointer = movedPointer;
+    } else {
+      state.unobservedPointer = null;
+      state.arbiter.observe(a.position, b.position);
+    }
+    const mode = state.arbiter.mode;
+
     // Pinch: the spread's ratio since the last event, at the fingers' centre.
-    if (!state.pinchActive && Math.abs(distance - state.startDistance) >= pinchSlop) {
+    // It starts from the spread the fingers came down with, so the spread
+    // held while the touch was undecided is applied too.
+    if (mode === "zoomRotate" && !state.pinchActive && Math.abs(distance - state.startDistance) >= pinchSlop) {
       state.pinchActive = true;
+      state.lastDistance = state.startDistance;
       this.setInteractionActive(true, "mapPinch");
     }
     if (state.pinchActive && state.lastDistance > 0 && distance > 0) {
@@ -543,7 +558,7 @@ export class MapGestureController {
     const angleDelta = wrapAngle(angle - state.lastAngle);
     state.lastAngle = angle;
     state.accumulatedRotation += angleDelta;
-    if (!state.rotationActive && Math.abs(state.accumulatedRotation) >= rotationSlop) {
+    if (mode === "zoomRotate" && !state.rotationActive && Math.abs(state.accumulatedRotation) >= rotationSlop) {
       state.rotationActive = true;
       this.setInteractionActive(true, "mapRotation");
       cameraRuntime.rotateCameraYaw(state.accumulatedRotation * settings.rotationGestureSensitivity);
@@ -551,33 +566,18 @@ export class MapGestureController {
       cameraRuntime.rotateCameraYaw(angleDelta * settings.rotationGestureSensitivity);
     }
 
-    // Tilt: the fingers' common movement, once it reveals itself as vertical.
+    // Tilt: the fingers' common movement. It keeps accumulating until the
+    // touch is known to be a tilt, and then the whole of it is applied so
+    // nothing is lost to the wait.
     const translation: Vec2 = [center[0] - state.lastCentroid[0], center[1] - state.lastCentroid[1]];
     state.lastCentroid = center;
     state.tiltTranslation = [state.tiltTranslation[0] + translation[0], state.tiltTranslation[1] + translation[1]];
-    switch (state.tiltPhase) {
-      case "undecided":
-        // Translation keeps accumulating until the drag reveals its
-        // direction. Only then does the tilt engage, applying the whole
-        // accumulated movement so nothing is lost to the wait.
-        switch (TwoFingerTiltGestureMath.intent(state.tiltTranslation)) {
-          case "undecided":
-            break;
-          case "tilt":
-            state.tiltPhase = "tilting";
-            this.setInteractionActive(true, "mapTilt");
-            this.applyTwoFingerTilt(state);
-            break;
-          case "other":
-            state.tiltPhase = "rejected";
-            break;
-        }
-        break;
-      case "tilting":
-        this.applyTwoFingerTilt(state);
-        break;
-      case "rejected":
-        break;
+    if (mode === "tilt") {
+      if (!state.tiltActive) {
+        state.tiltActive = true;
+        this.setInteractionActive(true, "mapTilt");
+      }
+      this.applyTwoFingerTilt(state);
     }
   }
 
@@ -606,7 +606,7 @@ export class MapGestureController {
     if (state.rotationActive) {
       this.setInteractionActive(false, "mapRotation");
     }
-    if (state.tiltPhase === "tilting") {
+    if (state.tiltActive) {
       this.setInteractionActive(false, "mapTilt");
     }
   }

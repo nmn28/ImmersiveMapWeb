@@ -8,7 +8,7 @@
 
 import { describe, expect, test } from "vitest";
 import { maximumModelDepthBias } from "../../configuration/model-archive-settings.ts";
-import { scalarOrCurveValue, zoomCurve, zoomCurveStops } from "../../configuration/zoom-curve.ts";
+import { zoomCurve, zoomCurveStops, zoomCurveValue } from "../../configuration/zoom-curve.ts";
 import { DebugOverlayHUDContentRequest } from "../../render/debug/debug-overlay-hud-snapshot-store.ts";
 import { DebugOverlayAtmosphereSettingsPlanner, DebugOverlaySkySettingsPlanner } from "./debug-overlay-atmosphere-settings-planner.ts";
 import { DebugOverlayColor } from "./debug-overlay-color.ts";
@@ -53,12 +53,12 @@ describe("DebugOverlayPanelCategory", () => {
 describe("the atmosphere and the sky", () => {
   test("the sliders cover the shipping default", () => {
     const atmosphere = daySettings.data.scene.atmosphere;
-    expect(contains(DebugOverlayAtmosphereSettingsPlanner.intensityRange, scalarOrCurveValue(atmosphere.intensity, 0))).toBe(true);
+    expect(contains(DebugOverlayAtmosphereSettingsPlanner.intensityRange, zoomCurveValue(atmosphere.intensity, 3))).toBe(true);
     for (const stop of zoomCurveStops(atmosphere.thickness)) {
       expect(contains(DebugOverlayAtmosphereSettingsPlanner.thicknessAxes.valueRange, stop.value)).toBe(true);
       expect(contains(DebugOverlayAtmosphereSettingsPlanner.thicknessAxes.zoomRange, stop.zoom)).toBe(true);
     }
-    expect(contains(DebugOverlayAtmosphereSettingsPlanner.sunInfluenceRange, scalarOrCurveValue(atmosphere.sunInfluence, 0))).toBe(true);
+    expect(contains(DebugOverlayAtmosphereSettingsPlanner.sunInfluenceRange, zoomCurveValue(atmosphere.sunInfluence, 3))).toBe(true);
   });
 
   test("the titles carry the value", () => {
@@ -69,7 +69,7 @@ describe("the atmosphere and the sky", () => {
   });
 
   test("the sky's controls edit the colours and mean nothing with it off", () => {
-    const sky = DebugOverlaySkySettingsPlanner.withSkyColor(daySettings.data.scene.fog, [0.1, 0.2, 0.3]);
+    const sky = DebugOverlaySkySettingsPlanner.withSkyColor(daySettings.data.scene.fog, [0.1, 0.2, 0.3], 14);
     expect(sky.skyColor).toEqual([0.1, 0.2, 0.3]);
     expect(DebugOverlaySkySettingsPlanner.controlsEnabled(DebugOverlaySkySettingsPlanner.withEnabled(sky, false))).toBe(false);
   });
@@ -82,9 +82,9 @@ describe("the globe light", () => {
     expect(planner.softnessTitle(0.25)).toBe("Terminator softness 0.25");
     expect(planner.subsolarLatitudeTitle(10)).toBe("Sun latitude 10°");
     expect(planner.subsolarLongitudeTitle(-15)).toBe("Sun longitude -15°");
-    expect(contains(planner.softnessRange, scalarOrCurveValue(daySettings.data.scene.globeLight.terminatorSoftness, 0))).toBe(true);
+    expect(contains(planner.softnessRange, zoomCurveValue(daySettings.data.scene.globeLight.terminatorSoftness, 3))).toBe(true);
     expect(planner.withSubsolarLatitude(daySettings.data.scene.globeLight, 10.6).subsolarLatitudeDegrees).toBe(11);
-    expect(planner.withTerminatorSoftness(daySettings.data.scene.globeLight, 0.256).terminatorSoftness).toBe(0.26);
+    expect(planner.withTerminatorSoftness(daySettings.data.scene.globeLight, 0.256, 3).terminatorSoftness).toEqual(zoomCurve(0.26));
   });
 });
 
@@ -105,12 +105,11 @@ describe("the ambient occlusion", () => {
   test("the controls read as one occlusion", () => {
     const occlusion = DebugOverlayOcclusionPlanner.occlusion(daySettings.data.mapStyle.theme.terrainOcclusion, {
       isEnabled: false,
-      strengthSlider: 0.456,
       radiusSlider: 1,
       directionsSegment: 9,
       resolutionSegment: 0,
     });
-    expect(occlusion).toEqual({ isEnabled: false, strength: 0.46, radiusMeters: 20_000, directions: 32, resolution: 64 });
+    expect(DebugOverlayOcclusionPlanner.withStrength(occlusion, 0.456, 12)).toEqual({ isEnabled: false, strength: zoomCurve(0.46), radiusMeters: 20_000, directions: 32, resolution: 64 });
   });
 });
 

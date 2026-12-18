@@ -8,8 +8,10 @@
 //
 // A file holds every setting, and the settings travel in the engine's
 // shape, the one of ImmersiveMapSettingsData: its groups and their values,
-// a colour `[r, g, b]`, a curve `{ "15": 0.2 }`, a union `{ kind, … }`, a
-// null where a setting is null. A file that leaves a setting out is refused.
+// a colour `[r, g, b]`, a curve `{ "15": 0.2 }` with its `interpolation`
+// where it is not `smooth`, a colour's curve the same or the bare colour
+// where it is one at every zoom, a union `{ kind, … }`, a null where a
+// setting is null. A file that leaves a setting out is refused.
 
 import { styleFileSchema } from "./schema.ts";
 import type { StyleFileSchemaField, StyleFileSchemaMessage } from "./schema-types.ts";
@@ -117,6 +119,26 @@ function enumOf(field: StyleFileSchemaField) {
 /** A number as the engine writes a stop's zoom, and the core its key (`"15"`, `"15.5"`). */
 function numberKey(value: number): string {
   return String(value);
+}
+
+/** The key of a curve's interpolation among its stops, and the one it leaves unsaid. */
+const interpolationKey = "interpolation";
+const smooth = "smooth";
+
+/** The fields of a curve and of its stops. */
+function curveFields(message: PreparedMessage) {
+  const stops = message.byKey.get("stops")!;
+  const stop = messageOf(refOf(stops));
+  return { stops, interpolation: message.byKey.get(interpolationKey)!, stop, zoom: stop.byKey.get("zoom")!, value: stop.byKey.get("value")! };
+}
+
+/** The stops of a curve in the engine's shape, by increasing zoom: a bare colour is one at zoom 0. */
+function curveStops(value: object): (readonly [number, unknown])[] {
+  if (Array.isArray(value)) return [[0, value]];
+  return Object.entries(value)
+    .filter(([key]) => key !== interpolationKey)
+    .map(([key, stop]) => [Number(key), stop] as const)
+    .sort((a, b) => a[0] - b[0]);
 }
 
 const join = (path: string, key: string) => (path === "" ? key : `${path}.${key}`);
@@ -231,39 +253,20 @@ function readMessage(message: PreparedMessage, bytes: Uint8Array, path: string, 
     case "tuple":
       return message.fields.map((f) => (last(raw, f.number) as number | undefined) ?? 0);
     case "curve": {
-      const stopsField = message.byKey.get("stops")!;
-      const interpField = message.byKey.get("interpolation")!;
-      const stopMessage = messageOf(refOf(stopsField));
-      const zoomField = stopMessage.byKey.get("zoom")!;
-      const valueField = stopMessage.byKey.get("value")!;
-      const isColor = valueField.type === "message";
-      const interpRaw = last(raw, interpField.number);
-      const interpolation =
-        interpRaw !== undefined ? (readScalar(interpField, interpRaw, join(path, "interpolation"), problems) as string | undefined) : "smooth";
-      const isSmooth = interpolation === "smooth" || interpolation === undefined;
-      const stops: [number, unknown][] = [];
-      const seen = new Set<string>();
-      for (const item of (raw.get(stopsField.number) ?? []) as Uint8Array[]) {
-        const stop = readRaw(stopMessage, item);
-        const zoom = (last(stop, zoomField.number) as number | undefined) ?? 0;
-        const name = numberKey(zoom);
-        const here = `${path}[zoom ${name}]`;
-        const valueRaw = last(stop, valueField.number);
-        const value = isColor
-          ? valueRaw !== undefined
-            ? readMessage(messageOf(refOf(valueField)), valueRaw as Uint8Array, here, problems)
-            : messageOf(refOf(valueField)).fields.map(() => 0)
-          : ((valueRaw as number | undefined) ?? 0);
-        if (seen.has(name)) problems.push({ path: here, message: "a second stop at this zoom" });
-        seen.add(name);
-        stops.push([zoom, value]);
-      }
-      if (stops.length === 1 && isColor && isSmooth && stops[0]![0] === 0) {
-        return stops[0]![1];
-      }
+      const fields = curveFields(message);
+      const isColor = fields.value.type === "message";
       const out: Record<string, unknown> = {};
-      for (const [zoom, value] of stops) out[numberKey(zoom)] = value;
-      if (!isSmooth && interpolation !== undefined) out.interpolation = interpolation;
+      for (const item of (raw.get(fields.stops.number) ?? []) as Uint8Array[]) {
+        const stop = readRaw(fields.stop, item);
+        const name = numberKey((last(stop, fields.zoom.number) as number | undefined) ?? 0);
+        const here = `${path}[zoom ${name}]`;
+        if (Object.hasOwn(out, name)) problems.push({ path: here, message: "a second stop at this zoom" });
+        out[name] = readScalar(fields.value, last(stop, fields.value.number) ?? (isColor ? new Uint8Array() : 0), here, problems);
+      }
+      const interpolation = readScalar(fields.interpolation, last(raw, fields.interpolation.number) ?? 0, join(path, interpolationKey), problems);
+      const names = Object.keys(out);
+      if (isColor && interpolation === smooth && names.length === 1 && names[0] === "0") return out["0"];
+      if (interpolation !== undefined && interpolation !== smooth) out[interpolationKey] = interpolation;
       return out;
     }
     case "numberRecord": {
@@ -271,13 +274,12 @@ function readMessage(message: PreparedMessage, bytes: Uint8Array, path: string, 
       const entry = messageOf(refOf(records));
       const [keyField, valueField] = entry.fields;
       const out: Record<string, number> = {};
-      const curve = message.name === "ZoomCurve";
       for (const item of (raw.get(records.number) ?? []) as Uint8Array[]) {
         const stop = readRaw(entry, item);
         const key = (last(stop, keyField!.number) as number | undefined) ?? 0;
         const value = (last(stop, valueField!.number) as number | undefined) ?? 0;
         const name = numberKey(key);
-        if (Object.hasOwn(out, name)) problems.push({ path: curve ? `${path}[zoom ${name}]` : `${path}[${name}]`, message: "a second stop at this zoom" });
+        if (Object.hasOwn(out, name)) problems.push({ path: `${path}[${name}]`, message: "a second entry of this number" });
         out[name] = value;
       }
       return out;
@@ -433,37 +435,14 @@ function writeMessage(message: PreparedMessage, value: unknown, path: string): U
       });
       break;
     case "curve": {
-      const stopsField = message.byKey.get("stops")!;
-      const interpField = message.byKey.get("interpolation")!;
-      const stopMessage = messageOf(refOf(stopsField));
-      const zoomField = stopMessage.byKey.get("zoom")!;
-      const valueField = stopMessage.byKey.get("value")!;
-      const isColor = valueField.type === "message";
-      let interpolation = "smooth";
-      const stops: [number, unknown][] = [];
-      if (isColor && Array.isArray(value)) {
-        stops.push([0, value]);
-      } else {
-        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-          if (k === "interpolation") {
-            interpolation = v as string;
-            continue;
-          }
-          stops.push([Number(k), v]);
-        }
-      }
-      stops.sort((a, b) => a[0] - b[0]);
-      for (const [zoom, v] of stops) {
+      const fields = curveFields(message);
+      for (const [zoom, v] of curveStops(value as object)) {
         const stop = new WireWriter();
-        if (zoom !== 0) stop.double(zoomField.number, zoom);
-        if (isColor) {
-          stop.bytes(valueField.number, writeMessage(messageOf(refOf(valueField)), v, `${path}[zoom ${numberKey(zoom)}]`));
-        } else if ((v as number) !== 0) {
-          stop.double(valueField.number, v as number);
-        }
-        writer.bytes(stopsField.number, stop.finish());
+        if (zoom !== 0) stop.double(fields.zoom.number, zoom);
+        if (v !== 0) writeScalar(stop, fields.value, v, `${path}[zoom ${numberKey(zoom)}]`);
+        writer.bytes(fields.stops.number, stop.finish());
       }
-      writeScalar(writer, interpField, interpolation, join(path, "interpolation"));
+      writeScalar(writer, fields.interpolation, (value as Record<string, unknown>)[interpolationKey] ?? smooth, join(path, interpolationKey));
       break;
     }
     case "numberRecord": {
@@ -501,15 +480,13 @@ function writeMessage(message: PreparedMessage, value: unknown, path: string): U
       for (const key of Object.keys(object)) {
         if (!message.byKey.has(key)) throw new StyleFileError("the settings cannot be written", [{ path: join(path, key), message: "no such setting" }]);
       }
-      const entries: { readonly wireNumber: number; readonly field: StyleFileSchemaField; readonly value: unknown }[] = [];
-      for (const field of message.fields) {
+      // Written by the number on the wire, a null's its own, so that every port writes a group in the same bytes.
+      const written = message.fields
+        .filter((field) => object[field.key] !== undefined)
+        .map((field) => ({ field, number: object[field.key] === null ? (field.nullNumber ?? field.number) : field.number }))
+        .sort((a, b) => a.number - b.number);
+      for (const { field } of written) {
         const v = object[field.key];
-        if (v === undefined) continue;
-        const wireNumber = v === null && field.nullNumber !== undefined ? field.nullNumber : field.number;
-        entries.push({ wireNumber, field, value: v });
-      }
-      entries.sort((a, b) => a.wireNumber - b.wireNumber);
-      for (const { field, value: v } of entries) {
         const here = join(path, field.key);
         if (v === null && field.nullNumber !== undefined) {
           writer.varint(field.nullNumber, 0);
@@ -633,45 +610,25 @@ function checkMessage(message: PreparedMessage, value: unknown, path: string, va
       return;
     }
     case "curve": {
-      const stopsField = message.byKey.get("stops")!;
-      const interpField = message.byKey.get("interpolation")!;
-      const stopMessage = messageOf(refOf(stopsField));
-      const zoomField = stopMessage.byKey.get("zoom")!;
-      const valueField = stopMessage.byKey.get("value")!;
-      const isColor = valueField.type === "message";
-      if (isColor && Array.isArray(value)) {
-        checkMessage(messageOf(refOf(valueField)), value, path, undefined, problems);
-        return;
-      }
-      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      const fields = curveFields(message);
+      const isColor = fields.value.type === "message";
+      if (typeof value !== "object" || value === null || (Array.isArray(value) && !isColor)) {
         problems.push({ path, message: "an object was expected" });
         return;
       }
-      const object = value as Readonly<Record<string, unknown>>;
-      const entries: [number, unknown][] = [];
-      let interpolation: unknown = "smooth";
-      for (const [k, v] of Object.entries(object)) {
-        if (k === "interpolation") {
-          interpolation = v;
-          continue;
-        }
-        entries.push([Number(k), v]);
+      const stops = curveStops(value);
+      if (stops.length === 0) problems.push({ path, message: "a curve needs at least one stop" });
+      for (const [zoom, v] of stops) {
+        const here = Array.isArray(value) ? path : `${path}[zoom ${numberKey(zoom)}]`;
+        checkNumber(zoom, fields.zoom.range, here, problems);
+        if (isColor) checkMessage(messageOf(refOf(fields.value)), v, here, undefined, problems);
+        else checkNumber(v, valuesRange, here, problems);
       }
-      entries.sort((a, b) => a[0] - b[0]);
-      if (entries.length === 0) problems.push({ path, message: "a curve needs at least one stop" });
-      for (const [zoom, v] of entries) {
-        const here = `${path}[zoom ${numberKey(zoom)}]`;
-        checkNumber(zoom, zoomField.range, here, problems);
-        if (isColor) {
-          checkMessage(messageOf(refOf(valueField)), v, here, undefined, problems);
-        } else {
-          checkNumber(v, valuesRange, here, problems);
-        }
-      }
-      checkValue(interpField, interpolation, join(path, "interpolation"), problems);
-      if (isColor && interpolation === "geometric") {
-        problems.push({ path: join(path, "interpolation"), message: "a colour does not run geometrically" });
-      }
+      const interpolation = (value as Record<string, unknown>)[interpolationKey];
+      if (interpolation === undefined) return;
+      const here = join(path, interpolationKey);
+      checkValue(fields.interpolation, interpolation, here, problems);
+      if (isColor && interpolation === "geometric") problems.push({ path: here, message: "a colour does not run geometrically" });
       return;
     }
     case "numberRecord": {
@@ -679,12 +636,10 @@ function checkMessage(message: PreparedMessage, value: unknown, path: string, va
         problems.push({ path, message: "an object was expected" });
         return;
       }
-      const curve = message.name === "ZoomCurve";
       const keyField = messageOf(refOf(message.fields[0]!)).fields[0]!;
       const entries = Object.entries(value).map(([k, v]) => [Number(k), v] as const).sort((a, b) => a[0] - b[0]);
-      if (curve && entries.length === 0) problems.push({ path, message: "a curve needs at least one stop" });
       for (const [key, v] of entries) {
-        const here = curve ? `${path}[zoom ${numberKey(key)}]` : `${path}[${numberKey(key)}]`;
+        const here = `${path}[${numberKey(key)}]`;
         checkNumber(key, keyField.range, here, problems);
         checkNumber(v, valuesRange, here, problems);
       }

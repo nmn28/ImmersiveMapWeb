@@ -7,7 +7,7 @@
 import { describe, expect, test } from "vitest";
 import type { ViewMode } from "../camera/view-mode.ts";
 import { ImmersiveMapSettings } from "../configuration/immersive-map-settings.ts";
-import { scalarOrCurveValue, zoomCurveValue } from "../configuration/zoom-curve.ts";
+import { colorCurveValue, zoomCurveValue } from "../configuration/zoom-curve.ts";
 import { Matrix, mat4Multiply } from "../math/matrix.ts";
 import type { Vec3 } from "../math/vec.ts";
 import { themeBaseColors } from "../style/theme.ts";
@@ -17,7 +17,7 @@ import horizonSource from "./shaders/horizon.wgsl?raw";
 import { daySettings } from "../testing/day-settings.ts";
 
 const R = HorizonFrameResolver;
-const mapColor = themeBaseColors(daySettings.data.mapStyle.theme).map;
+const mapColor = themeBaseColors(daySettings.data.mapStyle.theme, 3).map;
 const defaults = daySettings;
 
 interface ResolveOptions {
@@ -75,13 +75,11 @@ describe("HorizonFrameResolver: the resting globe", () => {
     const haze = resolve(defaults, resting);
     const atmosphere = defaults.scene.atmosphere;
     expect(atmosphere.isEnabled).toBe(true);
-    const intensity = scalarOrCurveValue(atmosphere.intensity, 8);
-    const sunInfluence = scalarOrCurveValue(atmosphere.sunInfluence, 8);
-    expect(haze.skyStrength).toBe(intensity);
-    expect(haze.tint).toEqual(atmosphere.color);
+    expect(haze.skyStrength).toBe(zoomCurveValue(atmosphere.intensity, 3));
+    expect(haze.tint).toEqual(colorCurveValue(atmosphere.color, 3));
     expect(haze.whitenWeight).toBe(R.haloWhitenWeight);
-    expect(haze.sunInfluence).toBeCloseTo(sunInfluence, 6);
-    expect(haze.groundGain).toBe(intensity);
+    expect(haze.sunInfluence).toBeCloseTo(zoomCurveValue(atmosphere.sunInfluence, 3), 6);
+    expect(haze.groundGain).toBe(zoomCurveValue(atmosphere.intensity, 3));
     expect(haze.featherStrength).toBe(R.featherPeakStrength);
     expect(haze.drawsSky).toBe(true);
     expect(haze.drawsGround).toBe(true);
@@ -143,7 +141,7 @@ describe("HorizonFrameResolver: the plane", () => {
     expect(haze.featherStrength).toBe(0);
     expect(haze.whitenWeight).toBe(0);
     expect(haze.sunInfluence).toBe(0);
-    expectVecClose(haze.tint, fog.horizonColor);
+    expectVecClose(haze.tint, colorCurveValue(fog.horizonColor, 14));
     expect(haze.skyColor).toEqual(fog.skyColor);
     expect(haze.skyOpacity).toBe(1);
     expect(haze.skyGradientRadians).toBe(R.skyGradientRadians);
@@ -207,15 +205,15 @@ describe("HorizonFrameResolver: the morph", () => {
     const midway = (presentation.airHandoverStart + presentation.airHandoverEnd) / 2;
     const options: ResolveOptions = { transition: midway, geometryTransition: midway / 0.9, mode: "spherical", pitch: 1.25 };
     const haze = resolve(defaults, options);
-    const intensity = scalarOrCurveValue(atmosphere.intensity, 8);
-    const sunInfluence = scalarOrCurveValue(atmosphere.sunInfluence, 8);
-    expect(haze.skyStrength).toBeCloseTo(intensity / 2, 5);
-    expect(haze.groundGain).toBeCloseTo(intensity / 2, 5);
+    expect(haze.skyStrength).toBeCloseTo(zoomCurveValue(atmosphere.intensity, 3) / 2, 5);
+    expect(haze.groundGain).toBeCloseTo(zoomCurveValue(atmosphere.intensity, 3) / 2, 5);
     expect(haze.featherStrength).toBeCloseTo(R.featherPeakStrength / 2, 5);
-    expect(haze.sunInfluence).toBeCloseTo(sunInfluence / 2, 5);
+    expect(haze.sunInfluence).toBeCloseTo(zoomCurveValue(atmosphere.sunInfluence, 3) / 2, 5);
     expect(haze.whitenWeight).toBeCloseTo(R.haloWhitenWeight / 2, 5);
     expect(haze.skyOpacity).toBeCloseTo(0.5, 5);
-    const halfway: Vec3 = [(atmosphere.color[0] + fog.horizonColor[0]) / 2, (atmosphere.color[1] + fog.horizonColor[1]) / 2, (atmosphere.color[2] + fog.horizonColor[2]) / 2];
+    const halo = colorCurveValue(atmosphere.color, 3);
+    const horizon = colorCurveValue(fog.horizonColor, 3);
+    const halfway: Vec3 = [(halo[0] + horizon[0]) / 2, (halo[1] + horizon[1]) / 2, (halo[2] + horizon[2]) / 2];
     expectVecClose(haze.tint, halfway, 1e-5);
     expect(haze.skyColor).toEqual(fog.skyColor);
     expect(haze.drawsSky).toBe(true);
@@ -238,7 +236,7 @@ describe("HorizonFrameResolver: the morph", () => {
     expect(handedOver.featherStrength).toBe(0);
     expect(handedOver.groundGain).toBe(0);
     expect(handedOver.skyOpacity).toBe(1);
-    expectVecClose(handedOver.tint, fog.horizonColor);
+    expectVecClose(handedOver.tint, colorCurveValue(fog.horizonColor, 14));
     expect(handedOver.drawsSky).toBe(true);
     expect(handedOver.drawsGround).toBe(false);
 
@@ -398,5 +396,20 @@ describe("the horizon shader's contract", () => {
 
   test("the edge angle is the mirrored formula", () => {
     expect(horizonSource).toContain("return asin(clamp(dot(direction, horizon.up), -1.0, 1.0)) + horizon.depression;");
+  });
+
+  test("the sky and the atmosphere follow the zoom", () => {
+    const settings = defaults
+      .fogSettings({ skyColor: { 8: [0, 0, 0], 12: [0, 0, 1] }, horizonColor: { 8: [1, 1, 1], 12: [1, 0, 0] } })
+      .atmosphereSettings({ intensity: { 2: 2, 4: 1 }, sunInfluence: { 2: 0, 4: 0.5 }, color: { 2: [0, 0, 1], 4: [1, 0, 0] } });
+    const plane = (zoom: number) => resolve(settings, { transition: 1, geometryTransition: 1, mode: "flat", pitch: 1.25, zoom });
+    expect(plane(8).skyColor).toEqual([0, 0, 0]);
+    expect(plane(12).skyColor).toEqual([0, 0, 1]);
+    expectVecClose(plane(12).tint, [1, 0, 0]);
+    const globe = (zoom: number) => resolve(settings, { transition: 0, geometryTransition: 0, mode: "spherical", zoom });
+    expect(globe(2).skyStrength).toBe(2);
+    expect(globe(3).skyStrength).toBeCloseTo(1.5, 6);
+    expect(globe(4).sunInfluence).toBeCloseTo(0.5, 6);
+    expect(globe(4).tint).toEqual([1, 0, 0]);
   });
 });

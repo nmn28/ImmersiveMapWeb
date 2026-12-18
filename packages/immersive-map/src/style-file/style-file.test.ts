@@ -52,6 +52,9 @@ const varied = nightSettings
     s.pins.size = 128;
     s.pins.shape = { kind: "paths", paths: ["M0 0H1V1H0Z"], anchor: { x: 0.5, y: 1 }, pictureArea: { x: 0, y: 0, width: 1, height: 0.9 } };
     s.modelArchive.archiveURL = null;
+    s.mapStyle.theme.labels.city.fillColor = { 0: [0, 0, 0], 5: [1, 1, 1], 7: [0.5, 0, 0.5], interpolation: "step" };
+    s.mapStyle.theme.layers.ice = { 4.5: [0.9, 0.9, 1, 1] };
+    s.mapStyle.theme.labelOpacity.pois = { 14: 0.5, 16: 1, interpolation: "linear" };
   });
 
 describe("the style files the engine ships", () => {
@@ -108,6 +111,10 @@ describe("the .imstyle file", () => {
     expect(problemsOf(dayWith(["tiles", "groundRelief", "exaggeration"], -2))).toEqual(["tiles.groundRelief.exaggeration: -2 is out of its range: at least 0"]);
     expect(problemsOf(dayWith(["tiles", "groundRelief", "exaggeration"], Number.NaN))).toEqual(["tiles.groundRelief.exaggeration: NaN is not a finite number"]);
     expect(problemsOf(dayWith(["scene", "shadows", "strength"], {}))).toEqual(["scene.shadows.strength: a curve needs at least one stop"]);
+    expect(problemsOf(dayWith(["scene", "shadows", "strength"], { 8: 0, interpolation: "bouncy" }))).toEqual(['scene.shadows.strength.interpolation: "bouncy" is not one of the values']);
+    const water = ["mapStyle", "theme", "layers", "water"];
+    expect(problemsOf(dayWith(water, { 5: [0, 0, 1, 1], 7: [0, 0, 1, 2] }))).toEqual(["mapStyle.theme.layers.water[zoom 7].a: 2 is out of its range 0…1"]);
+    expect(problemsOf(dayWith(water, { 5: [0, 0, 1, 1], interpolation: "geometric" }))).toEqual(["mapStyle.theme.layers.water.interpolation: a colour does not run geometrically"]);
     expect(problemsOf(dayWith(["scene", "fogg"], {}))).toEqual(["scene.fogg: no such setting"]);
     const bad = daySettings.edit((s) => {
       s.scene.fog.skyColor = [0.2, -0.1, 0.5];
@@ -123,9 +130,9 @@ describe("the .imstyle file", () => {
   it("refuses what is not a style file, and a later layout", () => {
     expect(() => decodeStyleFile(new TextEncoder().encode('{"scene":{}}'))).toThrow("not an .imstyle file");
     const later = daySettings.toStyleFile().slice();
-    expect([...later.subarray(4, 6)]).toEqual([0x08, styleFileSchema.formatVersion]);
-    later[5] = styleFileSchema.formatVersion + 1;
-    expect(() => decodeStyleFile(later)).toThrow(`of format ${styleFileSchema.formatVersion + 1}`);
+    expect([...later.subarray(4, 6)]).toEqual([0x08, 3]);
+    later[5] = 4;
+    expect(() => decodeStyleFile(later)).toThrow("of format 4");
     expect(() => decodeStyleFile(exampleFile.subarray(0, 40))).toThrow("damaged");
   });
 

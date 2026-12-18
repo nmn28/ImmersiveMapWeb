@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { SurfaceScaleMath } from "./surface-scale-math.ts";
+import { smooth } from "../math/scalar.ts";
 
 /**
  * How much closer the render camera sits to the globe than the zoom alone
@@ -30,8 +31,7 @@ export const GlobeCameraProximity = {
 
   /** 0 below the activation zoom, 1 a span above it, smooth between. */
   activation(zoom: number): number {
-    const progress = Math.min(Math.max((zoom - GlobeCameraProximity.activationZoom) / GlobeCameraProximity.activationSpan, 0), 1);
-    return progress * progress * (3 - 2 * progress);
+    return smooth((zoom - GlobeCameraProximity.activationZoom) / GlobeCameraProximity.activationSpan);
   },
 
   /**

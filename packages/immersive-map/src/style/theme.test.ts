@@ -9,63 +9,71 @@
 
 import { describe, expect, test } from "vitest";
 import { applyTheme, labelOpacityFrame, themeBaseColors, themesPrepareAlike } from "./theme.ts";
-import { colorCurveValue, zoomCurve } from "../configuration/zoom-curve.ts";
+import type { Rgb, Rgba } from "../configuration/color.ts";
+import { colorCurveValue, zoomCurve, zoomCurveStops } from "../configuration/zoom-curve.ts";
+import type { RgbaCurve, RgbCurve, ZoomCurveStops } from "../configuration/zoom-curve.ts";
 import { daySettings, nightSettings } from "../testing/day-settings.ts";
 
 /** The theme of the night the engine ships, a style file (`nightStyleFile`). */
 const nightTheme = nightSettings.data.mapStyle.theme;
 
+/** A zoom past the stops of the country view. */
+const streets = 14;
+/** A colour there. */
+function rgb(curve: RgbCurve | RgbaCurve | undefined): Rgb | Rgba {
+  if (curve === undefined) throw new Error("a colour was expected");
+  return colorCurveValue<Rgb | Rgba>(curve, streets);
+}
+
 describe("the night palette", () => {
-  /** The night is its own palette, baked into its own tiles: a dark land and water, light grey labels, the biomes sunk. */
-  test("the night palette is dark and its own identity", () => {
+  /** The night is its own palette over the day's tiles, past the zooms of its country view: a dark land and water, light grey labels, the biomes sunk. */
+  test("the night palette is dark over the day's tiles", () => {
     const day = daySettings.data.mapStyle.theme;
     const night = nightTheme;
-    const atPlane = (c: unknown) => colorCurveValue(c as readonly number[], 12);
-    expect(themesPrepareAlike(night, day)).toBe(false);
-    const nightLand = atPlane(night.layers.land);
-    const nightWater = atPlane(night.layers.water);
-    const dayWater = atPlane(day.layers.water);
-    expect(nightLand[0]! + nightLand[1]! + nightLand[2]!).toBeLessThan(0.5);
-    expect(nightWater[1]!).toBeLessThan(dayWater[1]!);
-    const cityFill = atPlane(night.labels.city.fillColor);
-    const townFill = atPlane(night.labels.town.fillColor);
-    const districtFill = atPlane(night.labels.district.fillColor);
-    expect(cityFill[0]!).toBeGreaterThan(0.75);
-    expect(cityFill[0]!).toBeLessThan(0.9);
-    expect(cityFill[0]!).toBeGreaterThan(townFill[0]!);
-    expect(townFill[0]!).toBeGreaterThan(districtFill[0]!);
-    expect(atPlane(night.labels.city.strokeColor)[0]!).toBeLessThan(0.1);
-    const forest = atPlane(night.layers.biomes.temperateBroadleafForest);
-    const dayForest = atPlane(day.layers.biomes.temperateBroadleafForest);
-    expect(forest[1]!).toBeLessThan(dayForest[1]! * 0.5);
-    const desert = atPlane(night.layers.biomes.desert);
-    expect(forest[1]! - forest[0]!).toBeGreaterThan(desert[1]! - desert[0]!);
+    expect(themesPrepareAlike(night, day)).toBe(true);
+    expect(rgb(night.layers.land)[0] + rgb(night.layers.land)[1] + rgb(night.layers.land)[2]).toBeLessThan(0.5);
+    expect(rgb(night.layers.water)[1]).toBeLessThan(rgb(day.layers.water)[1]);
+    expect(rgb(night.labels.city.fillColor)[0]).toBeGreaterThan(0.75);
+    expect(rgb(night.labels.city.fillColor)[0]).toBeLessThan(0.9);
+    expect(rgb(night.labels.city.fillColor)[0]).toBeGreaterThan(rgb(night.labels.town.fillColor)[0]);
+    expect(rgb(night.labels.town.fillColor)[0]).toBeGreaterThan(rgb(night.labels.district.fillColor)[0]);
+    expect(rgb(night.labels.city.strokeColor)[0]).toBeLessThan(0.1);
+    expect(rgb(night.layers.biomes.temperateBroadleafForest)[1]).toBeLessThan(rgb(day.layers.biomes.temperateBroadleafForest)[1] * 0.5);
+    const forest = rgb(night.layers.biomes.temperateBroadleafForest);
+    const desert = rgb(night.layers.biomes.desert);
+    expect(forest[1] - forest[0]).toBeGreaterThan(desert[1] - desert[0]);
     expect(night.roadMetrics).toEqual(day.roadMetrics);
     const plate = night.routeShields.fallback;
     expect(plate).not.toBeNull();
-    expect(plate?.fillColor[0]).toBeLessThan(0.6);
-    expect(plate?.fillColor[0]).toBeGreaterThan(0.4);
-    expect(plate?.borderColor[0] ?? 1).toBeLessThan(plate?.fillColor[0] ?? 0);
-    const food = atPlane(night.labels.poiCategories.food);
-    const dayFood = atPlane(day.labels.poiCategories.food);
-    expect(food[0]!).toBeLessThan(dayFood[0]! * 0.6);
-    expect(food[0]!).toBeGreaterThan(food[2]! * 2);
+    expect(rgb(plate?.fillColor)[0]).toBeLessThan(0.6);
+    expect(rgb(plate?.fillColor)[0]).toBeGreaterThan(0.4);
+    expect(rgb(plate?.borderColor)[0]).toBeLessThan(rgb(plate?.fillColor)[0]);
+    const food = rgb(night.labels.poiCategories.food);
+    expect(food[0]).toBeLessThan(rgb(day.labels.poiCategories.food)[0] * 0.6);
+    expect(food[0]).toBeGreaterThan(food[2] * 2);
     expect(plate?.textColor).toEqual(day.routeShields.fallback?.textColor);
     const russia = night.routeShields.rules.find((rule) => rule.network === "ru:national")?.appearance;
     const dayRussia = day.routeShields.rules.find((rule) => rule.network === "ru:national")?.appearance;
     expect(russia).toBeTruthy();
-    expect(russia?.fillColor[0] ?? 1).toBeLessThan(dayRussia?.fillColor[0] ?? 0);
-    expect(russia?.fillColor[0] ?? 0).toBeGreaterThan((russia?.fillColor[1] ?? 1) * 3);
-    expect(russia?.textColor[0] ?? 1).toBeLessThan(1);
+    expect(rgb(russia?.fillColor)[0]).toBeLessThan(rgb(dayRussia?.fillColor)[0]);
+    expect(rgb(russia?.fillColor)[0]).toBeGreaterThan((rgb(russia?.fillColor)[1]) * 3);
+    expect(rgb(russia?.textColor)[0]).toBeLessThan(1);
     expect(night.routeShields.rules.map((rule) => rule.network)).toEqual(day.routeShields.rules.map((rule) => rule.network));
     expect(night.routeShields.minimumTileZoom).toEqual(day.routeShields.minimumTileZoom);
     expect(night.labelVisibility).toEqual(day.labelVisibility);
-    expect(themeBaseColors(night).map).toEqual(nightLand);
+    expect(themeBaseColors(night, streets).map).toEqual(rgb(night.layers.land));
   });
 
-  /** The night is the map's, not the planet's: at globe zooms its colour curves wear the day's palette. */
-  test("the globe of the night is the day's", () => {
-    expect(themeBaseColors(nightTheme).northCap).toEqual(colorCurveValue(daySettings.data.mapStyle.theme.layers.water as unknown as readonly number[], 2));
+  /** The night is the map's, not the planet's, which its file says by the stops of its colours. */
+  test("the country view of the night is the day's", () => {
+    const day = daySettings.data.mapStyle.theme;
+    for (const color of ["land", "water", "ice"] as const) {
+      expect(zoomCurveStops(nightTheme.layers[color] as ZoomCurveStops<Rgba>).map((stop) => stop.zoom)).toEqual([6.7, 6.9]);
+      expect(colorCurveValue(nightTheme.layers[color], 6.7)).toEqual(colorCurveValue(day.layers[color], 6.7));
+      expect(colorCurveValue(nightTheme.layers[color], 6.9)).not.toEqual(colorCurveValue(day.layers[color], 6.9));
+    }
+    expect(colorCurveValue(nightTheme.labels.city.fillColor, 3)).toEqual(colorCurveValue(day.labels.city.fillColor, 3));
+    expect(themeBaseColors(nightTheme, 3)).toEqual(themeBaseColors(day, 3));
   });
 });
 
@@ -85,7 +93,7 @@ describe("the theme", () => {
 
   /** What no tile paints comes from the same palette as the tiles. */
   test("the base colours are the theme's land, water and ice", () => {
-    const base = themeBaseColors(daySettings.data.mapStyle.theme);
+    const base = themeBaseColors(daySettings.data.mapStyle.theme, 3);
     expect(base.map).toEqual(daySettings.data.mapStyle.theme.layers.land);
     expect(base.northCap).toEqual(daySettings.data.mapStyle.theme.layers.water);
     expect(base.southCap).toEqual(daySettings.data.mapStyle.theme.layers.ice);
@@ -97,7 +105,7 @@ describe("the theme", () => {
 
   test("the values drawn at frame time leave the prepared tiles alike", () => {
     const shaded = applyTheme(daySettings.data.mapStyle.theme, (theme) => {
-      theme.hillshade.intensity = 0;
+      theme.hillshade.intensity = { 0: 0 };
       theme.terrainOcclusion.isEnabled = false;
     });
     expect(themesPrepareAlike(daySettings.data.mapStyle.theme, shaded)).toBe(true);

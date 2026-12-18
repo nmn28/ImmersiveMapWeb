@@ -5,22 +5,18 @@ import { closedRange } from "../../math/closed-range.ts";
 import type { Rgb } from "../../configuration/color.ts";
 import { deepFreeze } from "../../configuration/deep.ts";
 import type { GroundFogCurveField, GroundFogSettings } from "../../configuration/scene-settings.ts";
-import { zoomCurve, zoomCurveStops, zoomCurveValue } from "../../configuration/zoom-curve.ts";
-import type { ImmersiveMapZoomCurve } from "../../configuration/zoom-curve.ts";
+import { colorCurveValue, zoomCurve, zoomCurveInterpolation, zoomCurveOfStops, zoomCurveStops, zoomCurveValue } from "../../configuration/zoom-curve.ts";
+import type { ImmersiveMapZoomCurve, RgbCurve } from "../../configuration/zoom-curve.ts";
 import { DebugOverlayValueText, formatFixed, formatG, swiftRounded } from "./debug-overlay-geometry.ts";
-import { DebugOverlayZoomCurveAxes } from "./debug-overlay-zoom-curve-editing.ts";
+import { curveWithValueAt, DebugOverlayZoomCurveAxes } from "./debug-overlay-zoom-curve-editing.ts";
 
 const zoomRange = closedRange(0, 22);
-const logarithmic = { isLogarithmic: true, interpolation: "geometric" } as const;
+const logarithmic = { isLogarithmic: true } as const;
 const densityAxes = DebugOverlayZoomCurveAxes.of(zoomRange, closedRange(0.001, 100), logarithmic);
 const heightAxes = DebugOverlayZoomCurveAxes.of(zoomRange, closedRange(1, 500_000), logarithmic);
 const startDistanceAxes = DebugOverlayZoomCurveAxes.of(zoomRange, closedRange(10, 2_000_000), logarithmic);
 const startSoftnessAxes = DebugOverlayZoomCurveAxes.of(zoomRange, closedRange(10, 10_000_000), logarithmic);
 const maximumOpacityAxes = DebugOverlayZoomCurveAxes.of(zoomRange, closedRange(0, 1));
-
-function valueAt(curve: ImmersiveMapZoomCurve, axes: DebugOverlayZoomCurveAxes, cameraZoom: number): number {
-  return zoomCurveValue(curve, cameraZoom, axes.interpolation);
-}
 
 /** The zooms the overview's stops of the shipping curves sit at, the relief's zooms and below: 0 to 13. */
 const overviewStopZooms = Object.freeze({ lowerBound: 0, upperBound: 13 });
@@ -31,15 +27,8 @@ const overviewStopZooms = Object.freeze({ lowerBound: 0, upperBound: 13 });
  * the curve's own.
  */
 function replacingOverviewStops(curveValue: ImmersiveMapZoomCurve, value: number): ImmersiveMapZoomCurve {
-  const out: Record<number, number> = {};
-  for (const stop of zoomCurveStops(curveValue)) {
-    if (stop.zoom < overviewStopZooms.lowerBound || stop.zoom > overviewStopZooms.upperBound) {
-      out[stop.zoom] = stop.value;
-    }
-  }
-  out[7] = value;
-  out[12] = value;
-  return zoomCurve(out);
+  const past = zoomCurveStops(curveValue).filter((stop) => stop.zoom < overviewStopZooms.lowerBound || stop.zoom > overviewStopZooms.upperBound);
+  return zoomCurveOfStops([...past, { zoom: 7, value }, { zoom: 12, value }], zoomCurveInterpolation(curveValue));
 }
 
 /**
@@ -174,23 +163,23 @@ export const DebugOverlayGroundFogSettingsPlanner = {
   },
 
   densityTitle(density: ImmersiveMapZoomCurve, cameraZoom: number): string {
-    return `Density ${DebugOverlayGroundFogSettingsPlanner.densityText(valueAt(density, densityAxes, cameraZoom))}`;
+    return `Density ${DebugOverlayGroundFogSettingsPlanner.densityText(zoomCurveValue(density, cameraZoom))}`;
   },
 
   heightTitle(height: ImmersiveMapZoomCurve, cameraZoom: number): string {
-    return `Height ${DebugOverlayGroundFogSettingsPlanner.metersText(valueAt(height, heightAxes, cameraZoom))}`;
+    return `Height ${DebugOverlayGroundFogSettingsPlanner.metersText(zoomCurveValue(height, cameraZoom))}`;
   },
 
   startDistanceTitle(distance: ImmersiveMapZoomCurve, cameraZoom: number): string {
-    return `From ${DebugOverlayGroundFogSettingsPlanner.metersText(valueAt(distance, startDistanceAxes, cameraZoom))}`;
+    return `From ${DebugOverlayGroundFogSettingsPlanner.metersText(zoomCurveValue(distance, cameraZoom))}`;
   },
 
   startSoftnessTitle(softness: ImmersiveMapZoomCurve, cameraZoom: number): string {
-    return `Soft start ${DebugOverlayGroundFogSettingsPlanner.metersText(valueAt(softness, startSoftnessAxes, cameraZoom))}`;
+    return `Soft start ${DebugOverlayGroundFogSettingsPlanner.metersText(zoomCurveValue(softness, cameraZoom))}`;
   },
 
   maximumOpacityTitle(opacity: ImmersiveMapZoomCurve, cameraZoom: number): string {
-    return `Max opacity ${formatFixed(valueAt(opacity, maximumOpacityAxes, cameraZoom), 2)}`;
+    return `Max opacity ${formatFixed(zoomCurveValue(opacity, cameraZoom), 2)}`;
   },
 
   baseAltitudeTitle(meters: number): string {
@@ -287,8 +276,8 @@ export const DebugOverlayGroundFogSettingsPlanner = {
   },
 
   /** The colour the colour input shows: the air's own, or the horizon's while it takes it. */
-  displayedColor(fog: GroundFogSettings, horizonColor: Rgb): Rgb {
-    return fog.color ?? horizonColor;
+  displayedColor(fog: GroundFogSettings, horizonColor: RgbCurve, zoom: number): Rgb {
+    return colorCurveValue(fog.color ?? horizonColor, zoom);
   },
 
   withEnabled(fog: GroundFogSettings, isEnabled: boolean): GroundFogSettings {
@@ -313,8 +302,8 @@ export const DebugOverlayGroundFogSettingsPlanner = {
     return { ...fog, baseAltitudeMeters: swiftRounded(sliderValue / step) * step };
   },
 
-  withColor(fog: GroundFogSettings, color: Rgb): GroundFogSettings {
-    return { ...fog, color };
+  withColor(fog: GroundFogSettings, color: Rgb, zoom: number): GroundFogSettings {
+    return { ...fog, color: fog.color === null ? color : curveWithValueAt(fog.color, zoom, color) };
   },
 
   withCurve(fog: GroundFogSettings, field: GroundFogCurveField, curve: ImmersiveMapZoomCurve): GroundFogSettings {

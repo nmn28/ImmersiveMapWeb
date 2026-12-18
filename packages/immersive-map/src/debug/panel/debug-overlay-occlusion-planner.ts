@@ -3,7 +3,9 @@
 
 import { closedRange } from "../../math/closed-range.ts";
 import type { ImmersiveMapTerrainOcclusion } from "../../style/theme.ts";
-import { clampTo, formatFixed, swiftRounded } from "./debug-overlay-geometry.ts";
+import { clamp } from "../../math/scalar.ts";
+import { formatFixed, swiftRounded } from "./debug-overlay-geometry.ts";
+import { curveWithValueAt } from "./debug-overlay-zoom-curve-editing.ts";
 
 const radiusRangeMetres = closedRange(100, 20_000);
 const directionsOptions: readonly number[] = Object.freeze([4, 8, 16, 32]);
@@ -41,13 +43,13 @@ export const DebugOverlayOcclusionPlanner = {
 
   /** The slider's 0...1 for a radius in metres, geometric over the range. */
   sliderValue(radiusMetres: number): number {
-    const clamped = clampTo(radiusMetres, radiusRangeMetres.lowerBound, radiusRangeMetres.upperBound);
+    const clamped = clamp(radiusMetres, radiusRangeMetres.lowerBound, radiusRangeMetres.upperBound);
     return Math.log(clamped / radiusRangeMetres.lowerBound) / Math.log(radiusRangeMetres.upperBound / radiusRangeMetres.lowerBound);
   },
 
   /** The radius in metres for a slider's 0...1, rounded to three digits. */
   radiusMetres(sliderValue: number): number {
-    const value = radiusRangeMetres.lowerBound * Math.pow(radiusRangeMetres.upperBound / radiusRangeMetres.lowerBound, clampTo(sliderValue, 0, 1));
+    const value = radiusRangeMetres.lowerBound * Math.pow(radiusRangeMetres.upperBound / radiusRangeMetres.lowerBound, clamp(sliderValue, 0, 1));
     const magnitude = Math.pow(10, Math.floor(Math.log10(value) - 2));
     return swiftRounded(value / magnitude) * magnitude;
   },
@@ -70,32 +72,35 @@ export const DebugOverlayOcclusionPlanner = {
     return radiusMetres >= 1000 ? `Radius ${formatFixed(radiusMetres / 1000, 1)} km` : `Radius ${formatFixed(radiusMetres, 0)} m`;
   },
 
+  /** The strength slider, to a hundredth, at the camera's zoom. */
+  withStrength(occlusion: ImmersiveMapTerrainOcclusion, sliderValue: number, zoom: number): ImmersiveMapTerrainOcclusion {
+    return { ...occlusion, strength: curveWithValueAt(occlusion.strength, zoom, swiftRounded(sliderValue * 100) / 100) };
+  },
+
   /** The sliders and the pickers mean something only with the occlusion on. */
   controlsEnabled(occlusion: ImmersiveMapTerrainOcclusion): boolean {
     return occlusion.isEnabled;
   },
 
   /**
-   * The controls read as one, an edit of any of them sending the whole: the
-   * switch, the strength to a hundredth, the radius from its slider, and the
-   * two pickers' segments held to their steps.
+   * The controls but the strength read as one, an edit of any of them
+   * sending them all: the switch, the radius from its slider, and the two
+   * pickers' segments held to their steps.
    */
   occlusion(
     current: ImmersiveMapTerrainOcclusion,
     controls: {
       readonly isEnabled: boolean;
-      readonly strengthSlider: number;
       readonly radiusSlider: number;
       readonly directionsSegment: number;
       readonly resolutionSegment: number;
     },
   ): ImmersiveMapTerrainOcclusion {
-    const directions = directionsOptions[clampTo(controls.directionsSegment, 0, directionsOptions.length - 1)] ?? current.directions;
-    const resolution = resolutionOptions[clampTo(controls.resolutionSegment, 0, resolutionOptions.length - 1)] ?? current.resolution;
+    const directions = directionsOptions[clamp(controls.directionsSegment, 0, directionsOptions.length - 1)] ?? current.directions;
+    const resolution = resolutionOptions[clamp(controls.resolutionSegment, 0, resolutionOptions.length - 1)] ?? current.resolution;
     return {
       ...current,
       isEnabled: controls.isEnabled,
-      strength: swiftRounded(controls.strengthSlider * 100) / 100,
       radiusMeters: DebugOverlayOcclusionPlanner.radiusMetres(controls.radiusSlider),
       directions,
       resolution,

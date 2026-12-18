@@ -1,6 +1,8 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
+import { clamp, smoothstep } from "../../math/scalar.ts";
+
 /**
  * Stateless math for Zenly-style pin placement (the Swift
  * `PinCollisionMath`): the smoothing factor, the compression targets, the
@@ -61,15 +63,6 @@ export const displacedMorphEndPx = 10.0;
 const TWO_POW_32 = 4294967296;
 const HASH_MODULUS = 6283;
 const TWO_POW_32_MOD = TWO_POW_32 % HASH_MODULUS;
-
-export function clamp(value: number, low: number, high: number): number {
-  return Math.min(Math.max(value, low), high);
-}
-
-export function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
-  return t * t * (3 - 2 * t);
-}
 
 /**
  * Fraction of the path toward the target per frame for exponential

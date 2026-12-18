@@ -11,10 +11,11 @@ import type { CameraBounds, CameraSettings, GlobeUprightPull } from "../configur
 import { deepFreeze, mergeOptions } from "../configuration/deep.ts";
 import type { Options } from "../configuration/deep.ts";
 import { ImmersiveMapSettings } from "../configuration/immersive-map-settings.ts";
+import type { AtmosphereOptions, GlobeLightOptions, ShadowOptions } from "../configuration/immersive-map-settings.ts";
 import { withModelArchiveOptions } from "../configuration/model-archive-settings.ts";
 import type { ModelArchiveSettings } from "../configuration/model-archive-settings.ts";
 import type { PresentationSettings } from "../configuration/presentation-settings.ts";
-import { groundFogCurveFields, shadowCurveFields } from "../configuration/scene-settings.ts";
+import { atmosphereCurveFields, globeLightCurveFields, groundFogCurveFields, shadowCurveFields } from "../configuration/scene-settings.ts";
 import type {
   AtmosphereSettings,
   FogSettings,
@@ -27,7 +28,7 @@ import type {
 import type { CoverageSettings, GroundReliefSettings } from "../configuration/tile-settings.ts";
 import type { DebugSettings, PostProcessingSettings, RenderLoopSettings } from "../configuration/view-settings.ts";
 import { zoomCurve } from "../configuration/zoom-curve.ts";
-import type { ZoomCurveInput } from "../configuration/zoom-curve.ts";
+import type { RgbaCurve, ZoomCurveInput } from "../configuration/zoom-curve.ts";
 import type { GeoCoordinate } from "../geo/geo-coordinate.ts";
 import type { ClosedRange } from "../math/closed-range.ts";
 import type { Rgb, Rgba } from "../configuration/color.ts";
@@ -42,7 +43,6 @@ export const daySettings: ImmersiveMapSettings = ImmersiveMapSettings.fromStyleF
 export const nightSettings: ImmersiveMapSettings = ImmersiveMapSettings.fromStyleFile(nightStyleFile);
 
 const day = daySettings.data;
-const curve = (value: ZoomCurveInput) => zoomCurve(value);
 
 /** The day's camera with the values given. */
 export function cameraSettings(options: Options<CameraSettings> = {}): CameraSettings {
@@ -90,13 +90,13 @@ export function starfieldSettings(options: Options<StarfieldSettings> = {}): Sta
 }
 
 /** The day's shadows with the values given. */
-export function shadowSettings(options: Options<ShadowSettings, "strength" | "nearCoverageMeters" | "farCoverageMeters"> = {}): ShadowSettings {
+export function shadowSettings(options: ShadowOptions = {}): ShadowSettings {
   return deepFreeze(mergeOptions(day.scene.shadows, options, shadowCurveFields));
 }
 
 /** The day's atmosphere with the values given. */
-export function atmosphereSettings(options: Options<AtmosphereSettings, "thickness"> = {}): AtmosphereSettings {
-  return deepFreeze(mergeOptions(day.scene.atmosphere, options, { thickness: curve }));
+export function atmosphereSettings(options: AtmosphereOptions = {}): AtmosphereSettings {
+  return deepFreeze(mergeOptions(day.scene.atmosphere, options, atmosphereCurveFields));
 }
 
 /** The day's sky with the values given. */
@@ -110,8 +110,8 @@ export function groundFogSettings(options: Options<GroundFogSettings, GroundFogC
 }
 
 /** The day's globe light with the values given. */
-export function globeLightSettings(options: Options<GlobeLightSettings, "strength"> = {}): GlobeLightSettings {
-  return deepFreeze(mergeOptions(day.scene.globeLight, options, { strength: curve }));
+export function globeLightSettings(options: GlobeLightOptions = {}): GlobeLightSettings {
+  return deepFreeze(mergeOptions(day.scene.globeLight, options, globeLightCurveFields));
 }
 
 /** The day's model archive with the values given. */
@@ -119,10 +119,9 @@ export function modelArchiveSettings(options: Options<ModelArchiveSettings, "dep
   return withModelArchiveOptions(day.modelArchive, options);
 }
 
-/** The day's upright pull with the values given. */
+/** An upright pull over zooms 3 to 6 with a half-life of 0.2 s, with the values given. The day's file has none. */
 export function globeUprightPull(options: Options<GlobeUprightPull> = {}): GlobeUprightPull {
-  const pull = day.camera.globeUprightPull;
-  if (pull === null) throw new Error("the day's file has an upright pull");
+  const pull: GlobeUprightPull = { zoomRange: { lowerBound: 3, upperBound: 6 }, halfLife: 0.2 };
   return deepFreeze(mergeOptions(pull, options));
 }
 
@@ -184,16 +183,16 @@ export function labelAppearance(options: {
 /** The day's hillshade with the values given. */
 export function hillshade(
   options: {
-    readonly intensity?: number | undefined;
-    readonly shadowColor?: Rgba | undefined;
-    readonly highlightColor?: Rgba | undefined;
+    readonly intensity?: ZoomCurveInput | undefined;
+    readonly shadowColor?: RgbaCurve | undefined;
+    readonly highlightColor?: RgbaCurve | undefined;
     readonly fadeStartMeters?: ZoomCurveInput | undefined;
     readonly fadeEndMeters?: ZoomCurveInput | undefined;
   } = {},
 ): ImmersiveMapHillshade {
   const shade = day.mapStyle.theme.hillshade;
   return deepFreeze({
-    intensity: options.intensity ?? shade.intensity,
+    intensity: options.intensity === undefined ? shade.intensity : zoomCurve(options.intensity),
     shadowColor: options.shadowColor ?? shade.shadowColor,
     highlightColor: options.highlightColor ?? shade.highlightColor,
     fadeStartMeters: options.fadeStartMeters === undefined ? shade.fadeStartMeters : zoomCurve(options.fadeStartMeters),

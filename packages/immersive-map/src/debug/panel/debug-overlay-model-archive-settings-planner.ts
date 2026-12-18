@@ -26,7 +26,7 @@ export const DebugOverlayModelArchiveSettingsPlanner = {
   absentTitle: "No model archive on this map",
 
   depthBiasTitle(depthBias: ImmersiveMapZoomCurve, cameraZoom: number): string {
-    return DebugOverlayModelArchiveSettingsPlanner.depthBiasText(zoomCurveValue(depthBias, cameraZoom, depthBiasAxes.interpolation));
+    return DebugOverlayModelArchiveSettingsPlanner.depthBiasText(zoomCurveValue(depthBias, cameraZoom));
   },
 
   depthBiasText(depthBias: number): string {

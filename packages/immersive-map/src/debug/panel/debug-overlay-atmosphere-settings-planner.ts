@@ -7,7 +7,7 @@ import type { AtmosphereSettings, FogSettings } from "../../configuration/scene-
 import { zoomCurveValue } from "../../configuration/zoom-curve.ts";
 import type { ImmersiveMapZoomCurve } from "../../configuration/zoom-curve.ts";
 import { formatFixed } from "./debug-overlay-geometry.ts";
-import { DebugOverlayZoomCurveAxes } from "./debug-overlay-zoom-curve-editing.ts";
+import { curveWithValueAt, DebugOverlayZoomCurveAxes } from "./debug-overlay-zoom-curve-editing.ts";
 
 const thicknessRange = closedRange(0.05, 3);
 const thicknessAxes = DebugOverlayZoomCurveAxes.of(closedRange(0, 22), thicknessRange);
@@ -32,7 +32,7 @@ export const DebugOverlayAtmosphereSettingsPlanner = {
 
   /** The thickness at the camera's zoom, which the graph marks with a line. */
   thicknessTitle(thickness: ImmersiveMapZoomCurve, cameraZoom: number): string {
-    return DebugOverlayAtmosphereSettingsPlanner.thicknessText(zoomCurveValue(thickness, cameraZoom, thicknessAxes.interpolation));
+    return DebugOverlayAtmosphereSettingsPlanner.thicknessText(zoomCurveValue(thickness, cameraZoom));
   },
 
   thicknessText(thickness: number): string {
@@ -52,20 +52,20 @@ export const DebugOverlayAtmosphereSettingsPlanner = {
     return { ...atmosphere, isEnabled };
   },
 
-  withColor(atmosphere: AtmosphereSettings, color: Rgb): AtmosphereSettings {
-    return { ...atmosphere, color };
+  withColor(atmosphere: AtmosphereSettings, color: Rgb, zoom: number): AtmosphereSettings {
+    return { ...atmosphere, color: curveWithValueAt(atmosphere.color, zoom, color) };
   },
 
-  withIntensity(atmosphere: AtmosphereSettings, intensity: number): AtmosphereSettings {
-    return { ...atmosphere, intensity };
+  withIntensity(atmosphere: AtmosphereSettings, intensity: number, zoom: number): AtmosphereSettings {
+    return { ...atmosphere, intensity: curveWithValueAt(atmosphere.intensity, zoom, intensity) };
   },
 
   withThickness(atmosphere: AtmosphereSettings, thickness: ImmersiveMapZoomCurve): AtmosphereSettings {
     return { ...atmosphere, thickness };
   },
 
-  withSunInfluence(atmosphere: AtmosphereSettings, sunInfluence: number): AtmosphereSettings {
-    return { ...atmosphere, sunInfluence };
+  withSunInfluence(atmosphere: AtmosphereSettings, sunInfluence: number, zoom: number): AtmosphereSettings {
+    return { ...atmosphere, sunInfluence: curveWithValueAt(atmosphere.sunInfluence, zoom, sunInfluence) };
   },
 } as const;
 
@@ -88,11 +88,11 @@ export const DebugOverlaySkySettingsPlanner = {
     return { ...fog, isEnabled };
   },
 
-  withSkyColor(fog: FogSettings, skyColor: Rgb): FogSettings {
-    return { ...fog, skyColor };
+  withSkyColor(fog: FogSettings, skyColor: Rgb, zoom: number): FogSettings {
+    return { ...fog, skyColor: curveWithValueAt(fog.skyColor, zoom, skyColor) };
   },
 
-  withHorizonColor(fog: FogSettings, horizonColor: Rgb): FogSettings {
-    return { ...fog, horizonColor };
+  withHorizonColor(fog: FogSettings, horizonColor: Rgb, zoom: number): FogSettings {
+    return { ...fog, horizonColor: curveWithValueAt(fog.horizonColor, zoom, horizonColor) };
   },
 } as const;

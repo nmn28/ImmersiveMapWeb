@@ -42,18 +42,18 @@ export const ImmersiveMapTilesService = Object.freeze({
   maximumTileZoomLevel: 15,
 
   /**
-   * The hosted archive of building models (`ModelArchiveSettings`), one
-   * fixed name overwritten by each bake: the engine tells the uploads
-   * apart by the ETag the host gives the file.
+   * The hosted building models (`ModelArchiveSettings`). The URL names them
+   * in settings and style files: the engine reads their tiles by address
+   * (`modelTileURLTemplate`), not out of this archive.
    */
   modelArchiveURL: "https://tiles.immersivemap.dev/models.pmtiles",
 
   /**
-   * The tiles of the hosted models by address. Which of them there are is
-   * the archive's directory to say, and `{version}` is the archive's ETag
-   * the directory was read under.
+   * The tiles of the hosted models by address, at zooms 14, 15 and 16.
+   * HTTP 204 is a tile with no models, and each tile carries an ETag of its
+   * own that a later request sends back.
    */
-  modelTileURLTemplate: "https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile?v={version}",
+  modelTileURLTemplate: "https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile",
 
   /**
    * Manual "invalidate every cached tile" lever: bump to force all clients

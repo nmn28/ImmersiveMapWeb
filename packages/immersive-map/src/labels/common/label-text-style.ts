@@ -3,6 +3,7 @@
 
 import type { LabelOpacityFrame } from "../../style/theme.ts";
 import type { PreparedLabelTextStyle } from "../../tile/store/prepared-labels.ts";
+import { smooth } from "../../math/scalar.ts";
 
 /** The opacity a label of the style draws at: its own under the frame's factor for its kind (the Swift `LabelOpacityFrame.opacity(of:)`). */
 export function labelOpacityOf(style: PreparedLabelTextStyle, frame: LabelOpacityFrame): number {
@@ -15,6 +16,5 @@ export function labelOpacityOf(style: PreparedLabelTextStyle, frame: LabelOpacit
  * of the first zoom level come in as the camera leaves the whole planet.
  */
 export function overviewFadeAlpha(zoom: number): number {
-  const t = Math.min(Math.max(zoom, 0), 1);
-  return t * t * (3 - 2 * t);
+  return smooth(zoom);
 }

@@ -69,6 +69,8 @@ export class TreeSubsystem implements RenderSubsystem {
   private readonly rise = new ExtrusionRise<VisibleTile>(visibleTileKey);
   private items: TreeItem[] = [];
   private level = 0;
+  /** The camera's zoom of the frame being prepared, which the palette is read at. */
+  private zoom = 0;
   private tileStaging = new Float32Array(SLOT_FLOATS * 16);
   private tileBuffer: GPUBuffer;
   private tileGroup: GPUBindGroup;
@@ -110,6 +112,7 @@ export class TreeSubsystem implements RenderSubsystem {
   update(context: FrameContext): void {
     const { placements, renderSurfaceMode, timeSeconds } = this.state();
     const zoom = context.planningZoom;
+    this.zoom = zoom;
     const settings = this.treeSettings();
     const isRaised = settings.isEnabled && renderSurfaceMode === "flat" && zoom >= settings.minimumZoom && this.modelStore.mesh !== undefined;
     const drawn = isRaised ? placements.filter((p) => standingGeometry(p.resident.gpu).trees !== undefined) : [];
@@ -223,7 +226,7 @@ export class TreeSubsystem implements RenderSubsystem {
     });
     this.device.queue.writeBuffer(this.tileBuffer, 0, f, 0, this.items.length * SLOT_FLOATS);
     const contents = mesh.contents;
-    writeTreeFrameUniform(this.frameStaging, this.light().direction, this.palette(), contents.radiusMetres * TreeCrown.radiusShare, contents.heightMetres * TreeCrown.centreHeightShare);
+    writeTreeFrameUniform(this.frameStaging, this.light().direction, this.palette(), this.zoom, contents.radiusMetres * TreeCrown.radiusShare, contents.heightMetres * TreeCrown.centreHeightShare);
     this.device.queue.writeBuffer(this.frame.treeFrameBuffer, 0, this.frameStaging);
   }
 

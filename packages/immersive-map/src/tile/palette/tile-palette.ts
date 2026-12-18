@@ -6,8 +6,7 @@
  * of the fills, the lines, the buildings, the labels and the route signs,
  * which the prepared tiles name by their place (a style table's
  * `TilePolygonStyle.paletteIndex`, a label style's `fillColor`) and the
- * frame resolves for itself, the globe's look handed over to the plane's
- * and a look switched at a camera zoom included, so the GPU decides
+ * frame resolves for itself at the camera's zoom, so the GPU decides
  * nothing of a colour. Every tile pipeline reads it: binding 9 of the tile
  * frame group (`kTilePaletteBinding`), binding 7 of the standing frame. The
  * labels read the same colours on the CPU (`colors`), into their draw records.
@@ -20,7 +19,7 @@
 import { TilePalette } from "../../wasm/frame_wasm/frame_wasm.js";
 import { assertFrameWasm, isFrameWasmReady } from "../../frame/frame-wasm.ts";
 import { type ProtomapsBasemapMapStyle, type ProtomapsBasemapTheme, themesPrepareAlike, themesPrepareAlikeButPalette } from "../../style/theme.ts";
-import { TILE_PALETTE_CAPACITY, TILE_PALETTE_COLOR_BYTES, TilePaletteLooks, writePaletteRgb } from "./tile-palette-layout.ts";
+import { TILE_PALETTE_CAPACITY, TILE_PALETTE_COLOR_BYTES, takeColors, writePaletteRgb } from "./tile-palette-layout.ts";
 
 export { TILE_PALETTE_CAPACITY, TILE_PALETTE_COLOR_BYTES, writePaletteRgb };
 
@@ -37,7 +36,7 @@ export function tilePaletteOf(mapStyle: ProtomapsBasemapMapStyle): TilePalette {
  * Whether two themes prepare the same tiles, as the core answers it
  * (`AnyMapStyle::prepares_tiles_alike`): alike in what the tiles are
  * prepared by besides the palette, and their palettes of one layout, which
- * colours are opaque and which the globe veils. A recolour keeps the tiles,
+ * colours are opaque. A recolour keeps the tiles,
  * the night over the day's included. Before the frame's module is loaded
  * the answer is the themes' own (`themesPrepareAlike`), which re-prepares
  * on a changed alpha.
@@ -65,8 +64,8 @@ function paletteLayout(theme: ProtomapsBasemapTheme): number {
  */
 export class TilePaletteFrame {
   readonly buffer: GPUBuffer;
-  /** The core's palette of the style last written, replaced when the style changes. */
-  private palette: { readonly mapStyle: ProtomapsBasemapMapStyle; readonly handle: TilePalette; colors: Float32Array; zoom: number } | undefined;
+  /** The palette of the style last written, read from the core again when the style changes, and its colours at the zoom last written. */
+  private palette: { readonly mapStyle: ProtomapsBasemapMapStyle; readonly core: TilePalette; readonly colors: Float32Array<ArrayBuffer>; zoom: number } | undefined;
   private revisionValue = 0;
 
   constructor(private readonly device: GPUDevice) {
@@ -88,34 +87,32 @@ export class TilePaletteFrame {
   }
 
   /**
-   * Writes the frame's colours of `mapStyle` resolved at `planningZoom`.
+   * Writes the frame's colours of `mapStyle` at `planningZoom`, the zoom
+   * the styles' fades are read at. The core resolves them when the zoom
+   * moves, and a frame that changes no colour writes nothing.
    */
-  write(mapStyle: ProtomapsBasemapMapStyle, _handover: number, planningZoom: number): void {
-    if (this.palette?.mapStyle !== mapStyle) {
-      this.palette?.handle.free();
-      assertFrameWasm();
-      const handle = tilePaletteOf(mapStyle);
-      const count = Math.min(handle.colorCount, TILE_PALETTE_CAPACITY);
-      this.palette = { mapStyle, handle, colors: new Float32Array(count * 4), zoom: Number.NaN };
-    }
-    if (this.palette.zoom === planningZoom) return;
-    this.palette.zoom = planningZoom;
-    const resolved = this.palette.handle.resolveAtZoom(planningZoom);
-    const len = Math.min(resolved.length, this.palette.colors.length);
+  write(mapStyle: ProtomapsBasemapMapStyle, planningZoom: number): void {
+    let palette = this.palette;
     let changed = false;
-    for (let i = 0; i < len; i++) {
-      if (this.palette.colors[i] !== resolved[i]) {
-        this.palette.colors[i] = resolved[i]!;
-        changed = true;
-      }
+    if (palette?.mapStyle !== mapStyle) {
+      assertFrameWasm();
+      const core = tilePaletteOf(mapStyle);
+      palette?.core.free();
+      palette = { mapStyle, core, colors: new Float32Array(Math.min(core.colorCount, TILE_PALETTE_CAPACITY) * 4), zoom: Number.NaN };
+      this.palette = palette;
+      changed = true;
+    }
+    if (palette.zoom !== planningZoom) {
+      palette.zoom = planningZoom;
+      changed = takeColors(palette.colors, palette.core.resolve(planningZoom)) || changed;
     }
     if (!changed) return;
     this.revisionValue = (this.revisionValue + 1) >>> 0;
-    this.device.queue.writeBuffer(this.buffer, 0, this.palette.colors);
+    this.device.queue.writeBuffer(this.buffer, 0, palette.colors);
   }
 
   destroy(): void {
-    this.palette?.handle.free();
+    this.palette?.core.free();
     this.palette = undefined;
     this.buffer.destroy();
   }

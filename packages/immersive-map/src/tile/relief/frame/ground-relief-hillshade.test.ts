@@ -60,6 +60,16 @@ describe("GroundReliefHillshade", () => {
     expect(shaded.light[3]).toBe(1);
     expect(shaded.shadowColor[3]).toBe(0);
     expect(shaded.highlightColor[3]).toBe(0.3);
-    expect(GroundReliefHillshade.amountsOfStyle(daySettings.data.mapStyle.theme.hillshade)).toEqual({ intensity: 0.76, shadow: 0.34, highlight: 0.18 });
+    expect(GroundReliefHillshade.amountsOfStyle(daySettings.data.mapStyle.theme.hillshade, 12)).toEqual({ intensity: 0.76, shadow: 0.34, highlight: 0.18 });
+  });
+
+  test("the shading follows the zoom", () => {
+    const style = hillshade({ intensity: { 8: 0, 12: 1 }, shadowColor: { 8: [0, 0, 0, 0.2], 12: [1, 0, 0, 0.6] } });
+    const shaded = (zoom: number) => GroundReliefHillshade.resolve({ ...base, style, lightDirection: [0, 0, 1], zoom });
+    expect(shaded(8).light[3]).toBe(0);
+    expect(shaded(10).light[3]).toBeCloseTo(0.5, 6);
+    expect(shaded(10).shadowColor[3]).toBeCloseTo(0.4, 6);
+    expect([...shaded(14).shadowColor]).toEqual([1, 0, 0, 0.6]);
+    expect(GroundReliefHillshade.amountsOfStyle(style, 12)).toEqual({ intensity: 1, shadow: 0.6, highlight: 0.18 });
   });
 });

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 import { CameraTerrainFollow } from "../../../camera/relief/camera-terrain-follow.ts";
+import { deepEqual } from "../../../configuration/deep.ts";
+import { zoomCurveValue } from "../../../configuration/zoom-curve.ts";
 import { groundReliefTileZoom, type GroundReliefSettings } from "../../../configuration/tile-settings.ts";
 import type { Vec2, Vec3 } from "../../../math/vec.ts";
 import type { ImmersiveMapHillshade, ImmersiveMapTerrainOcclusion } from "../../../style/theme.ts";
@@ -12,6 +14,7 @@ import { GroundReliefStore } from "../store/ground-relief-store.ts";
 import { GroundReliefFrame } from "./ground-relief-frame.ts";
 import { GroundReliefHillshade, type GroundReliefHillshadeAmounts, type GroundReliefHillshadeFade } from "./ground-relief-hillshade.ts";
 import { GroundReliefUniform } from "./ground-relief-uniform.ts";
+import { clamp, smooth } from "../../../math/scalar.ts";
 
 /**
  * The ground relief's state across frames, which the frame sets once a
@@ -184,8 +187,7 @@ export class GroundReliefFrameState {
     } else {
       this.standing = target;
     }
-    const share = this.standing;
-    const eased = share * share * (3 - 2 * share);
+    const eased = smooth(this.standing);
     this.risenShare = eased;
     this.strength = this.configuredExaggeration * eased;
     this.resolveHillshade();
@@ -267,23 +269,14 @@ export class GroundReliefFrameState {
     const resolved = style ?? this.occlusionStyle;
     this.occlusionDebugView = debugView;
     this.changed();
-    const current = this.occlusion;
-    if (
-      resolved.isEnabled === current.isEnabled &&
-      resolved.strength === current.strength &&
-      resolved.radiusMeters === current.radiusMeters &&
-      resolved.directions === current.directions &&
-      resolved.resolution === current.resolution
-    ) {
-      return;
-    }
+    if (deepEqual(resolved, this.occlusion)) return;
     this.occlusion = resolved;
     this.store.setOcclusionKey(GroundReliefOcclusionKey.ofStyle(resolved));
   }
 
   /** The strength the fills darken by this frame and whether they draw the occlusion alone. */
   private get occlusionUniform(): [number, number, number, number] {
-    const strength = this.occlusion.isEnabled ? Math.min(Math.max(this.occlusion.strength, 0), 1) * this.risenShare : 0;
+    const strength = this.occlusion.isEnabled ? clamp(zoomCurveValue(this.occlusion.strength, this.frameZoom), 0, 1) * this.risenShare : 0;
     return [strength, this.occlusionDebugView ? 1 : 0, 0, 0];
   }
 

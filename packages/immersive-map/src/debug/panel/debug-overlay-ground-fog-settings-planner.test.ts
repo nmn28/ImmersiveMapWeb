@@ -30,7 +30,7 @@ describe("the Air group's graphs and titles", () => {
   test("the titles carry the value at the camera's zoom", () => {
     expect(Planner.densityTitle(zoomCurve(0.45), 12)).toBe("Density 0.45/km");
     expect(Planner.startDistanceTitle(zoomCurve(400), 12)).toBe("From 400 m");
-    expect(Planner.startDistanceTitle(zoomCurve({ 12: 3200, 16: 200 }), 13)).toBe("From 1.6 km");
+    expect(Planner.startDistanceTitle(zoomCurve({ 12: 3200, 16: 200, interpolation: "geometric" }), 13)).toBe("From 1.6 km");
     expect(Planner.heightTitle(zoomCurve({ 13: 4000, 15: 150 }), 16)).toBe("Height 150 m");
     expect(Planner.startSoftnessTitle(zoomCurve(25_000), 12)).toBe("Soft start 25 km");
     expect(Planner.maximumOpacityTitle(zoomCurve({ 18: 1, 19: 0 }), 15)).toBe("Max opacity 1.00");
@@ -44,8 +44,8 @@ describe("the Air group's graphs and titles", () => {
   test("the mountain air preset keeps the street zooms", () => {
     const fog = daySettings.data.scene.groundFog;
     const preset = Planner.mountainAirPreset(fog);
-    expect(preset.densityPerKilometer).toEqual(zoomCurve({ 7: 0.02, 12: 0.02, 16: 1.4, 22: 6 }));
-    expect(preset.startDistanceMeters).toEqual(zoomCurve({ 7: 10, 12: 10, 16: 400, 22: 250 }));
+    expect(preset.densityPerKilometer).toEqual(zoomCurve({ 7: 0.02, 12: 0.02, 16: 1.4, 22: 6, interpolation: "geometric" }));
+    expect(preset.startDistanceMeters).toEqual(zoomCurve({ 7: 10, 12: 10, 16: 400, 22: 250, interpolation: "geometric" }));
     expect(zoomCurveValue(preset.heightMeters, 10)).toBe(2500);
     expect(preset.baseAltitudeMeters).toBe(1500);
     expect(preset.heightsFromSeaLevel).toBe(true);

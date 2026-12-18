@@ -1,72 +1,88 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
+import type { Rgb, Rgba } from "./color.ts";
+import { smooth } from "../math/scalar.ts";
+
 /**
- * A value that follows the camera zoom: stops of a value at a zoom, and a
- * smooth blend between neighbouring stops, as `{ zoom: value }`. Below the
- * first stop the value is the first stop's, above the last the last's. A
- * single value is a curve with one stop (at zoom 0), the same at every
- * zoom.
+ * How a curve runs between two stops. `smooth` is a smoothstep of the zoom
+ * from one value to the next: it starts and arrives at rest. `linear` runs
+ * evenly with the zoom. `step` does not run: a stop's value holds up to the
+ * next stop and changes there at once. `geometric` is the same ratio for
+ * every step of zoom, the way the map's scale changes (twice per zoom
+ * level): for a length on the ground, so two stops a few zooms apart follow
+ * the map in between. It falls back to `smooth` where a stop is not above
+ * zero, and is not for a colour.
+ */
+export type ZoomCurveInterpolation = "smooth" | "linear" | "step" | "geometric";
+
+/** The stops of a curve by zoom, with how it runs between them: `smooth` where it says nothing. */
+export interface ZoomCurveStops<Value> {
+  readonly [zoom: number]: Value;
+  readonly interpolation?: ZoomCurveInterpolation;
+}
+
+/**
+ * A value that follows the camera zoom: stops of a value at a zoom, as
+ * `{ zoom: value }`, and a way to run between neighbouring stops
+ * (`ZoomCurveInterpolation`). Below the first stop the value is the first
+ * stop's, above the last the last's. A single value is a curve with one
+ * stop (at zoom 0), the same at every zoom.
  *
  * Between two stops the value runs on a smoothstep of the zoom, the curve
- * `ImmersiveMapZoomFade` runs on, so it starts and arrives at rest: a zoom
- * gesture crossing a stop sees no kink, and a setting reached at a stop
- * holds there instead of overshooting it. Evaluated against the camera zoom
- * each frame, so a zoom gesture plays the change.
+ * `ImmersiveMapZoomFade` runs on, unless the curve states another
+ * `interpolation`: a zoom gesture crossing a stop sees no kink, and a
+ * setting reached at a stop holds there instead of overshooting it.
+ * Evaluated against the camera zoom each frame, so a zoom gesture plays the
+ * change.
  *
  * Every setting that takes a curve takes either form (`ZoomCurveInput`):
  *
  * ```ts
  * settings.shadows({ strength: 0.3 });
- * settings.groundFog({ heightMeters: { 13: 400, 14: 100, 15: 15 } });
+ * settings.groundFog({ heightMeters: { 13: 400, 14: 100, 15: 15, interpolation: "geometric" } });
  * ```
  *
  * and stores the stops form, its keys the zooms written canonically
- * (`"15.5"`), so two curves of the same stops are equal field by field.
+ * (`"15.5"`) and a `smooth` interpolation left out, so two equal curves are
+ * equal field by field.
  */
-export type ImmersiveMapZoomCurve = Readonly<Record<number, number>>;
+export type ImmersiveMapZoomCurve = ZoomCurveStops<number>;
 
 /** Either form of a curve: one value at every zoom, or stops by zoom in any order. */
 export type ZoomCurveInput = number | ImmersiveMapZoomCurve;
 
-/** One stop of a curve. */
-export interface ZoomCurveStop {
-  readonly zoom: number;
-  readonly value: number;
-}
-
 /**
- * How a curve runs between two stops. `smooth` is a smoothstep of the zoom
- * from one value to the next: it starts and arrives at rest. `geometric` is
- * the same ratio for every step of zoom, the way the map's scale changes
- * (twice per zoom level): for a length on the ground, so two stops a few
- * zooms apart follow the map in between. It falls back to `smooth` where a
- * stop is not above zero.
+ * A colour that follows the camera zoom: the bare colour where it is one at
+ * every zoom, or its stops by zoom, in the form of any curve:
+ *
+ * ```ts
+ * theme.labels.city.fillColor = { 0: [0, 0, 0], 5: [1, 1, 1], 7: [0.5, 0, 0.5], interpolation: "step" };
+ * ```
  */
-export type ZoomCurveInterpolation = "smooth" | "linear" | "step" | "geometric";
+export type RgbCurve = Rgb | ZoomCurveStops<Rgb>;
+/** A colour with its opacity that follows the camera zoom (`RgbCurve`). */
+export type RgbaCurve = Rgba | ZoomCurveStops<Rgba>;
 
-/** A zoom curve may carry an optional `interpolation` key alongside its numeric zoom stops. */
-export type ZoomCurveWithInterpolation = ImmersiveMapZoomCurve & {
-  readonly interpolation?: ZoomCurveInterpolation;
-};
+/** One stop of a curve. */
+export interface ZoomCurveStop<Value = number> {
+  readonly zoom: number;
+  readonly value: Value;
+}
 
 /**
  * The curve of either form. A number is one stop at zoom 0. Stops need at
  * least one entry and finite zooms, and since an object holds a key once,
- * two stops never lie at one zoom (which would be a jump the curve does not
- * make). Throws a `RangeError` otherwise, as the Swift curve traps.
+ * two stops never lie at one zoom (which would be a jump, what a curve in
+ * steps is for). Throws a `RangeError` otherwise, as the Swift curve traps.
  */
 export function zoomCurve(input: ZoomCurveInput): ImmersiveMapZoomCurve {
   if (typeof input === "number") {
     return Object.freeze({ 0: input });
   }
-  const out: Record<string, unknown> = {};
-  let count = 0;
-  for (const [key, value] of Object.entries(input)) {
-    if (key === "interpolation") {
-      out.interpolation = value;
-      continue;
-    }
+  const stops: ZoomCurveStop[] = [];
+  for (const [key, value] of Object.entries(input) as [string, unknown][]) {
+    if (key === "interpolation") continue;
     const zoom = Number(key);
     if (!Number.isFinite(zoom)) {
       throw new RangeError(`A zoom curve's stops lie at finite zooms, got "${key}"`);
@@ -74,113 +90,79 @@ export function zoomCurve(input: ZoomCurveInput): ImmersiveMapZoomCurve {
     if (typeof value !== "number") {
       throw new RangeError(`A zoom curve's stop at zoom ${key} is not a number`);
     }
-    out[zoom] = value;
-    count += 1;
+    stops.push({ zoom, value });
   }
-  if (count === 0) {
+  if (stops.length === 0) {
     throw new RangeError("A zoom curve needs at least one stop");
   }
-  return Object.freeze(out) as ImmersiveMapZoomCurve;
+  return zoomCurveOfStops(stops, zoomCurveInterpolation(input));
+}
+
+/** The curve of stops, in any order, run between in this way. */
+export function zoomCurveOfStops(stops: readonly ZoomCurveStop[], interpolation: ZoomCurveInterpolation): ImmersiveMapZoomCurve {
+  const out: Record<number, number> & { interpolation?: ZoomCurveInterpolation } = {};
+  for (const stop of stops) out[stop.zoom] = stop.value;
+  if (interpolation !== "smooth") out.interpolation = interpolation;
+  return Object.freeze(out);
 }
 
 /** The stops of a curve, in increasing zoom. */
-export function zoomCurveStops(curve: ImmersiveMapZoomCurve): ZoomCurveStop[] {
-  const stops: ZoomCurveStop[] = [];
-  for (const [key, value] of Object.entries(curve)) {
-    if (key === "interpolation") continue;
-    const zoom = Number(key);
-    if (Number.isFinite(zoom) && typeof value === "number") {
-      stops.push({ zoom, value });
-    }
-  }
-  return stops.sort((a, b) => a.zoom - b.zoom);
+export function zoomCurveStops<Value>(curve: ZoomCurveStops<Value>): ZoomCurveStop<Value>[] {
+  return (Object.entries(curve) as [string, Value][])
+    .filter(([key]) => key !== "interpolation")
+    .map(([key, value]) => ({ zoom: Number(key), value }))
+    .sort((a, b) => a.zoom - b.zoom);
 }
+
+/** How a curve runs between its stops. */
+export function zoomCurveInterpolation(curve: ZoomCurveStops<unknown>): ZoomCurveInterpolation {
+  return curve.interpolation ?? "smooth";
+}
+
+/** The value at a camera zoom, `undefined` for an empty curve. `mix` moves a value toward another by a share of the way, `ratio` by an even ratio. */
+function valueAt<Value>(
+  curve: ZoomCurveStops<Value>,
+  zoom: number,
+  mix: (from: Value, to: Value, share: number) => Value,
+  ratio?: (from: Value, to: Value, share: number) => Value | undefined,
+): Value | undefined {
+  const stops = zoomCurveStops(curve);
+  // The segment the zoom lies in: the first stop past it and the one
+  // before. A curve holds a handful of stops, so a linear scan.
+  const upper = stops.findIndex((stop) => stop.zoom > zoom);
+  const to = stops[upper];
+  const from = stops[to === undefined ? stops.length - 1 : upper - 1];
+  if (from === undefined) return to?.value;
+  if (to === undefined) return from.value;
+  const t = (zoom - from.zoom) / (to.zoom - from.zoom);
+  const smoothly = () => mix(from.value, to.value, smooth(t));
+  switch (zoomCurveInterpolation(curve)) {
+    case "smooth":
+      return smoothly();
+    case "linear":
+      return mix(from.value, to.value, t);
+    case "step":
+      return from.value;
+    case "geometric":
+      return ratio?.(from.value, to.value, t) ?? smoothly();
+  }
+}
+
+const mixNumbers = (from: number, to: number, share: number): number => from + (to - from) * share;
 
 /** The value of a curve at a camera zoom. An empty curve is 0. */
-export function zoomCurveValue(
-  curve: ImmersiveMapZoomCurve,
-  zoom: number,
-  interpolation: ZoomCurveInterpolation = "smooth",
-): number {
-  const stops = zoomCurveStops(curve);
-  const first = stops[0];
-  const last = stops[stops.length - 1];
-  if (first === undefined || last === undefined) {
-    return 0;
-  }
-  if (zoom <= first.zoom) {
-    return first.value;
-  }
-  if (zoom >= last.zoom) {
-    return last.value;
-  }
-  let upper = stops.findIndex((stop) => stop.zoom > zoom);
-  if (upper < 1) {
-    upper = stops.length - 1;
-  }
-  const from = stops[upper - 1];
-  const to = stops[upper];
-  if (from === undefined || to === undefined) {
-    return last.value;
-  }
-  const mode = ((curve as ZoomCurveWithInterpolation).interpolation ?? interpolation) as ZoomCurveInterpolation;
-  const t = Math.min(Math.max((zoom - from.zoom) / (to.zoom - from.zoom), 0), 1);
-  if (mode === "step") {
-    return from.value;
-  }
-  if (mode === "linear") {
-    return from.value + (to.value - from.value) * t;
-  }
-  if (mode === "geometric" && from.value > 0 && to.value > 0) {
-    return from.value * Math.pow(to.value / from.value, t);
-  }
-  const eased = t * t * (3 - 2 * t);
-  return from.value + (to.value - from.value) * eased;
+export function zoomCurveValue(curve: ImmersiveMapZoomCurve, zoom: number): number {
+  const ratio = (from: number, to: number, share: number) => (from > 0 && to > 0 ? from * Math.pow(to / from, share) : undefined);
+  return valueAt(curve, zoom, mixNumbers, ratio) ?? 0;
 }
 
-/** Evaluates either a bare number or a zoom curve at `zoom`. */
-export function scalarOrCurveValue(
-  input: number | ImmersiveMapZoomCurve,
-  zoom: number,
-  interpolation: ZoomCurveInterpolation = "smooth",
-): number {
-  return typeof input === "number" ? input : zoomCurveValue(input, zoom, interpolation);
-}
-
-/** Evaluates a constant color tuple or zoom-curve color object at `zoom`. */
-export function colorCurveValue<T extends readonly number[]>(curve: T | Readonly<Record<string, unknown>>, zoom: number): T {
-  if (Array.isArray(curve)) {
-    return curve as unknown as T;
-  }
-  const stops: { zoom: number; value: readonly number[] }[] = [];
-  let mode: ZoomCurveInterpolation = "smooth";
-  for (const [key, value] of Object.entries(curve)) {
-    if (key === "interpolation" && typeof value === "string") {
-      mode = value as ZoomCurveInterpolation;
-      continue;
-    }
-    const z = Number(key);
-    if (Number.isFinite(z) && Array.isArray(value)) {
-      stops.push({ zoom: z, value: value as readonly number[] });
-    }
-  }
-  stops.sort((a, b) => a.zoom - b.zoom);
-  const first = stops[0];
-  const last = stops[stops.length - 1];
-  if (first === undefined || last === undefined) {
-    return [0, 0, 0, 1] as unknown as T;
-  }
-  if (zoom <= first.zoom) return first.value as unknown as T;
-  if (zoom >= last.zoom) return last.value as unknown as T;
-  let upper = stops.findIndex((s) => s.zoom > zoom);
-  if (upper < 1) upper = stops.length - 1;
-  const from = stops[upper - 1]!;
-  const to = stops[upper]!;
-  if (mode === "step") return from.value as unknown as T;
-  const t = Math.min(Math.max((zoom - from.zoom) / (to.zoom - from.zoom), 0), 1);
-  const w = mode === "linear" ? t : t * t * (3 - 2 * t);
-  const out = from.value.map((c, i) => c + ((to.value[i] ?? c) - c) * w);
-  return out as unknown as T;
+/** The colour of a curve at a camera zoom. */
+export function colorCurveValue<Color extends Rgb | Rgba>(curve: Color | ZoomCurveStops<Color>, zoom: number): Color {
+  if (Array.isArray(curve)) return curve as unknown as Color;
+  const mix = (from: Color, to: Color, share: number) => from.map((value, index) => mixNumbers(value, to[index]!, share)) as unknown as Color;
+  const color = valueAt(curve as ZoomCurveStops<Color>, zoom, mix);
+  if (color === undefined) throw new RangeError("A zoom curve needs at least one stop");
+  return color;
 }
 
 /** The value, when the curve is the same at every zoom (one stop), and null otherwise. */
@@ -191,11 +173,5 @@ export function zoomCurveConstantValue(curve: ImmersiveMapZoomCurve): number | n
 
 /** The curve with `change` applied to the value of every stop. */
 export function mapZoomCurve(curve: ImmersiveMapZoomCurve, change: (value: number) => number): ImmersiveMapZoomCurve {
-  const out: Record<string, unknown> = {};
-  for (const stop of zoomCurveStops(curve)) {
-    out[stop.zoom] = change(stop.value);
-  }
-  const interp = (curve as ZoomCurveWithInterpolation).interpolation;
-  if (interp !== undefined) out.interpolation = interp;
-  return Object.freeze(out) as ImmersiveMapZoomCurve;
+  return zoomCurveOfStops(zoomCurveStops(curve).map((stop) => ({ zoom: stop.zoom, value: change(stop.value) })), zoomCurveInterpolation(curve));
 }

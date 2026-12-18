@@ -9,7 +9,8 @@ import { FlatRingRules, flatRingRule } from "../../tile/visibility/flat-ring-rul
 import type { FlatRingRule } from "../../tile/visibility/flat-ring-rules.ts";
 import { RingRuleSets } from "../../tile/visibility/ring-rule-sets.ts";
 import type { RingRuleSet } from "../../tile/visibility/ring-rule-sets.ts";
-import { clampTo, formatFixed, swiftRounded } from "./debug-overlay-geometry.ts";
+import { clamp } from "../../math/scalar.ts";
+import { formatFixed, swiftRounded } from "./debug-overlay-geometry.ts";
 
 /** Rules after an edit of the picker's list, and the rule the picker now has chosen. */
 export interface DebugOverlayRuleListEdit<Rules> {
@@ -36,7 +37,7 @@ function firstZoomLimits(firstZooms: readonly number[], index: number, upperZoom
 function movedFirstZoom(firstZooms: readonly number[], index: number, upperZoom: number, sliderValue: number): number | undefined {
   const limits = firstZoomLimits(firstZooms, index, upperZoom);
   if (limits === undefined) return undefined;
-  return clampTo(swiftRounded(sliderValue), limits.lowerBound, limits.upperBound);
+  return clamp(swiftRounded(sliderValue), limits.lowerBound, limits.upperBound);
 }
 
 /** The first zoom of the upper half of an item that spans `first` to `last`, `undefined` for an item of one zoom. */
@@ -125,7 +126,7 @@ export const DebugOverlayLabelSettingsPlanner = {
   /** Where the reach slider stands for a scale: no limit at the top. */
   scaleSliderValue(scale: number): number {
     const range = DebugOverlayLabelSettingsPlanner.labelDistanceScaleRange;
-    return Number.isFinite(scale) ? clampTo(scale, range.lowerBound, range.upperBound) : range.upperBound;
+    return Number.isFinite(scale) ? clamp(scale, range.lowerBound, range.upperBound) : range.upperBound;
   },
 
   /** The scale a reach slider stands for, to a twentieth, the top of the range no limit (infinity). */
@@ -233,7 +234,7 @@ export const DebugOverlayRingRuleEditing = {
 
   distance(sliderValue: number): number {
     const distance = swiftRounded(sliderValue * sliderValue);
-    return clampTo(distance, FlatRingRules.distanceRange.lowerBound, FlatRingRules.distanceRange.upperBound);
+    return clamp(distance, FlatRingRules.distanceRange.lowerBound, FlatRingRules.distanceRange.upperBound);
   },
 
   dropSegment(zoomDrop: number): number {

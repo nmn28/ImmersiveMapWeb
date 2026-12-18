@@ -1,16 +1,16 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-import type { Rgb, Rgba, Vector3 } from "./color.ts";
+import type { Vector3 } from "./color.ts";
 import { zoomCurve, zoomCurveValue } from "./zoom-curve.ts";
-import type { ImmersiveMapZoomCurve, ZoomCurveInput } from "./zoom-curve.ts";
+import type { ImmersiveMapZoomCurve, RgbaCurve, RgbCurve, ZoomCurveInput } from "./zoom-curve.ts";
 
 /** The normalizing transform of a zoom curve field, for `mergeOptions`. */
 const curve = (value: ZoomCurveInput): ImmersiveMapZoomCurve => zoomCurve(value);
 
 export interface SpaceSettings {
   /** The colour of space behind the globe and the stars, RGBA in 0...1. */
-  readonly clearColor: Rgba;
+  readonly clearColor: RgbaCurve;
   /**
    * Leaves everything outside the globe unpainted, so whatever the page puts
    * behind the map shows through: the frame is cleared to a fully
@@ -170,7 +170,7 @@ export interface ShadowSettings {
    * them. Raising softness far also softens the contact where a building
    * meets the ground, which is what makes it read as standing on it.
    */
-  readonly softness: number;
+  readonly softness: ImmersiveMapZoomCurve;
   /**
    * The cast of the shadowed light, as an RGB multiplier applied on top of
    * `strength` where a surface is fully in shadow: white keeps the neutral
@@ -179,10 +179,10 @@ export interface ShadowSettings {
    * reading as daylight rather than as a grey stain. Components run `0...1`.
    * A partially shadowed fragment takes on the tint in proportion.
    */
-  readonly tint: Rgb;
+  readonly tint: RgbCurve;
 }
 
-export const shadowCurveFields = Object.freeze({ strength: curve, nearCoverageMeters: curve, farCoverageMeters: curve });
+export const shadowCurveFields = Object.freeze({ strength: curve, nearCoverageMeters: curve, farCoverageMeters: curve, softness: curve });
 
 /** The strength at a camera zoom, 0 to 1. */
 export function shadowStrength(shadows: Pick<ShadowSettings, "strength">, zoom: number): number {
@@ -191,12 +191,12 @@ export function shadowStrength(shadows: Pick<ShadowSettings, "strength">, zoom: 
 
 /** The near window's coverage at a camera zoom, in metres: the curve runs geometrically, as a length on the ground does. */
 export function shadowNearCoverageMeters(shadows: ShadowSettings, zoom: number): number {
-  return zoomCurveValue(shadows.nearCoverageMeters, zoom, "geometric");
+  return zoomCurveValue(shadows.nearCoverageMeters, zoom);
 }
 
 /** The far window's coverage at a camera zoom, in metres. */
 export function shadowFarCoverageMeters(shadows: ShadowSettings, zoom: number): number {
-  return zoomCurveValue(shadows.farCoverageMeters, zoom, "geometric");
+  return zoomCurveValue(shadows.farCoverageMeters, zoom);
 }
 
 /**
@@ -215,13 +215,13 @@ export interface AtmosphereSettings {
    * The color of the scattered light, RGB in `0...1`. A deep blue in the
    * day's file. The very edge of the halo whitens toward the limb on its own.
    */
-  readonly color: Rgb;
+  readonly color: RgbCurve;
   /**
    * Brightness multiplier of the halo and of the surface glow. Expected
    * range: `0...2`. 1 is the designed look, 0 leaves the sphere bare while
    * keeping the layer on. 1.2 in the day's file.
    */
-  readonly intensity: number;
+  readonly intensity: ImmersiveMapZoomCurve;
   /**
    * Width multiplier of the halo, relative to the globe radius, by the
    * camera zoom: 1 is the full shell, 0.25 a thin bright ring hugging the
@@ -240,8 +240,10 @@ export interface AtmosphereSettings {
    * opposite it. At 0 it is the same brightness all the way around. 0.69 in the
    * day's file.
    */
-  readonly sunInfluence: number;
+  readonly sunInfluence: ImmersiveMapZoomCurve;
 }
+
+export const atmosphereCurveFields = Object.freeze({ intensity: curve, thickness: curve, sunInfluence: curve });
 
 /**
  * The sky of the flat presentation: above the horizon line the sky, a short
@@ -257,14 +259,14 @@ export interface AtmosphereSettings {
 export interface FogSettings {
   readonly isEnabled: boolean;
   /** The sky's colour away from the horizon, RGB in `0...1`. */
-  readonly skyColor: Rgb;
+  readonly skyColor: RgbCurve;
   /**
    * The colour at the horizon: the glow the sky brightens into over its last
    * degrees coming down and, unless it states its own, the ground fog, so
    * the two meet at the line in one colour. White in the day's file, the way a hazy
    * day's sky whitens toward the ground.
    */
-  readonly horizonColor: Rgb;
+  readonly horizonColor: RgbCurve;
 }
 
 /** When the extruded buildings and the models of a model archive stand up out of the flat map. */
@@ -343,7 +345,7 @@ export interface TreeSettings {
  * there however close the camera is.
  *
  * Every value but the colour follows the camera zoom, so the fog changes as
- * the camera zooms rather than at a step. The lengths and the density run
+ * the camera zooms rather than at a step. The files' lengths and density run
  * between their stops geometrically, the same ratio for every step of zoom,
  * the way the map's own scale changes, so two stops a few zooms apart follow
  * the map in between. A curve holds its first stop's value below it, so a
@@ -401,7 +403,7 @@ export interface GroundFogSettings {
    * (`FogSettings.horizonColor`), so the fog meets the sky at the line in one
    * colour.
    */
-  readonly color: Rgb | null;
+  readonly color: RgbCurve | null;
   /**
    * The most the fog veils anything, `0...1`: under 1 the farthest ground
    * still shows through, and at 0 there is no fog. The value to bring the fog
@@ -502,10 +504,12 @@ export interface GlobeLightSettings {
    * halo's own dusk. Smaller is a sharper line, 1 a dusk over the whole lit
    * half.
    */
-  readonly terminatorSoftness: number;
+  readonly terminatorSoftness: ImmersiveMapZoomCurve;
   /** The colour the night side is drawn toward, RGB in `0...1`: a deep blue in the day's file, the planet's night under a blue sky. */
-  readonly nightColor: Rgb;
+  readonly nightColor: RgbCurve;
 }
+
+export const globeLightCurveFields = Object.freeze({ strength: curve, terminatorSoftness: curve });
 
 export interface SceneSettings {
   readonly space: SpaceSettings;

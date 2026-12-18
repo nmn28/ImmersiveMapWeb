@@ -10,7 +10,10 @@ import { ImmersiveMap, ImmersiveMapSettings, ImmersiveMapTilesService, dayStyleF
 
 await ImmersiveMap.create({
   container: document.getElementById("map")!,
-  settings: ImmersiveMapSettings.fromStyleFile(dayStyleFile).modelArchive(ImmersiveMapTilesService.modelArchiveURL),
+  settings: ImmersiveMapSettings.fromStyleFile(dayStyleFile)
+    .modelArchive(ImmersiveMapTilesService.modelArchiveURL)
+    // No corner zones on touch: a drag there moves the map like anywhere else.
+    .cameraControlZones({ pitch: false, zoom: false }),
   // Moscow, from far enough to see the globe.
   camera: { center: [37.6175, 55.752], zoom: 3 },
 });

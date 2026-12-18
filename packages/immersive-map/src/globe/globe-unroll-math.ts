@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import type { Vec2, Vec3 } from "../math/vec.ts";
+import { smooth } from "../math/scalar.ts";
 
 /**
  * The sphere-to-plane unroll: the CPU mirror of `globeUnrollWorldPosition`
@@ -147,6 +148,5 @@ export function horizonAlphaOf(wx: number, wy: number, wz: number, cameraEye: Ve
   const threshold = (unrollRadius * unrollRadius) / normalization;
   const delta = normalizedDot - threshold;
   const band = 0.03;
-  const t = Math.min(Math.max((delta + band) / (2.0 * band), 0.0), 1.0);
-  return t * t * (3.0 - 2.0 * t);
+  return smooth((delta + band) / (2.0 * band));
 }

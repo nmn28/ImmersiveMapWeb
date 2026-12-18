@@ -163,7 +163,7 @@ describe("planSettingsApplication", () => {
     const next = settings.mapStyle(
       protomapsBasemapMapStyle(
         applyTheme(daySettings.data.mapStyle.theme, (theme) => {
-          theme.hillshade.intensity = 0.5;
+          theme.hillshade.intensity = { 0: 0.5 };
           theme.labelOpacity.pois = { 14: 0.6, 16: 1 };
           theme.layers.trees.palette.trunkColor = [0, 0, 0];
         }),
@@ -257,11 +257,11 @@ describe("planSettingsApplication", () => {
     expect(plan.requiresRendererRecreation).toBe(false);
   });
 
-  /** The change of palette re-prepares the tiles, as any change of style, and the air applies live with it. */
+  /** The change of palette is read by the frame, and the air applies live with it. */
   test("the night is a style change", () => {
     const plan = planSettingsApplication(settings, nightSettings);
     expect(plan.changedDomains.has("style")).toBe(true);
-    expect(plan.actions.has("rebuildPreparedData")).toBe(true);
+    expect(plan.actions.has("rebuildPreparedData"), "colours alone: the tiles are the day's").toBe(false);
   });
 
   /** The stars are made again and the pins drawn by a new renderer in place. */

@@ -3,7 +3,8 @@
 
 import type { Vector3 } from "../../configuration/color.ts";
 import type { DebugOverlayPoint, DebugOverlayRect } from "./debug-overlay-geometry.ts";
-import { clampTo, rectMaxY, rectMidX, rectMidY } from "./debug-overlay-geometry.ts";
+import { clamp } from "../../math/scalar.ts";
+import { rectMaxY, rectMidX, rectMidY } from "./debug-overlay-geometry.ts";
 
 /** A sun's place in the sky, in degrees: the compass bearing (0 north, 90 east) and the height over the horizon. */
 export interface DebugOverlaySunAngles {
@@ -40,7 +41,7 @@ export const DebugOverlaySunAngles = {
     const azimuth = (Math.atan2(x, y) * 180) / Math.PI;
     return {
       azimuthDegrees: azimuth < 0 ? azimuth + 360 : azimuth,
-      elevationDegrees: (Math.asin(clampTo(z, -1, 1)) * 180) / Math.PI,
+      elevationDegrees: (Math.asin(clamp(z, -1, 1)) * 180) / Math.PI,
     };
   },
 } as const;
@@ -97,7 +98,7 @@ export const DebugOverlaySunDial = {
   /** Where a sun stands in the disc, in its unit radius with y up, seen from a camera looking at `viewAzimuthDegrees`. */
   point(azimuthDegrees: number, elevationDegrees: number, viewAzimuthDegrees: number): DebugOverlayPoint {
     const relative = ((azimuthDegrees - viewAzimuthDegrees) * Math.PI) / 180;
-    const radius = (90 - clampTo(elevationDegrees, 0, 90)) / 90;
+    const radius = (90 - clamp(elevationDegrees, 0, 90)) / 90;
     return { x: radius * Math.sin(relative), y: radius * Math.cos(relative) };
   },
 
@@ -115,7 +116,7 @@ export const DebugOverlaySunDial = {
   ): DebugOverlaySunAngles {
     const radius = Math.min(Math.hypot(point.x, point.y), 1);
     const azimuth = radius > 1e-6 ? normalizedDegrees(viewAzimuthDegrees + (Math.atan2(point.x, point.y) * 180) / Math.PI) : azimuthDegrees;
-    const elevation = clampTo(90 - radius * 90, elevationRange.lowerBound, elevationRange.upperBound);
+    const elevation = clamp(90 - radius * 90, elevationRange.lowerBound, elevationRange.upperBound);
     return { azimuthDegrees: azimuth, elevationDegrees: elevation };
   },
 
@@ -126,7 +127,7 @@ export const DebugOverlaySunDial = {
    */
   elevation(sidePoint: DebugOverlayPoint, elevationRange: { readonly lowerBound: number; readonly upperBound: number }): number {
     const degrees = (Math.atan2(Math.max(sidePoint.y, 0), Math.abs(sidePoint.x)) * 180) / Math.PI;
-    return clampTo(degrees, elevationRange.lowerBound, elevationRange.upperBound);
+    return clamp(degrees, elevationRange.lowerBound, elevationRange.upperBound);
   },
 
   /** The disc in a view of `bounds`: the largest square that leaves `margin` all round, centred. */

@@ -6,10 +6,11 @@ import type { Rgb } from "../configuration/color.ts";
 import type { ImmersiveMapSettings } from "../configuration/immersive-map-settings.ts";
 import type { PresentationSettings } from "../configuration/presentation-settings.ts";
 import type { FogSettings, GroundFogSettings } from "../configuration/scene-settings.ts";
-import { type ImmersiveMapZoomCurve, zoomCurveValue } from "../configuration/zoom-curve.ts";
+import { colorCurveValue, type ImmersiveMapZoomCurve, zoomCurveValue } from "../configuration/zoom-curve.ts";
 import { ImmersiveMapProjection } from "../geo/immersive-map-projection.ts";
 import type { Vec3, Vec4 } from "../math/vec.ts";
 import type { SceneFrameState } from "../render/scene-frame-state.ts";
+import { smooth } from "../math/scalar.ts";
 
 /**
  * The fog on the ground of the flat map (`GroundFogSettings`) as the shaders
@@ -99,12 +100,12 @@ export const GroundFogUniform = {
 
   /** One air's values at `zoom`, the lengths and the density read geometrically between their stops. */
   air(fog: GroundFogSettings, sky: FogSettings, zoom: number, onGroundRelief: boolean): GroundFogAir {
-    const length = (curve: ImmersiveMapZoomCurve): number => Math.max(zoomCurveValue(curve, zoom, "geometric"), 0);
+    const length = (curve: ImmersiveMapZoomCurve): number => Math.max(zoomCurveValue(curve, zoom), 0);
     // On the ground relief the fog keeps its own colour everywhere: the line
     // is the plane's, not the terrain's, and a hill crossing it would turn
     // from the fog's colour to the sky's along that line.
     const takesSky = fog.takesSkyColor && sky.isEnabled && !onGroundRelief;
-    const color: Rgb = fog.color ?? sky.horizonColor;
+    const color = colorCurveValue(fog.color ?? sky.horizonColor, zoom);
     return {
       isOn: fog.isEnabled ? 1 : 0,
       // The settings state the density per kilometer, the shader per meter.
@@ -168,11 +169,12 @@ export const GroundFogUniform = {
       return GroundFogUniform.disabled;
     }
     const eye = input.cameraEye;
+    const skyColor = colorCurveValue(sky.skyColor, zoom);
     return {
       colorAndDensity: [air.color[0], air.color[1], air.color[2], air.densityPerMeter],
       eyeAndMetersPerUnit: [eye[0], eye[1], eye[2], 1 / unitsPerMeter],
       parameters: [Math.max(air.heightMeters, 1e-3), air.startDistanceMeters, maximumOpacity, strength],
-      skyColorAndGradient: [sky.skyColor[0], sky.skyColor[1], sky.skyColor[2], air.skyGradient],
+      skyColorAndGradient: [skyColor[0], skyColor[1], skyColor[2], air.skyGradient],
       startSoftness: [air.startSoftnessMeters, air.datumShare * (input.datumMetres ?? 0), air.baseAltitudeMeters, 0],
     };
   },
@@ -212,8 +214,7 @@ export const GroundFogUniform = {
     const span = Math.max(presentation.automaticTransitionSpan, 0);
     const planeZoom = presentation.automaticTransitionStartZoom + span;
     const width = Math.max(span * GroundFogUniform.morphFadeSpanShare, 1e-6);
-    const t = Math.min(Math.max((zoom - planeZoom) / width, 0), 1);
-    return t * t * (3 - 2 * t);
+    return smooth((zoom - planeZoom) / width);
   },
 
   /** CPU mirror of the shader's `groundFogColor`: the fog's colour in a direction `elevation` radians above the horizon line. */

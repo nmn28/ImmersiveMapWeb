@@ -125,7 +125,7 @@ export class GlobeVectorSurfaceDrawer {
     select("fills");
     for (const s of groundSources) drawSpans(s, visibleRunSpans(s.resident.gpu.ground, zoom, isTranslucentFill));
 
-    // The second ribbon draw is paid only where a veiled stroke is on
+    // The second ribbon draw is paid only where a translucent stroke is on
     // screen: the phases are per frame, since the cores' depth must be in
     // before any feather is tested.
     const isVisibleRibbon = (run: GroundStyleRun) => isLines(run) && styleFadeProgress(run.zoomFade, zoom) > 0;

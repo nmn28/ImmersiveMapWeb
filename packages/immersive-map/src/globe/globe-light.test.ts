@@ -37,4 +37,13 @@ describe("GlobeLight", () => {
     expect(GlobeLight.resolve(off, direction, "spherical", 0, 2).lightAndStrength[3]).toBe(0);
     expect(GlobeLight.disabled.lightAndStrength[3]).toBe(0);
   });
+
+  test("the night and its edge follow the zoom", () => {
+    const byZoom = globeLightSettings({ ...settings, isEnabled: true, terminatorSoftness: { 1: 0.2, 3: 0.4 }, nightColor: { 1: [0, 0, 0], 3: [1, 0.5, 0] } });
+    const night = (zoom: number) => GlobeLight.resolve(byZoom, direction, "spherical", 0, zoom).nightColorAndSoftness;
+    expect([...night(1)]).toEqual([0, 0, 0, 0.2]);
+    expect(night(2)[0]).toBeCloseTo(0.5, 6);
+    expect(night(2)[3]).toBeCloseTo(0.3, 6);
+    expect([...night(5)]).toEqual([1, 0.5, 0, 0.4]);
+  });
 });

@@ -1,6 +1,8 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
+import { smooth } from "../math/scalar.ts";
+
 
 /**
  * The presentation group of the map's settings: where the globe unrolls
@@ -56,6 +58,5 @@ export interface PresentationSettings {
 export function airHandover(settings: PresentationSettings, transition: number): number {
   const start = Math.min(Math.max(settings.airHandoverStart, 0), 1);
   const end = Math.min(Math.max(settings.airHandoverEnd, start), 1);
-  const t = Math.min(Math.max((transition - start) / Math.max(end - start, 1e-6), 0), 1);
-  return t * t * (3 - 2 * t);
+  return smooth((transition - start) / Math.max(end - start, 1e-6));
 }

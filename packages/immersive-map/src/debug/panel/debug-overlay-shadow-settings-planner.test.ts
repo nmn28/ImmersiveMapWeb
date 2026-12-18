@@ -5,7 +5,7 @@
 // the map size ladder, the graphs' axes and the titles.
 
 import { describe, expect, test } from "vitest";
-import { scalarOrCurveValue, zoomCurve, zoomCurveStops } from "../../configuration/zoom-curve.ts";
+import { zoomCurve, zoomCurveStops, zoomCurveValue } from "../../configuration/zoom-curve.ts";
 import { ShadowFrameStateResolver } from "../../shadows/shadow-frame-state-resolver.ts";
 import { DebugOverlayShadowSettingsPlanner as Planner } from "./debug-overlay-shadow-settings-planner.ts";
 import { daySettings } from "../../testing/day-settings.ts";
@@ -55,13 +55,12 @@ describe("the shadow group's map size ladder", () => {
 });
 
 describe("the shadow group's graphs", () => {
-  /** The coverage graphs span the resolver's whole clamp, in decades and geometric between the stops, and every shipping stop is on them. */
+  /** The coverage graphs span the resolver's whole clamp, in decades, and every shipping stop is on them. */
   test("the coverage graphs span the resolver's clamp and the day's values", () => {
     const axes = Planner.coverageAxes;
     const [lower, upper] = ShadowFrameStateResolver.coverageMetersRange;
     expect(axes.valueRange).toEqual({ lowerBound: lower, upperBound: upper });
     expect(axes.isLogarithmic).toBe(true);
-    expect(axes.interpolation).toBe("geometric");
     for (const stop of [...zoomCurveStops(daySettings.data.scene.shadows.nearCoverageMeters), ...zoomCurveStops(daySettings.data.scene.shadows.farCoverageMeters)]) {
       expect(contains(axes.valueRange, stop.value)).toBe(true);
       expect(contains(axes.zoomRange, stop.zoom)).toBe(true);
@@ -111,7 +110,7 @@ describe("the shadow group's sliders", () => {
       lowerBound: ShadowFrameStateResolver.softnessRange[0],
       upperBound: ShadowFrameStateResolver.softnessRange[1],
     });
-    expect(contains(Planner.softnessRange, scalarOrCurveValue(daySettings.data.scene.shadows.softness, 0))).toBe(true);
+    expect(contains(Planner.softnessRange, zoomCurveValue(daySettings.data.scene.shadows.softness, 16))).toBe(true);
   });
 
   test("the titles carry the value", () => {

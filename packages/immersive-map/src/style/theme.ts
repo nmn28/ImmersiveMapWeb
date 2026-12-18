@@ -17,7 +17,7 @@ import type { Rgb, Rgba } from "../configuration/color.ts";
 import { deepEqual, deepFreeze } from "../configuration/deep.ts";
 import type { DeepMutable } from "../configuration/deep.ts";
 import { colorCurveValue, zoomCurveValue } from "../configuration/zoom-curve.ts";
-import type { ImmersiveMapZoomCurve } from "../configuration/zoom-curve.ts";
+import type { ImmersiveMapZoomCurve, RgbaCurve, RgbCurve } from "../configuration/zoom-curve.ts";
 
 // MARK: Labels
 
@@ -25,8 +25,8 @@ import type { ImmersiveMapZoomCurve } from "../configuration/zoom-curve.ts";
 export type LabelFontWeight = "bold" | "thin";
 
 export interface LabelAppearance {
-  readonly fillColor: Rgb;
-  readonly strokeColor: Rgb;
+  readonly fillColor: RgbCurve;
+  readonly strokeColor: RgbCurve;
   /** Halo width as a fraction of the em, so it tracks the text size. */
   readonly haloEm: number;
   /**
@@ -66,29 +66,29 @@ export interface LabelAppearance {
  */
 export interface PoiCategoryColors {
   /** Restaurants and fast food. */
-  readonly food: Rgb;
+  readonly food: RgbCurve;
   /** Cafés and bakeries. */
-  readonly coffee: Rgb;
+  readonly coffee: RgbCurve;
   /** Bars, pubs and clubs. */
-  readonly bar: Rgb;
+  readonly bar: RgbCurve;
   /** Shops and markets. */
-  readonly shop: Rgb;
+  readonly shop: RgbCurve;
   /** Hotels and hostels. */
-  readonly hotel: Rgb;
+  readonly hotel: RgbCurve;
   /** Hospitals, pharmacies and clinics. */
-  readonly health: Rgb;
+  readonly health: RgbCurve;
   /** Schools, universities and libraries. */
-  readonly education: Rgb;
+  readonly education: RgbCurve;
   /** Museums, theatres and attractions. */
-  readonly culture: Rgb;
+  readonly culture: RgbCurve;
   /** Parks, gardens and sports grounds. */
-  readonly leisure: Rgb;
+  readonly leisure: RgbCurve;
   /** Stations, stops, fuel and parking. */
-  readonly transport: Rgb;
+  readonly transport: RgbCurve;
   /** Offices and public services. */
-  readonly civic: Rgb;
+  readonly civic: RgbCurve;
   /** Places of worship. */
-  readonly worship: Rgb;
+  readonly worship: RgbCurve;
 }
 
 export interface LabelStyles {
@@ -124,7 +124,7 @@ export interface LabelStyles {
    * smaller and thin, in this grey, so a number reads as a detail of the
    * street and not as a place.
    */
-  readonly addressFillColor: Rgb;
+  readonly addressFillColor: RgbCurve;
 }
 
 /**
@@ -262,23 +262,29 @@ export const roadClasses: readonly RoadClass[] = Object.freeze([
   "other",
 ]);
 
-/** One colour per road class, plus the rail and the paint on the asphalt. */
+/**
+ * One colour per road class, plus the rail and the paint on the asphalt.
+ * The automobile roads of the files wear the tones of the overview's network
+ * (`OverviewRoadStyles`) under a veil up to zoom 7 and their asphalt,
+ * opaque, from it. An opaque road is shaded once a pixel, so a veil belongs
+ * below zoom 8, where the roads are few.
+ */
 export interface RoadLayerStyles {
-  readonly motorway: Rgba;
-  readonly trunk: Rgba;
-  readonly primary: Rgba;
-  readonly secondary: Rgba;
-  readonly tertiary: Rgba;
-  readonly minor: Rgba;
-  readonly service: Rgba;
-  readonly path: Rgba;
-  readonly rail: Rgba;
+  readonly motorway: RgbaCurve;
+  readonly trunk: RgbaCurve;
+  readonly primary: RgbaCurve;
+  readonly secondary: RgbaCurve;
+  readonly tertiary: RgbaCurve;
+  readonly minor: RgbaCurve;
+  readonly service: RgbaCurve;
+  readonly path: RgbaCurve;
+  readonly rail: RgbaCurve;
   /**
    * The paint on the asphalt: the arrows of a one-way street. Fully opaque,
    * since two overlapping quads of a translucent colour composite twice and
    * stamp a denser patch.
    */
-  readonly marking: Rgba;
+  readonly marking: RgbaCurve;
 }
 
 /**
@@ -334,18 +340,6 @@ export interface RoadMetrics {
    */
   readonly overviewOpacity: number;
   /**
-   * The opacity of the overview stroke on the globe, `0...1`: a veil the
-   * globe's view lays over the roads, so the painted ground stays the
-   * picture of a continent and the roads a net over it. 0.6 in the day's file. One
-   * is the same stroke as on the plane. It holds through the globe's view
-   * and its unroll into the plane, is handed over with the globe's air at
-   * the end of the unroll (`PresentationSettings.airHandoverStart` to
-   * `airHandoverEnd`), and the plane never has it, whatever
-   * `overviewOpacity` says there. The engine blends each stroke once on the
-   * globe, so the veil never darkens where two strokes cross.
-   */
-  readonly globeOpacity: number;
-  /**
    * The camera zoom from which a road's width is fixed on the ground
    * instead of on screen. Up to it a road is a symbol of
    * `symbolWidthPoints`. Past it the road keeps the ground width the symbol
@@ -389,39 +383,39 @@ export interface RoadMetrics {
  */
 export interface BiomeStyles {
   /** `tropical_moist_forest`: the Amazon, the Congo, Southeast Asia. */
-  readonly tropicalMoistForest: Rgba;
+  readonly tropicalMoistForest: RgbaCurve;
   /** `tropical_dry_forest`: the deciduous forests of India, Mexico, the Chaco. */
-  readonly tropicalDryForest: Rgba;
+  readonly tropicalDryForest: RgbaCurve;
   /** `tropical_conifer_forest`: the pine forests of Mexico and the Caribbean. */
-  readonly tropicalConiferForest: Rgba;
+  readonly tropicalConiferForest: RgbaCurve;
   /** `temperate_broadleaf_forest`: Europe, the eastern United States, East Asia. */
-  readonly temperateBroadleafForest: Rgba;
+  readonly temperateBroadleafForest: RgbaCurve;
   /** `temperate_conifer_forest`: the Rockies, the Cascades, the Alps, Siberia's south. */
-  readonly temperateConiferForest: Rgba;
+  readonly temperateConiferForest: RgbaCurve;
   /** `boreal_forest`: the taiga of Canada, Scandinavia and Siberia. */
-  readonly borealForest: Rgba;
+  readonly borealForest: RgbaCurve;
   /** `tropical_grassland`: the savannas of Africa, the Cerrado, northern Australia. */
-  readonly tropicalGrassland: Rgba;
+  readonly tropicalGrassland: RgbaCurve;
   /** `temperate_grassland`: the prairies, the pampas, the steppes. */
-  readonly temperateGrassland: Rgba;
+  readonly temperateGrassland: RgbaCurve;
   /** `flooded_grassland`: the Pantanal, the Sudd, the Okavango. */
-  readonly floodedGrassland: Rgba;
+  readonly floodedGrassland: RgbaCurve;
   /** `montane_grassland`: the Tibetan plateau, the Andean puna, the Ethiopian highlands. */
-  readonly montaneGrassland: Rgba;
+  readonly montaneGrassland: RgbaCurve;
   /** `tundra`: the Arctic coasts, the Antarctic shore, the high north. */
-  readonly tundra: Rgba;
+  readonly tundra: RgbaCurve;
   /** `mediterranean_scrub`: the Mediterranean, California, the Cape, southwest Australia. */
-  readonly mediterraneanScrub: Rgba;
+  readonly mediterraneanScrub: RgbaCurve;
   /** `desert`: the Sahara, Arabia, Central Asia, the Australian outback. */
-  readonly desert: Rgba;
+  readonly desert: RgbaCurve;
   /** `mangrove`: the tropical tidal forests. */
-  readonly mangrove: Rgba;
+  readonly mangrove: RgbaCurve;
   /**
    * The forests of the tiles' own land cover and land use drawn over the
    * biomes, from `coverMinimumTileZoom`: a step darker than the forest
    * biomes, so a wood reads on them.
    */
-  readonly forestCover: Rgba;
+  readonly forestCover: RgbaCurve;
   /**
    * The fields drawn over the biomes: the hue of the temperate forest biomes
    * they mostly lie on, a shade lighter (the same hue and chroma, the
@@ -431,12 +425,12 @@ export interface BiomeStyles {
    * made France read as the Sahara, and not a yellower green, which cut the
    * fields out of the map instead of laying them on it.
    */
-  readonly farmlandCover: Rgba;
+  readonly farmlandCover: RgbaCurve;
   /**
    * The bare ground (the basemap's `barren`, the sand and the rock of the
    * land use) drawn over the biomes: the sand.
    */
-  readonly barrenCover: Rgba;
+  readonly barrenCover: RgbaCurve;
   /**
    * The deepest tile zoom the biomes draw at, 7 in the day's file, the last zoom
    * the basemap ships its land cover for. Through it the biomes paint the
@@ -499,16 +493,14 @@ export const biomeColorKeys = Object.freeze([
  * zoom 6. The network is one continuous line per road, ranked 3
  * (continental) to 7 (regional), and draws through `maximumTileZoom`, where
  * the basemap's trunks take over. The roads of the map's own tiles are
- * hidden through that zoom. The same tones are what the basemap's own
- * overview strokes wear on the globe past the network's zoom, through the
- * unroll into the plane, where the asphalt arrives. Every value is baked
- * into the prepared tiles, so a change re-parses them.
+ * hidden through that zoom. The colours are read by the frame, every other
+ * value is baked into the prepared tiles, so a change of it re-parses them.
  */
 export interface OverviewRoadStyles {
   /** The main roads, rank up to `majorMaximumRank`: the yellow of an atlas's highways over the painted land. */
-  readonly major: Rgba;
+  readonly major: RgbaCurve;
   /** The rest of the network, thinner and paler. */
-  readonly minor: Rgba;
+  readonly minor: RgbaCurve;
   readonly majorWidthPoints: number;
   readonly minorWidthPoints: number;
   /** The last rank that draws as a main road, 4 in the day's file: the continental routes and the first regional ones. */
@@ -578,10 +570,10 @@ export interface TreePointStyle {
  */
 export interface ImmersiveMapTreePalette {
   /** The crown's top, in the light. */
-  readonly crownColor: Rgb;
+  readonly crownColor: RgbCurve;
   /** The crown's underside, in its own shade. */
-  readonly crownShadeColor: Rgb;
-  readonly trunkColor: Rgb;
+  readonly crownShadeColor: RgbCurve;
+  readonly trunkColor: RgbCurve;
 }
 
 /**
@@ -609,18 +601,18 @@ export interface TreeStyles {
 // MARK: Layers and features
 
 export interface LayerStyles {
-  readonly land: Rgba;
-  readonly water: Rgba;
-  readonly wood: Rgba;
-  readonly grass: Rgba;
-  readonly farmland: Rgba;
-  readonly ice: Rgba;
-  readonly sand: Rgba;
-  readonly wetland: Rgba;
-  readonly residential: Rgba;
-  readonly industrial: Rgba;
-  readonly boundary: Rgba;
-  readonly aeroway: Rgba;
+  readonly land: RgbaCurve;
+  readonly water: RgbaCurve;
+  readonly wood: RgbaCurve;
+  readonly grass: RgbaCurve;
+  readonly farmland: RgbaCurve;
+  readonly ice: RgbaCurve;
+  readonly sand: RgbaCurve;
+  readonly wetland: RgbaCurve;
+  readonly residential: RgbaCurve;
+  readonly industrial: RgbaCurve;
+  readonly boundary: RgbaCurve;
+  readonly aeroway: RgbaCurve;
   readonly roads: RoadLayerStyles;
   /** The biomes of the globe's overview, over the land of the overview zooms in place of the land cover (`BiomeStyles`). */
   readonly biomes: BiomeStyles;
@@ -631,7 +623,7 @@ export interface LayerStyles {
 }
 
 export interface FeatureStyles {
-  readonly buildingFillColor: Rgba;
+  readonly buildingFillColor: RgbaCurve;
   /**
    * Whether buildings rise out of their footprints on the flat map. Off,
    * every footprint stays a flat fill in the building colour, the way
@@ -673,9 +665,9 @@ export type RouteShieldShape = "rectangle" | "capsule" | "escutcheon";
 /** What a route's number is drawn on. */
 export interface RouteShieldAppearance {
   readonly shape: RouteShieldShape;
-  readonly fillColor: Rgb;
-  readonly textColor: Rgb;
-  readonly borderColor: Rgb;
+  readonly fillColor: RgbCurve;
+  readonly textColor: RgbCurve;
+  readonly borderColor: RgbCurve;
   /** The width of the border inside the outline, as a fraction of the em. Zero draws none. */
   readonly borderEm: number;
   /** The corner radius of a `rectangle` (and of an `escutcheon`'s top corners), as a fraction of the em. */
@@ -687,7 +679,7 @@ export interface RouteShieldAppearance {
    * an Interstate sign), null for a sign in one colour. The number sits in
    * the part below it.
    */
-  readonly headerColor: Rgb | null;
+  readonly headerColor: RgbCurve | null;
   /** The band's height as a fraction of the sign's. */
   readonly headerFraction: number;
 }
@@ -751,15 +743,15 @@ export interface ImmersiveMapHillshade {
    * faces the light square on, or turns away from it entirely, all the way
    * to its colour. 0.76 in the day's file.
    */
-  readonly intensity: number;
+  readonly intensity: ImmersiveMapZoomCurve;
   /** The colour a slope turned away from the light is drawn toward, RGBA in 0...1. The alpha caps how far, 0.34 in the day's file. */
-  readonly shadowColor: Rgba;
+  readonly shadowColor: RgbaCurve;
   /**
    * The colour a slope turned toward the light is drawn toward, RGBA in
    * 0...1. The alpha caps how far, 0.18 in the day's file: the light side of a
    * mountain keeps the map's colour, the shade side carries the form.
    */
-  readonly highlightColor: Rgba;
+  readonly highlightColor: RgbaCurve;
   /**
    * Where the shading starts to fade, in metres from the eye, by the camera
    * zoom (read at the zoom the relief stands by): 60 km at zoom 10, 4 km at
@@ -803,7 +795,7 @@ export interface ImmersiveMapTerrainOcclusion {
    * 1: 0 draws nothing, 1 draws it black. 0.6 in the day's file: a deep valley reads
    * clearly darker, the colours of the map still show.
    */
-  readonly strength: number;
+  readonly strength: ImmersiveMapZoomCurve;
   /**
    * How far out the terrain is looked at for what hides the sky, in metres
    * on the ground. 3000 in the day's file: a valley between ridges a few kilometres
@@ -895,35 +887,25 @@ export interface ImmersiveMapBaseColors {
  * })));
  * ```
  *
- * Colours are RGBA in 0...1. Every value is part of the prepared tiles'
- * identity, so a change rebakes the prepared tiles by itself, but the
+ * Colours are RGBA in 0...1. A colour the tiles draw in is a curve of the
+ * camera zoom (`RgbaCurve`, `RgbCurve`): the bare colour, or stops by zoom,
+ * so a map wears another colour over a country view than in its streets
+ * whatever surface it is drawn on:
+ *
+ * ```ts
+ * theme.layers.water = { 6: [0.64, 0.8, 0.94, 1], 8: [0.05, 0.1, 0.2, 1] };
+ * ```
+ *
+ * Every value but the colours is part of the prepared tiles'
+ * identity, so a change rebakes the prepared tiles by itself, and so are
+ * which colours are opaque at every zoom, but not the colours or the
  * values drawn at frame time (the hillshade, the terrain occlusion, the
  * labels' opacity and the trees' palette), which are baked into nothing.
  */
 export interface ProtomapsBasemapTheme {
   readonly labels: LabelStyles;
-  /**
-   * The labels the globe wears, null for `labels`: the fill and the halo of
-   * a name on the globe's view, the unroll into the plane included, come
-   * from here and the plane's from `labels`, handed over with the globe's
-   * air at the end of the unroll. The size, the weight, the halo's width and
-   * the opacity are always those of `labels`. The night (`nightStyleFile`) sets the
-   * day's here, with `globeLayers`. Baked into the prepared tiles, so a
-   * change re-parses them.
-   */
-  readonly globeLabels: LabelStyles | null;
   readonly labelVisibility: LabelVisibility;
   readonly layers: LayerStyles;
-  /**
-   * The palette the globe wears, null for `layers`: the ground of the
-   * globe's view, the unroll into the plane included, takes its colours
-   * from here and the plane from `layers`, handed over with the globe's air
-   * at the end of the unroll. The night (`nightStyleFile`) sets the day's here, so the
-   * planet keeps its daylight and its sun while the map in it is dark. The
-   * caps past the poles follow it. Baked into the prepared tiles, so a
-   * change re-parses them.
-   */
-  readonly globeLayers: LayerStyles | null;
   readonly features: FeatureStyles;
   readonly roadMetrics: RoadMetrics;
   readonly routeShields: RouteShields;
@@ -959,59 +941,51 @@ export function themeTreePalette(theme: ProtomapsBasemapTheme): ImmersiveMapTree
 }
 
 /**
- * What no tile paints, from the same palette: the land where no tile has
- * arrived, the water past the northern rim, the ice past the southern one.
- * The caps are the globe's, so they wear the globe's palette where the theme
- * has one.
+ * What no tile paints at a camera zoom, from the same palette: the land
+ * where no tile has arrived, the water past the northern rim, the ice past
+ * the southern one.
  */
-export function themeBaseColors(theme: ProtomapsBasemapTheme): ImmersiveMapBaseColors {
-  const globe = theme.globeLayers ?? theme.layers;
-  return {
-    map: colorCurveValue(theme.layers.land as unknown as Rgba, 12),
-    northCap: colorCurveValue(globe.water as unknown as Rgba, 2),
-    southCap: colorCurveValue(globe.ice as unknown as Rgba, 2),
-  };
+export function themeBaseColors(theme: ProtomapsBasemapTheme, zoom: number): ImmersiveMapBaseColors {
+  const { land, water, ice } = theme.layers;
+  return { map: colorCurveValue(land, zoom), northCap: colorCurveValue(water, zoom), southCap: colorCurveValue(ice, zoom) };
 }
 
-function isColorTuple(value: unknown): value is readonly number[] {
-  return Array.isArray(value) && (value.length === 3 || value.length === 4) && value.every((x) => typeof x === "number");
+/** The stops of a colour, bare or by zoom, as `[zoom, colour]`, and undefined for a value that is none. */
+function colorStops(value: unknown): [number, readonly number[]][] | undefined {
+  const isColor = (x: unknown): x is readonly number[] => Array.isArray(x) && (x.length === 3 || x.length === 4) && x.every((part) => typeof part === "number");
+  if (isColor(value)) return [[0, value]];
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const stops = Object.entries(value).filter(([key]) => key !== "interpolation");
+  if (stops.length === 0 || !stops.every(([key, color]) => key !== "" && Number.isFinite(Number(key)) && isColor(color))) return undefined;
+  return stops.map(([key, color]) => [Number(key), color as readonly number[]]);
 }
 
-function isColorCurveObject(value: unknown): value is Readonly<Record<string, unknown>> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const entries = Object.entries(value);
-  let hasStop = false;
-  for (const [k, v] of entries) {
-    if (k === "interpolation") continue;
-    if (!Number.isFinite(Number(k)) || !isColorTuple(v)) return false;
-    hasStop = true;
-  }
-  return hasStop;
-}
-
-/**
- * A colour's place in what the tiles are prepared by: its alpha alone. The
- * tiles name a colour by its place in the frame's palette, and keep of it
- * only whether it is opaque and whether the globe veils it, which the
- * alphas decide.
- */
-function preparedColors(value: unknown): unknown {
-  if (isColorTuple(value)) {
-    return value.length === 4 ? [0, 0, 0, value[3]] : [0, 0, 0];
-  }
-  if (Array.isArray(value)) {
-    return value.map(preparedColors);
-  }
-  if (isColorCurveObject(value)) {
-    const allOpaque = Object.entries(value).every(([k, v]) => k === "interpolation" || (isColorTuple(v) && (v.length < 4 || v[3]! >= 1)));
-    return [0, 0, 0, allOpaque ? 1 : 0.5];
-  }
+/** A value with every colour in it, a curve of one included, replaced by what `color` makes of its stops. */
+function replacedColors(value: unknown, color: (stops: [number, readonly number[]][]) => unknown): unknown {
+  const stops = colorStops(value);
+  if (stops !== undefined) return color(stops);
+  if (Array.isArray(value)) return value.map((item) => replacedColors(item, color));
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
-    for (const [key, field] of Object.entries(value)) out[key] = preparedColors(field);
+    for (const [key, field] of Object.entries(value)) out[key] = replacedColors(field, color);
     return out;
   }
   return value;
+}
+
+/**
+ * The colours' place in what the tiles are prepared by: whether each is
+ * opaque at every zoom, and the alphas of its stops where it is not. The
+ * tiles name a colour by its place in the frame's palette and keep nothing
+ * else of it.
+ */
+function preparedColors(value: unknown): unknown {
+  return replacedColors(value, (stops) => {
+    const alphas = stops.map(([, color]) => color[3] ?? 1);
+    if (alphas.every((alpha) => alpha >= 1)) return "opaque";
+    // One alpha at every zoom is that alpha, whatever the stops.
+    return alphas.every((alpha) => alpha === alphas[0]) ? alphas[0] : stops.map(([zoom], index) => ({ zoom, alpha: alphas[index] }));
+  });
 }
 
 /** A theme's prepared part: `colors` is what becomes of the colours the frame's palette carries. */
@@ -1023,13 +997,9 @@ function preparedPart(theme: ProtomapsBasemapTheme, colors: "alphas" | "none"): 
   return {
     ...theme,
     layers: layersPart(theme.layers),
-    // The globe's layers are colours alone: the zooms and the widths the tiles are prepared by are the plane's.
-    globeLayers: theme.globeLayers == null ? null : none ? null : layersPart(theme.globeLayers),
     labels: strippedColors(theme.labels),
-    globeLabels: null,
     routeShields: { ...theme.routeShields, rules: theme.routeShields.rules.map((rule) => ({ network: rule.network, appearance: signPart(rule.appearance) })), fallback: signPart(theme.routeShields.fallback) },
     features: { ...theme.features, buildingFillColor: layerColors(theme.features.buildingFillColor) },
-    roadMetrics: none ? { ...theme.roadMetrics, globeOpacity: 0 } : theme.roadMetrics,
     // Drawn at frame time: no part of what the tiles are prepared by.
     hillshade: null,
     terrainOcclusion: null,
@@ -1037,20 +1007,9 @@ function preparedPart(theme: ProtomapsBasemapTheme, colors: "alphas" | "none"): 
   };
 }
 
-/** A value with every colour in it (three or four numbers, or a zoom curve of them) left out. */
+/** A value with every colour in it left out. */
 function strippedColors(value: unknown): unknown {
-  if (isColorTuple(value) || isColorCurveObject(value)) {
-    return null;
-  }
-  if (Array.isArray(value)) {
-    return value.map(strippedColors);
-  }
-  if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [key, field] of Object.entries(value)) out[key] = strippedColors(field);
-    return out;
-  }
-  return value;
+  return replacedColors(value, () => null);
 }
 
 /**
@@ -1059,12 +1018,12 @@ function strippedColors(value: unknown): unknown {
  * terrain occlusion, the labels' opacity, the trees' palette) and the
  * colours the frame's palette carries. Of those, the labels', the POI
  * plates', the house numbers' and the route signs' are left out wholly, and
- * the layers' (the ground's, the globe's and the buildings') keep their
- * alphas, since the tiles are prepared by whether a colour is opaque and
- * whether the globe veils it.
+ * the layers' (the ground's and the buildings') keep whether they are
+ * opaque at every zoom, what the tiles are prepared by, and the stops'
+ * alphas where they are not.
  *
- * The core's `AnyMapStyle::prepares_tiles_alike` keeps less, those two
- * answers for each colour of the palette: two themes alike here are alike
+ * The core's `AnyMapStyle::prepares_tiles_alike` keeps less, that
+ * answer for each colour of the palette: two themes alike here are alike
  * there, and a change of an alpha re-prepares the tiles here where the core
  * may not need it. `stylesPrepareAlike` (tile/palette/tile-palette.ts)
  * asks the core's palette and is exact: the map applies its settings by it.
@@ -1077,7 +1036,7 @@ export function themesPrepareAlike(a: ProtomapsBasemapTheme, b: ProtomapsBasemap
  * Whether two themes prepare the same tiles whatever their palettes: equal
  * in every value but the ones drawn at frame time and every colour the
  * frame's palette carries, alphas included. What of the palette the tiles
- * are prepared by (which colours are opaque, which the globe veils) is the
+ * are prepared by (which colours are opaque) is the
  * palette's layout, compared apart (`stylesPrepareAlike`).
  */
 export function themesPrepareAlikeButPalette(a: ProtomapsBasemapTheme, b: ProtomapsBasemapTheme): boolean {

@@ -4,17 +4,17 @@
 import { describe, expect, test } from "vitest";
 import { applyTheme, protomapsBasemapMapStyle, type ProtomapsBasemapMapStyle, themesPrepareAlike } from "../../style/theme.ts";
 import { stylesPrepareAlike, tilePaletteOf } from "./tile-palette.ts";
-import { TilePaletteLooks, writePaletteRgb } from "./tile-palette-layout.ts";
+import { takeColors, writePaletteRgb } from "./tile-palette-layout.ts";
 import { daySettings, nightSettings } from "../../testing/day-settings.ts";
 
 /** The style and the theme of the night the engine ships, a style file (`nightStyleFile`). */
 const nightMapStyle = nightSettings.data.mapStyle;
 const nightTheme = nightMapStyle.theme;
 
-const resolved = (mapStyle: ProtomapsBasemapMapStyle, handover = 1, zoom = 12): number[] => {
+const resolved = (mapStyle: ProtomapsBasemapMapStyle, zoom = 12): number[] => {
   const palette = tilePaletteOf(mapStyle);
   try {
-    return [...palette.resolve(handover, zoom)];
+    return [...palette.resolve(zoom)];
   } finally {
     palette.free();
   }
@@ -41,15 +41,22 @@ describe("the frame's palette", () => {
     expect(day.slice(0, 8)).toEqual([0, 0, 0, 0, 1, 0, 0, 1]);
   });
 
-  test("the night's globe wears the day's ground, handed over to the night's with the zoom curve", () => {
-    const night = nightMapStyle;
-    expect(resolved(night, 0, 2)).not.toEqual(resolved(night, 1, 12));
-    expect(resolved(daySettings.data.mapStyle, 0, 12)).not.toEqual(resolved(night, 1, 12));
+  test("a colour follows the stops its theme states, on whatever surface", () => {
+    expect(resolved(nightMapStyle, 3), "the day's over a country view").not.toEqual(resolved(nightMapStyle, 12));
+    const stepped = protomapsBasemapMapStyle(
+      applyTheme(daySettings.data.mapStyle.theme, (draft) => {
+        draft.labels.city.fillColor = { 0: [0, 0, 0], 5: [1, 1, 1], 7: [0.5, 0, 0.5], interpolation: "step" };
+      }),
+    );
+    const day = resolved(daySettings.data.mapStyle, 12);
+    const at = resolved(stepped, 12).findIndex((value, index) => value !== day[index]);
+    const place = Math.floor(at / 4) * 4;
+    expect([4.9, 5, 6.9, 7].map((zoom) => resolved(stepped, zoom).slice(place, place + 3))).toEqual([[0, 0, 0], [1, 1, 1], [1, 1, 1], [0.5, 0, 0.5]]);
   });
 
   test("a value the palette does not read leaves the palette as it is", () => {
-    const shaded = protomapsBasemapMapStyle(applyTheme(nightTheme, (draft) => void (draft.hillshade.intensity = 0.123)));
-    expect(resolved(shaded, 0.4, 3)).toEqual(resolved(nightMapStyle, 0.4, 3));
+    const shaded = protomapsBasemapMapStyle(applyTheme(nightTheme, (draft) => void (draft.hillshade.intensity = { 0: 0.123 })));
+    expect(resolved(shaded, 3)).toEqual(resolved(nightMapStyle, 3));
   });
 
   test("a label's and a sign's colour is a colour of the palette", () => {
@@ -74,7 +81,7 @@ describe("the frame's palette", () => {
 
 describe("stylesPrepareAlike", () => {
   test("the night draws from the day's tiles: it is colours alone", () => {
-    expect(themesPrepareAlike(daySettings.data.mapStyle.theme, nightTheme), "the themes' own answer keeps the alphas").toBe(false);
+    expect(themesPrepareAlike(daySettings.data.mapStyle.theme, nightTheme)).toBe(true);
     expect(stylesPrepareAlike(daySettings.data.mapStyle.theme, nightTheme)).toBe(true);
   });
 
@@ -82,7 +89,7 @@ describe("stylesPrepareAlike", () => {
     const recoloured = applyTheme(daySettings.data.mapStyle.theme, (draft) => {
       draft.labels.town.fillColor = [0.5, 0.1, 0.1];
       draft.labels.poiCategories.food = [0.1, 0.5, 0.1];
-      draft.globeLabels = structuredClone(nightTheme.labels) as typeof draft.globeLabels;
+      draft.labels.city.fillColor = { 3: [0, 0, 0], 9: [1, 0, 0] };
       const sign = draft.routeShields.rules.find((rule) => rule.appearance !== null)?.appearance;
       if (sign) sign.fillColor = [0.1, 0.1, 0.5];
     });
@@ -93,6 +100,8 @@ describe("stylesPrepareAlike", () => {
     // A colour made translucent changes which fills are opaque: the palette's layout.
     const translucent = applyTheme(daySettings.data.mapStyle.theme, (draft) => void (draft.layers.water = [0.6, 0.8, 0.9, 0.5]));
     expect(stylesPrepareAlike(daySettings.data.mapStyle.theme, translucent)).toBe(false);
+    const veiled = applyTheme(daySettings.data.mapStyle.theme, (draft) => void (draft.layers.water = { 3: [0.6, 0.8, 0.9, 0.5], 9: [0.6, 0.8, 0.9, 1] }));
+    expect(stylesPrepareAlike(daySettings.data.mapStyle.theme, veiled), "translucent at one zoom is translucent").toBe(false);
     const banded = applyTheme(daySettings.data.mapStyle.theme, (draft) => {
       const sign = draft.routeShields.rules.find((rule) => rule.appearance !== null && rule.appearance.headerColor === null)?.appearance;
       if (sign) sign.headerColor = [1, 0, 0];
@@ -101,43 +110,11 @@ describe("stylesPrepareAlike", () => {
   });
 });
 
-describe("TilePaletteLooks", () => {
-  test("a frame's colours are the core's, resolved here from its looks", () => {
-    const palette = tilePaletteOf(nightMapStyle);
-    try {
-      const looks = new TilePaletteLooks(palette.looks());
-      for (const [handover, zoom] of [
-        [0, 2],
-        [1, 12],
-      ] as const) {
-        looks.resolve(handover, zoom);
-        const core = palette.resolve(handover, zoom);
-        expect(looks.colors.length).toBe(core.length);
-        // The mix is worked out in doubles here and in floats in the core: equal to a float's last bit.
-        expect(Math.max(...core.map((value, index) => Math.abs(value - looks.colors[index]!)))).toBeLessThan(1e-6);
-      }
-    } finally {
-      palette.free();
-    }
-  });
-
-  test("a frame that changes no colour does no work, and says so", () => {
-    // Two colours: one handed over with the air, one that keeps its globe look up to zoom 6.
-    const looks = new TilePaletteLooks(new Float32Array([1, 0, 0, 1, 0, 0, 1, 0.5, 0, 0, 1, 0, 1, 1, 1, 1, 0.25, 6]));
-    expect(looks.resolve(0, 3)).toBe(true);
-    expect([...looks.colors]).toEqual([0, 0, 1, 0.5, 1, 1, 1, 0.25]);
-    expect(looks.resolve(0, 3), "the same frame again").toBe(false);
-    expect(looks.resolve(0, 5.9), "a zoom that crosses no switch").toBe(false);
-    expect(looks.resolve(0, 6), "the switch zoom: the plane's look at once").toBe(true);
-    expect([...looks.colors.slice(4)]).toEqual([0, 1, 0, 1]);
-    expect(looks.resolve(0.5, 6)).toBe(true);
-    expect([...looks.colors.slice(0, 4)]).toEqual([0.5, 0, 0.5, 0.75]);
-    expect(looks.resolve(1, 14)).toBe(true);
-    expect(looks.resolve(3, 20), "a handover past its end is its end").toBe(false);
-    expect([...looks.colors]).toEqual([1, 0, 0, 1, 0, 1, 0, 1]);
-  });
-
-  test("a palette past the buffer's colours is cut to them", () => {
-    expect(new TilePaletteLooks(new Float32Array(9 * 5), 3).colors.length).toBe(12);
+describe("takeColors", () => {
+  test("a frame that changes no colour says so, and a palette past the buffer's colours is cut to them", () => {
+    const target = new Float32Array(8);
+    expect(takeColors(target, new Float32Array([1, 0, 0, 1, 0, 1, 0, 1, 1, 1, 1, 1]))).toBe(true);
+    expect([...target]).toEqual([1, 0, 0, 1, 0, 1, 0, 1]);
+    expect(takeColors(target, new Float32Array([1, 0, 0, 1, 0, 1, 0, 1]))).toBe(false);
   });
 });

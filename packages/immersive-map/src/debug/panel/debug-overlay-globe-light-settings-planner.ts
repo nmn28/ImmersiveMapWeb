@@ -7,7 +7,7 @@ import type { GlobeLightSettings } from "../../configuration/scene-settings.ts";
 import { zoomCurveValue } from "../../configuration/zoom-curve.ts";
 import type { ImmersiveMapZoomCurve } from "../../configuration/zoom-curve.ts";
 import { formatFixed, swiftRounded } from "./debug-overlay-geometry.ts";
-import { DebugOverlayZoomCurveAxes } from "./debug-overlay-zoom-curve-editing.ts";
+import { curveWithValueAt, DebugOverlayZoomCurveAxes } from "./debug-overlay-zoom-curve-editing.ts";
 
 const strengthAxes = DebugOverlayZoomCurveAxes.of(closedRange(0, 22), closedRange(0, 1));
 
@@ -26,7 +26,7 @@ export const DebugOverlayGlobeLightSettingsPlanner = {
   subsolarLongitudeRange: closedRange(-180, 180),
 
   strengthTitle(strength: ImmersiveMapZoomCurve, cameraZoom: number): string {
-    return DebugOverlayGlobeLightSettingsPlanner.strengthText(zoomCurveValue(strength, cameraZoom, strengthAxes.interpolation));
+    return DebugOverlayGlobeLightSettingsPlanner.strengthText(zoomCurveValue(strength, cameraZoom));
   },
 
   strengthText(strength: number): string {
@@ -69,11 +69,11 @@ export const DebugOverlayGlobeLightSettingsPlanner = {
   },
 
   /** The softness slider, to a hundredth. */
-  withTerminatorSoftness(light: GlobeLightSettings, sliderValue: number): GlobeLightSettings {
-    return { ...light, terminatorSoftness: swiftRounded(sliderValue * 100) / 100 };
+  withTerminatorSoftness(light: GlobeLightSettings, sliderValue: number, zoom: number): GlobeLightSettings {
+    return { ...light, terminatorSoftness: curveWithValueAt(light.terminatorSoftness, zoom, swiftRounded(sliderValue * 100) / 100) };
   },
 
-  withNightColor(light: GlobeLightSettings, nightColor: Rgb): GlobeLightSettings {
-    return { ...light, nightColor };
+  withNightColor(light: GlobeLightSettings, nightColor: Rgb, zoom: number): GlobeLightSettings {
+    return { ...light, nightColor: curveWithValueAt(light.nightColor, zoom, nightColor) };
   },
 } as const;

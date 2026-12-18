@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 import type { Rgb } from "../../configuration/color.ts";
-import { clampTo, swiftRounded } from "./debug-overlay-geometry.ts";
+import { clamp } from "../../math/scalar.ts";
+import { swiftRounded } from "./debug-overlay-geometry.ts";
 
 /**
  * The settings' colours as a colour input shows and hands them back. The
@@ -14,7 +15,7 @@ export const DebugOverlayColor = {
   /** The colour as `#rrggbb`, each channel held to 0...1 first. */
   hex(rgb: Rgb): string {
     const channel = (value: number) =>
-      swiftRounded(clampTo(Number.isFinite(value) ? value : 0, 0, 1) * 255)
+      swiftRounded(clamp(Number.isFinite(value) ? value : 0, 0, 1) * 255)
         .toString(16)
         .padStart(2, "0");
     return `#${channel(rgb[0])}${channel(rgb[1])}${channel(rgb[2])}`;

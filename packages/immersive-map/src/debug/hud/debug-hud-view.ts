@@ -4,7 +4,9 @@
 import type { Rgb } from "../../configuration/color.ts";
 import type { ImmersiveMapSettings } from "../../configuration/immersive-map-settings.ts";
 import type { GroundFogSettings } from "../../configuration/scene-settings.ts";
+import { colorCurveValue, zoomCurveValue } from "../../configuration/zoom-curve.ts";
 import type { ImmersiveMapZoomCurve } from "../../configuration/zoom-curve.ts";
+import type { ImmersiveMapTerrainOcclusion } from "../../style/theme.ts";
 import type { LabelDistanceRule } from "../../labels/base/label-distance-rules.ts";
 import { DebugOverlayHUDContentRequest } from "../../render/debug/debug-overlay-hud-snapshot-store.ts";
 import type { DebugOverlayControlState } from "../../render/debug/debug-overlay-control-state.ts";
@@ -411,7 +413,7 @@ export class DebugHudView {
     );
     const offset = debugHudSlider("", planner.normalOffsetRange, () => "", (value) => publish(planner.withNormalOffset(shadows(), value)));
     const height = debugHudSlider("", planner.casterHeightRange, () => "", (value) => publish(planner.withCasterHeight(shadows(), value)));
-    const softness = debugHudSlider("", planner.softnessRange, () => "", (value) => publish(planner.withSoftness(shadows(), value)));
+    const softness = debugHudSlider("", planner.softnessRange, () => "", (value) => publish(planner.withSoftness(shadows(), value, this.cameraZoom)));
     body.append(offset.element, height.element, softness.element);
     this.refreshers.push(() => {
       const value = shadows();
@@ -421,8 +423,9 @@ export class DebugHudView {
       offset.element.firstElementChild!.textContent = planner.normalOffsetTitle(value.normalOffsetTexels);
       height.set(value.maxCasterHeightMeters);
       height.element.firstElementChild!.textContent = planner.casterHeightTitle(value.maxCasterHeightMeters);
-      softness.set(value.softness);
-      softness.element.firstElementChild!.textContent = planner.softnessTitle(value.softness);
+      const spread = zoomCurveValue(value.softness, this.cameraZoom);
+      softness.set(spread);
+      softness.element.firstElementChild!.textContent = planner.softnessTitle(spread);
     });
 
     // The hillshade with the mountains' shadows, dragged over the style.
@@ -430,7 +433,7 @@ export class DebugHudView {
     const hillshade = this.group("shadows", "Hillshade");
     const style = () => this.settingsOf().data.mapStyle.theme.hillshade;
     const fade = () => controls.hillshadeFade() ?? planner.hillshadeFadeOfStyle(style());
-    const amounts = () => controls.hillshadeAmounts() ?? GroundReliefHillshade.amountsOfStyle(style());
+    const amounts = () => controls.hillshadeAmounts() ?? GroundReliefHillshade.amountsOfStyle(style(), this.cameraZoom);
     const fadeChanged = (field: "startMeters" | "endMeters", curve: ImmersiveMapZoomCurve) => {
       controls.setHillshadeFade(planner.withHillshadeFadeCurve(fade(), field, curve));
       this.context.requestFrame();
@@ -469,7 +472,7 @@ export class DebugHudView {
     const body = this.group("occlusion", planner.groupTitle);
     const occlusion = () => controls.terrainOcclusion() ?? this.settingsOf().data.mapStyle.theme.terrainOcclusion;
     const enabled = debugHudSwitch(planner.enabledTitle, () => publish());
-    const strength = debugHudSlider("", planner.strengthRange, () => "", () => publish());
+    const strength = debugHudSlider("", planner.strengthRange, () => "", (value) => send(planner.withStrength(occlusion(), value, this.cameraZoom)));
     const radius = debugHudSlider("", planner.sliderRange, () => "", () => publish());
     const directions = debugHudSegments(planner.directionsTitle, planner.directionsOptions.map((value, index) => ({ title: String(value), value: index })), () => publish());
     const resolution = debugHudSegments(planner.resolutionTitle, planner.resolutionOptions.map((value, index) => ({ title: String(value), value: index })), () => publish());
@@ -479,25 +482,28 @@ export class DebugHudView {
     });
     body.append(enabled.element, strength.element, radius.element, directions.element, resolution.element, debugView.element);
     const inputs = () => body.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input, select");
+    const send = (next: ImmersiveMapTerrainOcclusion) => {
+      controls.setTerrainOcclusion(next);
+      this.refresh();
+      this.context.requestFrame();
+    };
     const publish = () => {
-      const [enabledInput, strengthInput, radiusInput, directionsInput, resolutionInput] = [...inputs()];
-      controls.setTerrainOcclusion(
+      const [enabledInput, , radiusInput, directionsInput, resolutionInput] = [...inputs()];
+      send(
         planner.occlusion(occlusion(), {
           isEnabled: (enabledInput as HTMLInputElement).checked,
-          strengthSlider: Number(strengthInput!.value),
           radiusSlider: Number(radiusInput!.value),
           directionsSegment: Number(directionsInput!.value),
           resolutionSegment: Number(resolutionInput!.value),
         }),
       );
-      this.refresh();
-      this.context.requestFrame();
     };
     this.refreshers.push(() => {
       const value = occlusion();
       enabled.set(value.isEnabled);
-      strength.set(value.strength);
-      strength.element.firstElementChild!.textContent = planner.strengthTitle(value.strength);
+      const amount = zoomCurveValue(value.strength, this.cameraZoom);
+      strength.set(amount);
+      strength.element.firstElementChild!.textContent = planner.strengthTitle(amount);
       radius.set(planner.sliderValue(value.radiusMeters));
       radius.element.firstElementChild!.textContent = planner.radiusTitle(value.radiusMeters);
       directions.set(planner.directionsIndex(value.directions));
@@ -513,13 +519,13 @@ export class DebugHudView {
     const horizon = this.group("sky", sky.groupTitle);
     const fog = () => this.settingsOf().scene.fog;
     const fogEnabled = debugHudSwitch(sky.enabledTitle, (isOn) => this.context.publish({ fog: sky.withEnabled(fog(), isOn) }));
-    const skyColor = debugHudColor(sky.skyColorTitle, (color) => this.context.publish({ fog: sky.withSkyColor(fog(), color) }));
-    const horizonColor = debugHudColor(sky.horizonColorTitle, (color) => this.context.publish({ fog: sky.withHorizonColor(fog(), color) }));
+    const skyColor = debugHudColor(sky.skyColorTitle, (color) => this.context.publish({ fog: sky.withSkyColor(fog(), color, this.cameraZoom) }));
+    const horizonColor = debugHudColor(sky.horizonColorTitle, (color) => this.context.publish({ fog: sky.withHorizonColor(fog(), color, this.cameraZoom) }));
     horizon.append(fogEnabled.element, skyColor.element, horizonColor.element);
     this.refreshers.push(() => {
       fogEnabled.set(fog().isEnabled);
-      skyColor.set(fog().skyColor);
-      horizonColor.set(fog().horizonColor);
+      skyColor.set(colorCurveValue(fog().skyColor, this.cameraZoom));
+      horizonColor.set(colorCurveValue(fog().horizonColor, this.cameraZoom));
     });
 
     const planner = DebugOverlayAtmosphereSettingsPlanner;
@@ -527,20 +533,22 @@ export class DebugHudView {
     const atmosphere = () => this.settingsOf().scene.atmosphere;
     const publish = (next: ReturnType<typeof atmosphere>) => this.context.publish({ atmosphere: next });
     const enabled = debugHudSwitch("Enabled", (isOn) => publish(planner.withEnabled(atmosphere(), isOn)));
-    const color = debugHudColor("Colour", (value) => publish(planner.withColor(atmosphere(), value)));
-    const intensity = debugHudSlider("", planner.intensityRange, () => "", (value) => publish(planner.withIntensity(atmosphere(), value)));
+    const color = debugHudColor("Colour", (value) => publish(planner.withColor(atmosphere(), value, this.cameraZoom)));
+    const intensity = debugHudSlider("", planner.intensityRange, () => "", (value) => publish(planner.withIntensity(atmosphere(), value, this.cameraZoom)));
     body.append(enabled.element, color.element, intensity.element);
     this.curve(body, planner.thicknessAxes, planner.thicknessText, (zoom) => planner.thicknessTitle(atmosphere().thickness, zoom), () => atmosphere().thickness, (curve) => publish(planner.withThickness(atmosphere(), curve)), () => planner.controlsEnabled(atmosphere()));
-    const influence = debugHudSlider("", planner.sunInfluenceRange, () => "", (value) => publish(planner.withSunInfluence(atmosphere(), value)));
+    const influence = debugHudSlider("", planner.sunInfluenceRange, () => "", (value) => publish(planner.withSunInfluence(atmosphere(), value, this.cameraZoom)));
     body.append(influence.element);
     this.refreshers.push(() => {
       const value = atmosphere();
       enabled.set(value.isEnabled);
-      color.set(value.color);
-      intensity.set(value.intensity);
-      intensity.element.firstElementChild!.textContent = planner.intensityTitle(value.intensity);
-      influence.set(value.sunInfluence);
-      influence.element.firstElementChild!.textContent = planner.sunInfluenceTitle(value.sunInfluence);
+      color.set(colorCurveValue(value.color, this.cameraZoom));
+      const brightness = zoomCurveValue(value.intensity, this.cameraZoom);
+      intensity.set(brightness);
+      intensity.element.firstElementChild!.textContent = planner.intensityTitle(brightness);
+      const share = zoomCurveValue(value.sunInfluence, this.cameraZoom);
+      influence.set(share);
+      influence.element.firstElementChild!.textContent = planner.sunInfluenceTitle(share);
     });
   }
 
@@ -556,8 +564,8 @@ export class DebugHudView {
     const longitude = debugHudSlider("", planner.subsolarLongitudeRange, () => "", (value) => publish(planner.withSubsolarLongitude(light(), value)), 1);
     body.append(enabled.element, latitude.element, longitude.element);
     this.curve(body, planner.strengthAxes, planner.strengthText, (zoom) => planner.strengthTitle(light().strength, zoom), () => light().strength, (curve) => publish(planner.withStrength(light(), curve)), () => planner.controlsEnabled(light()));
-    const softness = debugHudSlider("", planner.softnessRange, () => "", (value) => publish(planner.withTerminatorSoftness(light(), value)));
-    const night = debugHudColor("Night colour", (color) => publish(planner.withNightColor(light(), color)));
+    const softness = debugHudSlider("", planner.softnessRange, () => "", (value) => publish(planner.withTerminatorSoftness(light(), value, this.cameraZoom)));
+    const night = debugHudColor("Night colour", (color) => publish(planner.withNightColor(light(), color, this.cameraZoom)));
     body.append(softness.element, night.element);
     this.refreshers.push(() => {
       const value = light();
@@ -566,9 +574,10 @@ export class DebugHudView {
       latitude.element.firstElementChild!.textContent = planner.subsolarLatitudeTitle(value.subsolarLatitudeDegrees);
       longitude.set(value.subsolarLongitudeDegrees);
       longitude.element.firstElementChild!.textContent = planner.subsolarLongitudeTitle(value.subsolarLongitudeDegrees);
-      softness.set(value.terminatorSoftness);
-      softness.element.firstElementChild!.textContent = planner.softnessTitle(value.terminatorSoftness);
-      night.set(value.nightColor);
+      const dusk = zoomCurveValue(value.terminatorSoftness, this.cameraZoom);
+      softness.set(dusk);
+      softness.element.firstElementChild!.textContent = planner.softnessTitle(dusk);
+      night.set(colorCurveValue(value.nightColor, this.cameraZoom));
     });
   }
 
@@ -603,7 +612,7 @@ export class DebugHudView {
     for (const field of ["densityPerKilometer", "heightMeters", "startDistanceMeters", "startSoftnessMeters", "maximumOpacity"] as const) {
       this.curve(body, planner.axes(field), planner.valueText(field), (zoom) => planner.title(field, fog()[field], zoom), () => fog()[field], (curve) => publish(planner.withCurve(fog(), field, curve)), () => planner.controlsEnabled(fog()));
     }
-    const color = debugHudColor(planner.colorTitle, (value: Rgb) => publish(planner.withColor(fog(), value)));
+    const color = debugHudColor(planner.colorTitle, (value: Rgb) => publish(planner.withColor(fog(), value, this.cameraZoom)));
     const reset = debugHudButton(planner.resetTitle, () => this.context.resetGroundFog());
     const preset = debugHudButton(planner.mountainPresetTitle, () => send(planner.presetApplied(airs())));
     body.append(color.element, reset.element, preset.element);
@@ -619,7 +628,7 @@ export class DebugHudView {
       baseAltitude.set(value.baseAltitudeMeters);
       baseAltitude.element.firstElementChild!.textContent = planner.baseAltitudeTitle(value.baseAltitudeMeters);
       (baseAltitude.element.querySelector("input") as HTMLInputElement).disabled = !planner.baseAltitudeEnabled(value);
-      color.set(planner.displayedColor(value, this.settingsOf().scene.fog.horizonColor));
+      color.set(planner.displayedColor(value, this.settingsOf().scene.fog.horizonColor, this.cameraZoom));
     });
 
     const surroundingsPlanner = DebugOverlayTerrainSurroundingsSettingsPlanner;

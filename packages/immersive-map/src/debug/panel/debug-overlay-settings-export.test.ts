@@ -25,6 +25,7 @@ describe("DebugOverlaySettingsExport", () => {
   test("a curve is written as its literal", () => {
     expect(Export.curve(zoomCurve(1.7))).toBe("1.7");
     expect(Export.curve(zoomCurve({ 8: 0, 12: 3 }))).toBe("{ 8: 0, 12: 3 }");
+    expect(Export.curve(zoomCurve({ 8: 1, 12: 3, interpolation: "geometric" }))).toBe('{ 8: 1, 12: 3, interpolation: "geometric" }');
     expect(Export.curve(zoomCurve({ 12: 5, 16.5: 0.03 }))).toBe("{ 12: 5, 16.5: 0.03 }");
   });
 
@@ -46,11 +47,11 @@ describe("DebugOverlaySettingsExport", () => {
   test("the modifiers recreate the exported groups", () => {
     const tuned = daySettings
       .shadows({ strength: { 14: 0, 15.5: 0.4 }, softness: 2, mapResolution: 2048 })
-      .fogSettings({ skyColor: [0.1, 0.25, 0.5] })
+      .fogSettings({ skyColor: [0.1, 0.25, 0.5], horizonColor: { 4: [1, 0.5, 0], 9: [0.5, 0.5, 1], interpolation: "linear" } })
       .groundFog({ color: [0.8, 0.7, 0.6], heightMeters: { 7: 3000, 16: 200 } })
       .mountainGroundFog(null)
       .sceneLight({ direction: [0.5, -0.25, 0.75] })
-      .atmosphereSettings({ intensity: 1.25, thickness: { 2: 1.5, 6: 1 } })
+      .atmosphereSettings({ intensity: { 2: 1.25, 5: 0.5 }, thickness: { 2: 1.5, 6: 1 } })
       .globeLight({ subsolarLongitudeDegrees: 30, isEnabled: false })
       .terrainSurroundings({ plainBelowMetres: 120, smoothingHalfLife: 0.75 });
     const lines = Export.modifiers(tuned.scene, tuned.tiles.groundRelief.surroundings);
@@ -65,7 +66,7 @@ describe("DebugOverlaySettingsExport", () => {
       ".terrainSurroundings",
     ]);
     const build = new Function("daySettings", `return daySettings${lines.join("")};`) as (
-      base: ImmersiveMapSettings,
+      settings: ImmersiveMapSettings,
     ) => ImmersiveMapSettings;
     const rebuilt = build(daySettings);
     expect(rebuilt.scene.shadows).toEqual(tuned.scene.shadows);
@@ -73,17 +74,14 @@ describe("DebugOverlaySettingsExport", () => {
     expect(rebuilt.scene.groundFog).toEqual(tuned.scene.groundFog);
     expect(rebuilt.scene.mountainGroundFog).toBeNull();
     expect(rebuilt.scene.light).toEqual(tuned.scene.light);
-    expect(rebuilt.scene.atmosphere.isEnabled).toBe(tuned.scene.atmosphere.isEnabled);
-    expect(rebuilt.scene.atmosphere.color).toEqual(tuned.scene.atmosphere.color);
-    expect(rebuilt.scene.atmosphere.thickness).toEqual(tuned.scene.atmosphere.thickness);
-    expect(rebuilt.scene.globeLight.isEnabled).toBe(tuned.scene.globeLight.isEnabled);
-    expect(rebuilt.scene.globeLight.strength).toEqual(tuned.scene.globeLight.strength);
+    expect(rebuilt.scene.atmosphere).toEqual(tuned.scene.atmosphere);
+    expect(rebuilt.scene.globeLight).toEqual(tuned.scene.globeLight);
     expect(rebuilt.tiles.groundRelief.surroundings).toEqual(tuned.tiles.groundRelief.surroundings);
   });
 
   test("the default mountain air is written whole", () => {
     const code = Export.typeScriptCode(daySettings, new Date(0), []);
-    expect(code).toContain('.mountainGroundFog({ isEnabled: true, densityPerKilometer: { 7: 0.02, 12: 0.02, 16: 1.4, 22: 6, interpolation: "geometric" }');
+    expect(code).toContain(".mountainGroundFog({ isEnabled: true, densityPerKilometer: { 7: 0.02, 12: 0.02, 16: 1.4, 22: 6, interpolation: \"geometric\" }");
     expect(code).toContain("color: null");
   });
 

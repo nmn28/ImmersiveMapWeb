@@ -24,6 +24,8 @@
 
 import groundFog from "../../ground-fog/shaders/ground-fog.wgsl?raw";
 import shadowLibrary from "../../shadows/shaders/shadow.wgsl?raw";
+import { colorCurveValue } from "../../configuration/zoom-curve.ts";
+import type { ImmersiveMapTreePalette } from "../../style/theme.ts";
 import { ShadowCascadeAtlas } from "../../shadows/shadow-cascade-atlas.ts";
 import standingFrame from "../shaders/standing-frame.wgsl?raw";
 import extruded from "../shaders/tile-extruded.wgsl?raw";
@@ -294,11 +296,12 @@ export class StandingPipelines {
   }
 }
 
-/** Writes the trees' frame uniform: the light normalized, the palette, the crown by the model. */
+/** Writes the trees' frame uniform: the light normalized, the palette at the camera zoom, the crown by the model. */
 export function writeTreeFrameUniform(
   target: Float32Array,
   light: readonly [number, number, number],
-  palette: { readonly crownColor: readonly number[]; readonly crownShadeColor: readonly number[]; readonly trunkColor: readonly number[] },
+  palette: ImmersiveMapTreePalette,
+  zoom: number,
   crownRadiusMetres: number,
   crownCentreHeightMetres: number,
 ): void {
@@ -306,8 +309,8 @@ export function writeTreeFrameUniform(
   const length = Math.hypot(light[0], light[1], light[2]) || 1;
   target.fill(0);
   target.set([light[0] / length, light[1] / length, light[2] / length, 0], L.lightDirection / 4);
-  target.set([palette.crownColor[0]!, palette.crownColor[1]!, palette.crownColor[2]!, 1], L.crownColor / 4);
-  target.set([palette.crownShadeColor[0]!, palette.crownShadeColor[1]!, palette.crownShadeColor[2]!, 1], L.crownShadeColor / 4);
-  target.set([palette.trunkColor[0]!, palette.trunkColor[1]!, palette.trunkColor[2]!, 1], L.trunkColor / 4);
+  target.set([...colorCurveValue(palette.crownColor, zoom), 1], L.crownColor / 4);
+  target.set([...colorCurveValue(palette.crownShadeColor, zoom), 1], L.crownShadeColor / 4);
+  target.set([...colorCurveValue(palette.trunkColor, zoom), 1], L.trunkColor / 4);
   target.set([crownRadiusMetres, crownCentreHeightMetres, 0, 0], L.crown / 4);
 }

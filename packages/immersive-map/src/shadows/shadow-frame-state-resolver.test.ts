@@ -15,6 +15,7 @@ import { ShadowFrameState } from "./shadow-frame-state.ts";
 import { ShadowFrameStateResolver } from "./shadow-frame-state-resolver.ts";
 import { ShadowCascadeUniform } from "./shadow-uniform.ts";
 import { daySettings } from "../testing/day-settings.ts";
+import { smoothstep } from "../math/scalar.ts";
 
 const R = ShadowFrameStateResolver;
 const equatorCenter: Vec2 = [0.5, 0.5];
@@ -26,7 +27,7 @@ const defaultScene = daySettings.scene;
 const length3 = (v: Vec3) => Math.hypot(v[0], v[1], v[2]);
 const metersOf = (cameraDistances: number, eye: Vec3) => (cameraDistances * length3(eye)) / unitsPerMeter;
 const coverage = (cameraDistances: number, eye: Vec3): ImmersiveMapZoomCurve => zoomCurve(metersOf(cameraDistances, eye));
-const radiusOf = (curve: ImmersiveMapZoomCurve) => zoomCurveValue(curve, zoom, "geometric") * unitsPerMeter;
+const radiusOf = (curve: ImmersiveMapZoomCurve) => zoomCurveValue(curve, zoom) * unitsPerMeter;
 
 function withShadows(change: Partial<{ -readonly [K in keyof ShadowSettings]: ShadowSettings[K] }>, scene: SceneSettings = defaultScene): SceneSettings {
   return { ...scene, shadows: { ...scene.shadows, ...change } };
@@ -98,11 +99,6 @@ function splitMix64(seed: bigint): () => number {
     return Number(z >> 11n) / 2 ** 53;
   };
 }
-
-const smoothstep = (a: number, b: number, x: number) => {
-  const t = Math.min(Math.max((x - a) / (b - a), 0), 1);
-  return t * t * (3 - 2 * t);
-};
 
 describe("gates", () => {
   test("disabled shadows return nothing", () => {
@@ -242,15 +238,15 @@ describe("the window's fit", () => {
   });
 
   test("the softness reaches the shader and is clamped", () => {
-    expect(must(resolve({ scene: withShadows({ softness: 1 }) })).shadowUniform.near.tentSpread).toBe(1);
-    expect(must(resolve({ scene: withShadows({ softness: 1.8 }) })).shadowUniform.near.tentSpread).toBeCloseTo(1.8, 6);
-    expect(must(resolve({ scene: withShadows({ softness: 100 }) })).shadowUniform.near.tentSpread).toBe(R.softnessRange[1]);
-    expect(must(resolve({ scene: withShadows({ softness: -1 }) })).shadowUniform.near.tentSpread).toBe(R.softnessRange[0]);
+    expect(must(resolve({ scene: withShadows({ softness: zoomCurve(1) }) })).shadowUniform.near.tentSpread).toBe(1);
+    expect(must(resolve({ scene: withShadows({ softness: zoomCurve(1.8) }) })).shadowUniform.near.tentSpread).toBeCloseTo(1.8, 6);
+    expect(must(resolve({ scene: withShadows({ softness: zoomCurve(100) }) })).shadowUniform.near.tentSpread).toBe(R.softnessRange[1]);
+    expect(must(resolve({ scene: withShadows({ softness: zoomCurve(-1) }) })).shadowUniform.near.tentSpread).toBe(R.softnessRange[0]);
   });
 
   test("the softness changes nothing but the kernel", () => {
-    const plain = must(resolve({ scene: withShadows({ softness: 1 }) }));
-    const softest = must(resolve({ scene: withShadows({ softness: R.softnessRange[1] }) }));
+    const plain = must(resolve({ scene: withShadows({ softness: zoomCurve(1) }) }));
+    const softest = must(resolve({ scene: withShadows({ softness: zoomCurve(R.softnessRange[1]) }) }));
     expect(plain.shadowUniform.near.texelSizeUV).toEqual(softest.shadowUniform.near.texelSizeUV);
     expect(plain.shadowUniform.near.depthBias).toBe(softest.shadowUniform.near.depthBias);
     expect(plain.shadowUniform.near.uvMinimum).toEqual(softest.shadowUniform.near.uvMinimum);
@@ -436,8 +432,8 @@ describe("the far window", () => {
   test("the coverages follow the zoom", () => {
     const scene = withShadows({
       strength: zoomCurve(0.22),
-      nearCoverageMeters: zoomCurve({ 14: 6000, 18: 500 }),
-      farCoverageMeters: zoomCurve({ 14: 24_000, 18: 600 }),
+      nearCoverageMeters: zoomCurve({ 14: 6000, 18: 500, interpolation: "geometric" }),
+      farCoverageMeters: zoomCurve({ 14: 24_000, 18: 600, interpolation: "geometric" }),
     });
     const overview = must(resolve({ scene, zoom: 14 }));
     const street = must(resolve({ scene, zoom: 18 }));
@@ -466,5 +462,14 @@ describe("the far window", () => {
     const d = defaultScene.light.direction;
     const n = length3(d);
     expect(Math.hypot(light[0] - d[0] / n, light[1] - d[1] / n, light[2] - d[2] / n)).toBeCloseTo(0, 6);
+  });
+
+  test("the tint and the softness follow the zoom", () => {
+    const scene = withShadows({ softness: zoomCurve({ [zoom]: 2, [zoom + 2]: 1 }), tint: { [zoom]: [1, 0, 0], [zoom + 2]: [1, 1, 1] } });
+    const uniform = must(resolve({ scene })).shadowUniform;
+    expect(uniform.near.tentSpread).toBe(2);
+    const later = withShadows({ softness: zoomCurve({ [zoom - 2]: 2, [zoom]: 1 }), tint: { [zoom - 2]: [1, 0, 0], [zoom]: [1, 1, 1] } });
+    expect(must(resolve({ scene: later })).shadowUniform.near.tentSpread).toBe(1);
+    expect(must(resolve({ scene: later })).shadowUniform.tint).not.toEqual(uniform.tint);
   });
 });

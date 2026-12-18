@@ -4,6 +4,7 @@
 import { ImmersiveMapProjection } from "../../geo/immersive-map-projection.ts";
 import type { ClosedRange } from "../../math/closed-range.ts";
 import type { Vec2 } from "../../math/vec.ts";
+import { smooth } from "../../math/scalar.ts";
 
 /**
  * The camera's relief (`camera/relief`). The camera over a terrain: the
@@ -72,8 +73,7 @@ export class CameraTerrainFollow {
     if (!(clearance > 0) || !(rise > 0)) {
       return 0;
     }
-    const t = Math.min(rise / clearance, 1);
-    return clearance * t * t * (3 - 2 * t);
+    return clearance * smooth(rise / clearance);
   }
 
   /** The eye's height in metres over the point it looks at, for a pose on the flat map. */

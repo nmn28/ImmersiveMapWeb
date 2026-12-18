@@ -7,6 +7,7 @@
 import { describe, expect, test } from "vitest";
 import type { ViewMode } from "../camera/view-mode.ts";
 import { ImmersiveMapSettings } from "../configuration/immersive-map-settings.ts";
+import { colorCurveValue } from "../configuration/zoom-curve.ts";
 import type { Vec3 } from "../math/vec.ts";
 import { GroundFogUniform } from "./ground-fog-uniform.ts";
 import groundFogSource from "./shaders/ground-fog.wgsl?raw";
@@ -53,9 +54,9 @@ describe("GroundFogUniform", () => {
 
   test("the values follow the zoom", () => {
     const settings = base.groundFog({
-      densityPerKilometer: { 12: 0.1, 16: 1.6 },
-      heightMeters: { 12: 2000, 16: 125 },
-      startDistanceMeters: { 12: 3200, 16: 200 },
+      densityPerKilometer: { 12: 0.1, 16: 1.6, interpolation: "geometric" },
+      heightMeters: { 12: 2000, 16: 125, interpolation: "geometric" },
+      startDistanceMeters: { 12: 3200, 16: 200, interpolation: "geometric" },
       maximumOpacity: { 12: 0.5, 16: 1 },
     });
     const low = uniform(settings, "flat", 10);
@@ -90,8 +91,8 @@ describe("GroundFogUniform", () => {
     expect(uniform(base).skyColorAndGradient[3]).toBe(0);
     const settings = base.groundFog({ takesSkyColor: true });
     const fog = uniform(settings);
-    const horizon = settings.scene.fog.horizonColor;
-    const sky = settings.scene.fog.skyColor;
+    const horizon = colorCurveValue(settings.scene.fog.horizonColor, 12);
+    const sky = colorCurveValue(settings.scene.fog.skyColor, 12);
     expect(fog.skyColorAndGradient[3]).toBeCloseTo((2.5 * Math.PI) / 180, 12);
     expect(GroundFogUniform.color(fog, -0.1)).toEqual([...horizon]);
     expect(GroundFogUniform.color(fog, 0)).toEqual([...horizon]);
@@ -128,5 +129,14 @@ describe("GroundFogUniform", () => {
     GroundFogUniform.write(target, 0, uniform(base));
     expect(target[11]).toBe(1);
     expect(groundFogSource).toContain("fn applyGroundFog(");
+  });
+
+  test("the colours follow the zoom", () => {
+    const own = base.groundFog({ color: { 12: [0, 0, 0], 16: [1, 0, 0] } });
+    expect(GroundFogUniform.color(uniform(own, "flat", 12), -0.1)).toEqual([0, 0, 0]);
+    expect(GroundFogUniform.color(uniform(own, "flat", 16), -0.1)).toEqual([1, 0, 0]);
+    const horizons = base.groundFog({ color: null }).fogSettings({ horizonColor: { 12: [0, 1, 0], 16: [0, 0, 1] } });
+    expect(GroundFogUniform.color(uniform(horizons, "flat", 12), -0.1)).toEqual([0, 1, 0]);
+    expect(GroundFogUniform.color(uniform(horizons, "flat", 16), -0.1)).toEqual([0, 0, 1]);
   });
 });

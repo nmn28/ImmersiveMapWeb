@@ -41,19 +41,27 @@ describe("the shadows modifier", () => {
 });
 
 describe("the camera control zones", () => {
-  test("the zones are on in the day's file", () => {
-    expect(settings.camera.controlZones).toEqual({ isPitchZoneEnabled: true, isZoomZoneEnabled: true });
+  test("the zones are off in the day's file", () => {
+    expect(settings.camera.controlZones).toEqual({ isPitchZoneEnabled: false, isZoomZoneEnabled: false });
   });
 
-  test("the modifier turns both zones off", () => {
-    expect(settings.cameraControlZones({ pitch: false, zoom: false }).camera.controlZones).toEqual({
-      isPitchZoneEnabled: false,
-      isZoomZoneEnabled: false,
+  test("the modifier turns both zones on", () => {
+    expect(settings.cameraControlZones({ pitch: true, zoom: true }).camera.controlZones).toEqual({
+      isPitchZoneEnabled: true,
+      isZoomZoneEnabled: true,
     });
   });
 
-  test("the modifier can keep a single zone", () => {
-    expect(settings.cameraControlZones({ pitch: false }).camera.controlZones).toEqual({
+  test("the modifier can turn on a single zone", () => {
+    expect(settings.cameraControlZones({ zoom: true }).camera.controlZones).toEqual({
+      isPitchZoneEnabled: false,
+      isZoomZoneEnabled: true,
+    });
+  });
+
+  test("the modifier turns a zone off again", () => {
+    const both = settings.cameraControlZones({ pitch: true, zoom: true });
+    expect(both.cameraControlZones({ pitch: false }).camera.controlZones).toEqual({
       isPitchZoneEnabled: false,
       isZoomZoneEnabled: true,
     });
@@ -83,7 +91,7 @@ describe("the camera control zones", () => {
   /** All of these rewrite the camera settings, so a later one must not silently undo an earlier one. */
   test("the camera modifiers do not overwrite each other", () => {
     const camera = settings
-      .cameraControlZones({ pitch: false })
+      .cameraControlZones({ pitch: false, zoom: true })
       .zoomRange({ minimum: 4, maximum: 17 })
       .pitchRange({ minimum: 0.1, maximum: 1.2 })
       .bearingLimit(Math.PI / 3)

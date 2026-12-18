@@ -68,11 +68,6 @@ export function swiftRounded(value: number): number {
   return value < 0 ? -Math.round(-value) : Math.round(value);
 }
 
-/** `value` to `lower...upper`, as Swift's `min(max(value, lower), upper)`. */
-export function clampTo(value: number, lower: number, upper: number): number {
-  return Math.min(Math.max(value, lower), upper);
-}
-
 /** `String(format: "%.<digits>f", value)`. */
 export function formatFixed(value: number, digits: number): string {
   if (Number.isNaN(value)) return "nan";

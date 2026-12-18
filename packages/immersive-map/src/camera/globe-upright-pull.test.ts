@@ -23,8 +23,8 @@ describe("GlobeUprightPull", () => {
     return GlobeUprightPull.window(zoom, settings, renderSurfaceMode, customConstraints);
   }
 
-  test("the pull is on in the day's file", () => {
-    expect(daySettings.data.camera.globeUprightPull).toEqual(globeUprightPull());
+  test("the pull is off in the day's file", () => {
+    expect(daySettings.data.camera.globeUprightPull).toBeNull();
   });
 
   test("the window is upright at the lower bound and below it", () => {

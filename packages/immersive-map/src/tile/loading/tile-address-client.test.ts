@@ -35,11 +35,20 @@ describe("TileAddressClient", () => {
     expect(asked).toEqual([]);
   });
 
-  test("a relative template is the page's, the headers travel, and a version fills its place in", async () => {
+  test("a relative template is the page's, and the headers travel", async () => {
     const asked = host(200, new Uint8Array([1]));
-    const client = new TileAddressClient({ ...addresses, template: "models/{z}/{x}/{y}.tile?v={version}" }, { Authorization: "Bearer x" });
-    await client.tileBytes(14, 1, 2, undefined, "2026 Z");
-    expect(asked).toEqual([{ url: "https://app.example.com/map/models/14/1/2.tile?v=2026%20Z", headers: { Authorization: "Bearer x" } }]);
+    const client = new TileAddressClient({ ...addresses, template: "models/{z}/{x}/{y}.tile" }, { Authorization: "Bearer x" });
+    await client.tileBytes(14, 1, 2);
+    expect(asked).toEqual([{ url: "https://app.example.com/map/models/14/1/2.tile", headers: { Authorization: "Bearer x" } }]);
+  });
+
+  test("a tile comes with its ETag, and a copy asked with one is answered 304 as the host's", async () => {
+    host(200, new Uint8Array([1]), { ETag: '"t1"' });
+    const client = new TileAddressClient(addresses);
+    expect(await client.conditionalTileBytes({ x: 1, y: 2, z: 3 }, undefined)).toEqual({ kind: "tile", bytes: new Uint8Array([1]), etag: '"t1"' });
+    const asked = host(304);
+    expect(await client.conditionalTileBytes({ x: 1, y: 2, z: 3 }, '"t1"')).toEqual({ kind: "notModified" });
+    expect(asked).toEqual([{ url: "https://tiles.example.com/3/1/2.mvt", headers: { "If-None-Match": '"t1"' } }]);
   });
 
   test("a gzipped tile the host does not call one is inflated", async () => {

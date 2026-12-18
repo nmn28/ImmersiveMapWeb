@@ -5,8 +5,8 @@ import type { Rgb, Vector3 } from "../../configuration/color.ts";
 import type { ImmersiveMapSettings } from "../../configuration/immersive-map-settings.ts";
 import type { GroundFogSettings, SceneSettings } from "../../configuration/scene-settings.ts";
 import type { TerrainSurroundingsSettings } from "../../configuration/tile-settings.ts";
-import { zoomCurveConstantValue, zoomCurveStops } from "../../configuration/zoom-curve.ts";
-import type { ImmersiveMapZoomCurve } from "../../configuration/zoom-curve.ts";
+import { zoomCurveConstantValue, zoomCurveInterpolation, zoomCurveStops } from "../../configuration/zoom-curve.ts";
+import type { ImmersiveMapZoomCurve, RgbCurve, ZoomCurveStops } from "../../configuration/zoom-curve.ts";
 import type { ImmersiveMapLabelOpacity } from "../../style/theme.ts";
 
 function twoDigits(value: number): string {
@@ -20,6 +20,19 @@ function vector(value: Rgb | Vector3): string {
 
 function options(entries: readonly string[]): string {
   return `{ ${entries.join(", ")} }`;
+}
+
+/** The stops of a curve by zoom, with how it runs between them, as the literal that writes them. */
+function stopsLiteral<Value>(curve: ZoomCurveStops<Value>, text: (value: Value) => string): string {
+  const entries = zoomCurveStops(curve).map((stop) => `${DebugOverlaySettingsExport.number(stop.zoom)}: ${text(stop.value)}`);
+  const interpolation = zoomCurveInterpolation(curve);
+  if (interpolation !== "smooth") entries.push(`interpolation: ${JSON.stringify(interpolation)}`);
+  return options(entries);
+}
+
+/** A colour by the zoom as the literal that writes it: the bare colour, or its stops. */
+function colorCurve(curve: RgbCurve): string {
+  return Array.isArray(curve) ? vector(curve as unknown as Rgb) : stopsLiteral(curve as ZoomCurveStops<Rgb>, vector);
 }
 
 /**
@@ -107,7 +120,7 @@ export const DebugOverlaySettingsExport = {
     const globeLight = scene.globeLight;
     const groundFog = (fogSettings: GroundFogSettings) => options(DebugOverlaySettingsExport.groundFogArguments(fogSettings));
     return [
-      `.fogSettings(${options([`isEnabled: ${fog.isEnabled}`, `skyColor: ${vector(fog.skyColor)}`, `horizonColor: ${vector(fog.horizonColor)}`])})`,
+      `.fogSettings(${options([`isEnabled: ${fog.isEnabled}`, `skyColor: ${colorCurve(fog.skyColor)}`, `horizonColor: ${colorCurve(fog.horizonColor)}`])})`,
       `.groundFog(${groundFog(scene.groundFog)})`,
       `.mountainGroundFog(${scene.mountainGroundFog === null ? "null" : groundFog(scene.mountainGroundFog)})`,
       `.sceneLight(${options([`direction: ${vector(scene.light.direction)}`])})`,
@@ -119,23 +132,23 @@ export const DebugOverlaySettingsExport = {
         `farCoverageMeters: ${curve(shadows.farCoverageMeters)}`,
         `maxCasterHeightMeters: ${number(shadows.maxCasterHeightMeters)}`,
         `normalOffsetTexels: ${number(shadows.normalOffsetTexels)}`,
-        `softness: ${typeof shadows.softness === "number" ? number(shadows.softness) : curve(shadows.softness)}`,
-        `tint: ${vector(shadows.tint)}`,
+        `softness: ${curve(shadows.softness)}`,
+        `tint: ${colorCurve(shadows.tint)}`,
       ])})`,
       `.atmosphereSettings(${options([
         `isEnabled: ${atmosphere.isEnabled}`,
-        `color: ${vector(atmosphere.color)}`,
-        `intensity: ${typeof atmosphere.intensity === "number" ? number(atmosphere.intensity) : curve(atmosphere.intensity)}`,
+        `color: ${colorCurve(atmosphere.color)}`,
+        `intensity: ${curve(atmosphere.intensity)}`,
         `thickness: ${curve(atmosphere.thickness)}`,
-        `sunInfluence: ${typeof atmosphere.sunInfluence === "number" ? number(atmosphere.sunInfluence) : curve(atmosphere.sunInfluence)}`,
+        `sunInfluence: ${curve(atmosphere.sunInfluence)}`,
       ])})`,
       `.globeLight(${options([
         `isEnabled: ${globeLight.isEnabled}`,
         `subsolarLatitudeDegrees: ${number(globeLight.subsolarLatitudeDegrees)}`,
         `subsolarLongitudeDegrees: ${number(globeLight.subsolarLongitudeDegrees)}`,
         `strength: ${curve(globeLight.strength)}`,
-        `terminatorSoftness: ${typeof globeLight.terminatorSoftness === "number" ? number(globeLight.terminatorSoftness) : curve(globeLight.terminatorSoftness)}`,
-        `nightColor: ${vector(globeLight.nightColor)}`,
+        `terminatorSoftness: ${curve(globeLight.terminatorSoftness)}`,
+        `nightColor: ${colorCurve(globeLight.nightColor)}`,
       ])})`,
       `.terrainSurroundings(${options([
         `sampleRadiusMetres: ${number(surroundings.sampleRadiusMetres)}`,
@@ -160,7 +173,7 @@ export const DebugOverlaySettingsExport = {
       `heightMeters: ${curve(fog.heightMeters)}`,
       `startDistanceMeters: ${curve(fog.startDistanceMeters)}`,
       `startSoftnessMeters: ${curve(fog.startSoftnessMeters)}`,
-      `color: ${fog.color === null ? "null" : vector(fog.color)}`,
+      `color: ${fog.color === null ? "null" : colorCurve(fog.color)}`,
       `maximumOpacity: ${curve(fog.maximumOpacity)}`,
       `veilsBuildings: ${fog.veilsBuildings}`,
       `takesSkyColor: ${fog.takesSkyColor}`,
@@ -169,15 +182,12 @@ export const DebugOverlaySettingsExport = {
     ];
   },
 
-  /** A curve as the literal that writes it: one value, or its stops by zoom. */
+  /** A curve as the literal that writes it: one value, or its stops by zoom, with how it runs between them. */
   curve(curveValue: ImmersiveMapZoomCurve): string {
     const number = DebugOverlaySettingsExport.number;
-    const interp = (curveValue as { readonly interpolation?: string }).interpolation;
     const constant = zoomCurveConstantValue(curveValue);
-    if (constant !== null && (interp === undefined || interp === "smooth")) return number(constant);
-    const stops = zoomCurveStops(curveValue).map((stop) => `${number(stop.zoom)}: ${number(stop.value)}`);
-    if (interp !== undefined && interp !== "smooth") stops.push(`interpolation: ${JSON.stringify(interp)}`);
-    return `{ ${stops.join(", ")} }`;
+    if (constant !== null) return number(constant);
+    return stopsLiteral(curveValue, number);
   },
 
   /** A value with as many decimals as it has, up to four: a hand-tuned 0.3 reads 0.3, not 0.30000000000000004. */

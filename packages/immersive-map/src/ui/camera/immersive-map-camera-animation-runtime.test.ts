@@ -8,7 +8,7 @@ import { RenderLoopDriver } from "../render-loop-pacing.ts";
 import { ImmersiveMapCameraController } from "./immersive-map-camera-controller.ts";
 import { createImmersiveMapCameraRuntimes } from "./immersive-map-camera-runtimes.ts";
 import { ImmersiveMapCameraTourController, ImmersiveMapCameraTourShot } from "./immersive-map-camera-tour-controller.ts";
-import { daySettings } from "../../testing/day-settings.ts";
+import { daySettings, globeUprightPull } from "../../testing/day-settings.ts";
 
 function makeMap(cameraPosition: ImmersiveMapCameraPosition, settings: ImmersiveMapSettings = daySettings) {
   let time = 0;
@@ -90,7 +90,8 @@ describe("ImmersiveMapCameraAnimationRuntime", () => {
   });
 
   test("the upright pull straightens a turned and tilted globe", () => {
-    const map = makeMap(ImmersiveMapCameraPosition.make(20, 10, 1, 1.2, 0.6));
+    const settings = daySettings.cameraSettings({ ...daySettings.camera, globeUprightPull: globeUprightPull() });
+    const map = makeMap(ImmersiveMapCameraPosition.make(20, 10, 1, 1.2, 0.6), settings);
     map.run(3);
     const state = map.cameraRuntime.currentCameraState()!;
     expect(state.bearing).toBeCloseTo(0, 6);

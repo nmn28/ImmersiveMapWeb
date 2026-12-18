@@ -18,15 +18,13 @@
  * because most of the map has no models.
  *
  * The hosted archive's tiles are at addresses of their own, which a CDN keeps
- * close to whoever asks (`ModelTileWorkerConfig.tileAddresses`): there the
- * directory says which tiles there are, and a tile it lists is read from its
- * address, in the version the directory is of. A tile the directory lists and
- * the address lacks is a newer archive published since, so the directory is
- * read again, once.
+ * close to whoever asks (`ModelTileWorkerConfig.tileAddresses`), and there
+ * the archive is not read at all: each tile is asked of its address and kept
+ * with its own ETag (`addressedTileBytes`).
  *
  * The disk cache (IndexedDB) is a database of its own, under
- * the archive's URL, with its own quota. An entry remembers the archive's
- * ETag: an archive published under one fixed name and overwritten is read
+ * the archive's URL, with its own quota. An entry of an archive read for its
+ * tiles remembers the archive's ETag: an archive published under one fixed name and overwritten is read
  * again, the tiles kept under the old upload missing (and pushed out by the
  * quota), so the map shows the new models with no cache to clear. With no
  * network the ETag cannot be asked for, and the tiles on disk still serve.
@@ -38,8 +36,8 @@ import init, { Archive, decodeModelTile, LocateKind } from "../../wasm/model_was
 import { ArchiveFailure, type ArchiveModule, PMTilesArchiveClient } from "../../tile/loading/archive-client.ts";
 import { TileAddressClient } from "../../tile/loading/tile-address-client.ts";
 import { clearPreparedTileDatabase, openPreparedTileDatabase, PreparedTileDiskCache } from "../../tile/loading/prepared-tile-cache.ts";
-import type { Tile } from "../../tile/tile.ts";
-import { addressedTileBytes } from "./addressed-model-tiles.ts";
+import { type Tile, tileKey } from "../../tile/tile.ts";
+import { type AddressedTile, addressedTileBytes } from "./addressed-model-tiles.ts";
 import { type FromModelTileWorker, type ModelTileMeta, modelTileDatabaseName, type ModelTileWorkerConfig, type ToModelTileWorker } from "./model-tile-worker-protocol.ts";
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -48,6 +46,8 @@ interface State {
   archive: PMTilesArchiveClient;
   addresses: TileAddressClient | undefined;
   cache: PreparedTileDiskCache<null> | undefined;
+  /** The tiles by address the host has answered for in this session: their copies on disk are the host's. */
+  confirmed: Set<string>;
   textureMode: 0 | 1;
 }
 
@@ -75,7 +75,7 @@ async function initialize(config: ModelTileWorkerConfig): Promise<State> {
   }
   post({ type: "ready" });
   const addresses = config.tileAddresses === undefined ? undefined : new TileAddressClient(config.tileAddresses, config.requestHeaders);
-  return { archive, addresses, cache, textureMode: config.textureMode === "astc" ? 0 : 1 };
+  return { archive, addresses, cache, confirmed: new Set(), textureMode: config.textureMode === "astc" ? 0 : 1 };
 }
 
 /** The archive's ETag, `undefined` without an answer (no network, or a host that sends none). */
@@ -93,26 +93,25 @@ async function archiveETag(s: State): Promise<string | undefined> {
  * for a zoom the archive's header leaves out: a level of detail it was
  * baked without (`ModelTileDetail`).
  */
-async function tileBytes(s: State, tile: Tile): Promise<{ bytes: Uint8Array; fromDisk: boolean } | "zoomMissing" | undefined> {
+async function tileBytes(s: State, tile: Tile): Promise<AddressedTile> {
+  if (s.addresses !== undefined) return addressedTileBytes(s.addresses, s.cache, s.confirmed, tile);
   const etag = s.cache === undefined ? undefined : await archiveETag(s);
   const cached = await s.cache?.get(tile, etag).catch(() => undefined);
   if (cached !== undefined && cached.arena.byteLength > 0) return { bytes: new Uint8Array(cached.arena), fromDisk: true };
-  const outcome = s.addresses === undefined ? await s.archive.tileBytes(tile.z, tile.x, tile.y) : await addressedTileBytes(s.archive, s.addresses, tile);
+  const outcome = await s.archive.tileBytes(tile.z, tile.x, tile.y);
   if (outcome.kind === "outsideZoomRange") return "zoomMissing";
   if (outcome.kind !== "tile" || outcome.bytes.byteLength === 0) return undefined;
   if (s.cache !== undefined) {
     // The save keeps its own copy: the bytes are decoded here and their blocks transferred.
     const copy = outcome.bytes.slice().buffer;
-    // A tile by address is kept as the version it was asked in: the archive may have been published again meanwhile.
-    const sourceETag = s.addresses === undefined ? etag : outcome.etag;
-    void s.cache.put(tile, { arena: copy, meta: null, sourceETag }).catch(() => undefined);
+    void s.cache.put(tile, { arena: copy, meta: null, sourceETag: etag }).catch(() => undefined);
   }
   return { bytes: outcome.bytes, fromDisk: false };
 }
 
 async function load(id: number, tile: Tile): Promise<void> {
   const s = await state!;
-  let found: { bytes: Uint8Array; fromDisk: boolean } | "zoomMissing" | undefined;
+  let found: AddressedTile;
   try {
     found = await tileBytes(s, tile);
   } catch (error) {
@@ -135,6 +134,7 @@ async function load(id: number, tile: Tile): Promise<void> {
   } catch (error) {
     // The bytes may be a cached file gone bad: without it the next request reads the archive again.
     if (found.fromDisk) await s.cache?.remove(tile).catch(() => undefined);
+    s.confirmed.delete(tileKey(tile));
     post({ type: "failed", id, kind: "unreadable", reason: error instanceof Error ? error.message : String(error) });
     return;
   }
