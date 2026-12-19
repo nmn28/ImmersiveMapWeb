@@ -212,8 +212,8 @@ describe("Endure Style Presets (endureStyleBytes)", () => {
         expect(theme.layers.land[0]).toBeCloseTo(0xe2 / 255, 4);
         expect(theme.layers.water[2]).toBeCloseTo(0xea / 255, 4);
       } else if (preset === "dark") {
-        expect(theme.layers.land[0]).toBeCloseTo(0x1f / 255, 4);
-        expect(theme.layers.water[2]).toBeCloseTo(0x3f / 255, 4);
+        expect(theme.layers.land[0]).toBeCloseTo(0x1a / 255, 4);
+        expect(theme.layers.water[2]).toBeCloseTo(0x47 / 255, 4);
       } else if (preset === "ancient-light") {
         expect(theme.layers.land[0]).toBeCloseTo(0xef / 255, 4);
         expect(theme.layers.roads.motorway[3]).toBe(0);

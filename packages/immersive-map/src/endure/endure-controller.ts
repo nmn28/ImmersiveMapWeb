@@ -111,7 +111,18 @@ export interface StoredBuildingTile {
 /** Internal stored water tile record with revision counter. */
 export interface StoredWaterTile {
   readonly input: EndureGroundWaterTileInput;
+  readonly hasAnimatedWater: boolean;
   readonly revision: number;
+}
+
+function waterVerticesHaveAnimatedWater(vertices: Float32Array): boolean {
+  for (let i = 9; i < vertices.length; i += 10) {
+    const matId = Math.floor(Math.max(vertices[i]!, 0) + 0.5);
+    if (matId === 16 || matId === 17 || matId === 39 || matId === 40 || matId === 41) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Internal stored instanced asset record with revision counter. */
@@ -324,7 +335,10 @@ export class ImmersiveMapEndureController {
     const hasClouds = (w.cloudCover ?? this.env.cloudCover) > 0.01;
     const hasLightning = (w.lightningFlash ?? this.env.lightningFlash) > 0.001 || (w.lightningBolts?.length ?? 0) > 0;
     if (hasPrecip || hasClouds || hasLightning) return true;
-    if (this.waterTilesMap.size > 0 || this.dynamicWaterMap.size > 0) return true;
+    if (this.dynamicWaterMap.size > 0) return true;
+    for (const tile of this.waterTilesMap.values()) {
+      if (tile.hasAnimatedWater) return true;
+    }
     for (const batch of this.instancedBatchesMap.values()) {
       if (batch.hasWindEnabled) return true;
     }
@@ -460,7 +474,11 @@ export class ImmersiveMapEndureController {
 
   /** Inserts or replaces a static procedural ground water tile (lakes, rivers, pools, oceans). */
   upsertGroundWaterTile(tile: EndureGroundWaterTileInput): void {
-    this.waterTilesMap.set(tile.key, { input: tile, revision: ++this.revisionCounter });
+    this.waterTilesMap.set(tile.key, {
+      input: tile,
+      hasAnimatedWater: waterVerticesHaveAnimatedWater(tile.vertices),
+      revision: ++this.revisionCounter,
+    });
     this.syncContinuousState();
     this.host?.requestFrame();
   }

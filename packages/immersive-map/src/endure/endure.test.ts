@@ -381,7 +381,7 @@ describe("Endure 3D night shaders, sRGB prop upload, and relief datum grounding"
     expect(kitTilesWgsl).toContain("vec3f(0.15, 0.17, 0.22)");
     expect(kitTilesWgsl).toContain("mix(vec3f(1.0, 0.77, 0.42), vec3f(0.81, 0.89, 1.0)");
     expect(buildingsWgsl).toContain("smoothstep(22.0, 26.0, h)");
-    expect(buildingsWgsl).toContain("vec3f(0.15, 0.17, 0.22)");
+    expect(buildingsWgsl).toContain("srgb_to_linear(vec3f(0.08, 0.10, 0.15))");
   });
 
   test("Bug 2: syncInstancedAssets uploads rgba8unorm-srgb and endure-kits.wgsl has moonlit nightFill + linear_to_srgb", () => {
