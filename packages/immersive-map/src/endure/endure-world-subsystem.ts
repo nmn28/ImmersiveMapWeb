@@ -55,9 +55,12 @@ import {
   buildDrapedRouteMesh,
   buildLightningBoltVertices,
   buildOverlayVolumesMesh,
+  computeInstancedBatchBounds,
   computeVertexAabb,
   flatWorldToGeo,
   geoToFlatWorld,
+  propDensityShare,
+  propThinnedCount,
   rayIntersectAabb,
   rayIntersectSphere,
   rayIntersectTriangle,
@@ -67,6 +70,7 @@ import {
   screenPointToWorldRay,
   writeEndureInstanceRecord,
   writeTileModelUniform,
+  type InstancedBatchBounds,
   type LocalAabb,
 } from "./endure-math.ts";
 import {
@@ -236,6 +240,8 @@ interface GpuInstancedBatch {
   readonly batchKey: string;
   assetId: string;
   revision: number;
+  boundsAssetRevision: number;
+  bounds: InstancedBatchBounds;
   buffer: GPUBuffer;
   capacity: number;
   group: GPUBindGroup;
@@ -1987,26 +1993,84 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       }
 
       let gpuBatch = this.instancedBatches.get(batchKey);
+      let boundsDirty = false;
       if (gpuBatch === undefined) {
         gpuBatch = this.createInstancedBatch(batchKey, stored.assetId, Math.max(16, stored.instances.length));
         this.instancedBatches.set(batchKey, gpuBatch);
         batchTopologyChanged = true;
+        boundsDirty = true;
       } else if (gpuBatch.revision !== stored.revision || gpuBatch.assetId !== stored.assetId) {
         gpuBatch.assetId = stored.assetId;
         gpuBatch.revision = stored.revision;
         batchTopologyChanged = true;
+        boundsDirty = true;
+      }
+      if (boundsDirty || gpuBatch.boundsAssetRevision !== asset.revision) {
+        gpuBatch.bounds = computeInstancedBatchBounds(stored.instances, asset.boundingRadiusMeters, asset.maxDrawDistanceMeters);
+        gpuBatch.boundsAssetRevision = asset.revision;
+        gpuBatch.revision = stored.revision;
       }
 
-      const maxCount = stored.instances.length;
-      if (maxCount * INSTANCE_FLOATS > this.instanceStaging.length) {
-        this.instanceStaging = new Float32Array(nextPow2(maxCount) * INSTANCE_FLOATS);
-        this.casterStaging = new Float32Array(nextPow2(maxCount) * INSTANCE_FLOATS);
+      // 1. Zoom prefix-thinning by maxDrawDistanceMeters tier (priority-ordered blue-noise prefix slice).
+      const share = propDensityShare(gpuBatch.bounds.maxDrawDistanceMeters, frame.planningZoom);
+      const prefixCount = propThinnedCount(stored.instances.length, share);
+      if (prefixCount === 0) {
+        if (gpuBatch.casterCount !== 0) batchTopologyChanged = true;
+        gpuBatch.visibleCount = 0;
+        gpuBatch.casterCount = 0;
+        continue;
+      }
+
+      // 2. Fast per-tile bounding-sphere distance + frustum early-out (skips distant/off-screen tiles in O(1)).
+      if (Number.isFinite(gpuBatch.bounds.boundingRadiusMeters)) {
+        const { x: cx, y: cy, unitsPerMeter: cu } = geoToFlatWorld(
+          gpuBatch.bounds.centerLng,
+          gpuBatch.bounds.centerLat,
+          flatRenderState.pan,
+          flatRenderState.renderMapSize,
+        );
+        const horizDistMeters = Math.hypot(cx - cameraEye[0], cy - cameraEye[1]) * camMetersPerUnit;
+        if (horizDistMeters - gpuBatch.bounds.boundingRadiusMeters > gpuBatch.bounds.maxDrawDistanceMeters) {
+          if (gpuBatch.casterCount !== 0) batchTopologyChanged = true;
+          gpuBatch.visibleCount = 0;
+          gpuBatch.casterCount = 0;
+          continue;
+        }
+        let cz: number;
+        if (gpuBatch.bounds.hasRelativeToGround && frame.relief?.isActive === true) {
+          const groundM = sampleEndureGroundMetresAtGeo(
+            gpuBatch.bounds.centerLng,
+            gpuBatch.bounds.centerLat,
+            frame.groundPlacements,
+            frame.relief,
+            frame.tileZoomLevel,
+          );
+          cz = (groundM !== undefined ? reliefLiftWorldZ(frame.relief, groundM) : 0) + gpuBatch.bounds.centerElevM * cu;
+        } else {
+          cz = this.reliefZFromMetres(frame, gpuBatch.bounds.centerElevM, cu);
+        }
+        const reliefPadM = frame.relief?.isActive === true && gpuBatch.bounds.hasRelativeToGround ? 250 : 0;
+        const sphereRadiusWorld = (gpuBatch.bounds.boundingRadiusMeters + gpuBatch.bounds.halfElevSpanM + reliefPadM) * cu;
+        const sphereCenter: Vec3 = [cx, cy, cz];
+        const inViewFrustum = this.frustum.isSphereVisible(sphereCenter, sphereRadiusWorld);
+        const inShadowFrustum = hasShadows && this.shadowFrustum.isSphereVisible(sphereCenter, sphereRadiusWorld);
+        if (!inViewFrustum && !inShadowFrustum) {
+          if (gpuBatch.casterCount !== 0) batchTopologyChanged = true;
+          gpuBatch.visibleCount = 0;
+          gpuBatch.casterCount = 0;
+          continue;
+        }
+      }
+
+      if (prefixCount * INSTANCE_FLOATS > this.instanceStaging.length) {
+        this.instanceStaging = new Float32Array(nextPow2(prefixCount) * INSTANCE_FLOATS);
+        this.casterStaging = new Float32Array(nextPow2(prefixCount) * INSTANCE_FLOATS);
       }
 
       let visibleCount = 0;
       let casterCount = 0;
 
-      for (let i = 0; i < maxCount; i++) {
+      for (let i = 0; i < prefixCount; i++) {
         const inst = stored.instances[i]!;
         if (isInstanceSuppressedByFootprints(inst, modelFootprints)) continue;
         const { x, y, unitsPerMeter } = geoToFlatWorld(inst.lng, inst.lat, flatRenderState.pan, flatRenderState.renderMapSize);
@@ -2784,6 +2848,16 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       batchKey,
       assetId,
       revision: -1,
+      boundsAssetRevision: -1,
+      bounds: {
+        centerLng: 0,
+        centerLat: 0,
+        centerElevM: 0,
+        boundingRadiusMeters: 0,
+        halfElevSpanM: 0,
+        maxDrawDistanceMeters: 0,
+        hasRelativeToGround: false,
+      },
       buffer,
       capacity: cap,
       group: this.makeKitInstanceGroup(buffer),

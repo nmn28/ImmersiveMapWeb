@@ -56,7 +56,14 @@ export {
   writeEndureEnvironmentUniform,
 } from "./endure-uniform.ts";
 export type { ResolvedEndureEnvironment } from "./endure-uniform.ts";
-export { ENDURE_DEFAULT_CULL_DISTANCE_METERS, reliefLiftWorldZ } from "./endure-math.ts";
+export {
+  computeInstancedBatchBounds,
+  ENDURE_DEFAULT_CULL_DISTANCE_METERS,
+  propDensityShare,
+  propThinnedCount,
+  reliefLiftWorldZ,
+} from "./endure-math.ts";
+export type { InstancedBatchBounds } from "./endure-math.ts";
 export {
   ENDURE_RELIEF_UNIFORM_BYTES,
   EndureBuildingReliefLifts,

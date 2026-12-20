@@ -194,6 +194,127 @@ export function resolveInstanceMaxDistance(inst: EndureInstanceInput, assetDefau
   return ENDURE_DEFAULT_CULL_DISTANCE_METERS.prop;
 }
 
+/**
+ * Computes the zoom prefix-thinning density share in `[0, 1]` for an instanced prop
+ * batch from its `maxDrawDistanceMeters` tier (matching `instance_ranges` semantics):
+ * - Small ground scatter (`<= 160 m`): `z15.2..16.8` linearly ramps `0.30 -> 1.0` (`0` below `15.2`)
+ * - Medium props (`160..=320 m`): `z14.5..16.2` linearly ramps `0.35 -> 1.0` (`0` below `14.5`)
+ * - Trees / large props (`320..=700 m`): `z13.5..15.5` linearly ramps `0.40 -> 1.0` (`0` below `13.5`)
+ * - Landmarks (`> 700 m`): `1.0` at all zooms (never thinned).
+ */
+export function propDensityShare(maxDrawDistanceMeters: number, zoom: number): number {
+  if (maxDrawDistanceMeters > 700) return 1;
+  let minZoom: number;
+  let fullZoom: number;
+  let minShare: number;
+  if (maxDrawDistanceMeters <= 160) {
+    minZoom = 15.2;
+    fullZoom = 16.8;
+    minShare = 0.30;
+  } else if (maxDrawDistanceMeters <= 320) {
+    minZoom = 14.5;
+    fullZoom = 16.2;
+    minShare = 0.35;
+  } else {
+    minZoom = 13.5;
+    fullZoom = 15.5;
+    minShare = 0.40;
+  }
+  if (zoom < minZoom) return 0;
+  const t = Math.max(0, Math.min(1, (zoom - minZoom) / (fullZoom - minZoom)));
+  return minShare + (1 - minShare) * t;
+}
+
+/** Prefix-slices a priority-ordered instanced batch (`ceil(count * share)` clamped to `[1, count]`). */
+export function propThinnedCount(instanceCount: number, share: number): number {
+  if (instanceCount <= 0 || share <= 0) return 0;
+  if (share >= 1) return instanceCount;
+  return Math.max(1, Math.min(instanceCount, Math.ceil(instanceCount * share)));
+}
+
+/** Precomputed geographic bounding sphere & LOD metadata for an instanced batch. */
+export interface InstancedBatchBounds {
+  readonly centerLng: number;
+  readonly centerLat: number;
+  readonly centerElevM: number;
+  readonly boundingRadiusMeters: number;
+  readonly halfElevSpanM: number;
+  readonly maxDrawDistanceMeters: number;
+  readonly hasRelativeToGround: boolean;
+}
+
+/** Computes a conservative per-tile bounding sphere & effective draw distance for an instanced batch. */
+export function computeInstancedBatchBounds(
+  instances: readonly EndureInstanceInput[],
+  assetBoundingRadiusMeters: number,
+  assetDefaultMaxDist?: number,
+): InstancedBatchBounds {
+  let minLng = Number.POSITIVE_INFINITY;
+  let maxLng = Number.NEGATIVE_INFINITY;
+  let minLat = Number.POSITIVE_INFINITY;
+  let maxLat = Number.NEGATIVE_INFINITY;
+  let minElev = Number.POSITIVE_INFINITY;
+  let maxElev = Number.NEGATIVE_INFINITY;
+  let maxScale = 1;
+  let maxDrawDistanceMeters = 0;
+  let hasRelativeToGround = false;
+
+  for (let i = 0; i < instances.length; i++) {
+    const inst = instances[i]!;
+    if (inst.lng < minLng) minLng = inst.lng;
+    if (inst.lng > maxLng) maxLng = inst.lng;
+    if (inst.lat < minLat) minLat = inst.lat;
+    if (inst.lat > maxLat) maxLat = inst.lat;
+    const alt = inst.altitudeMeters ?? 0;
+    if (alt < minElev) minElev = alt;
+    if (alt > maxElev) maxElev = alt;
+    let s = 1;
+    if (typeof inst.scale === "number") s = Math.abs(inst.scale);
+    else if (inst.scale !== undefined) s = Math.max(Math.abs(inst.scale[0]), Math.abs(inst.scale[1]), Math.abs(inst.scale[2]));
+    if (s > maxScale) maxScale = s;
+    const d = resolveInstanceMaxDistance(inst, assetDefaultMaxDist);
+    if (d > maxDrawDistanceMeters) maxDrawDistanceMeters = d;
+    if (inst.relativeToGround === true || inst.altitudeMeters === undefined) {
+      hasRelativeToGround = true;
+    }
+  }
+
+  if (!Number.isFinite(minLng)) {
+    return {
+      centerLng: 0,
+      centerLat: 0,
+      centerElevM: 0,
+      boundingRadiusMeters: 0,
+      halfElevSpanM: 0,
+      maxDrawDistanceMeters: ENDURE_DEFAULT_CULL_DISTANCE_METERS.prop,
+      hasRelativeToGround: false,
+    };
+  }
+  const centerLng = 0.5 * (minLng + maxLng);
+  const centerLat = 0.5 * (minLat + maxLat);
+  const centerElevM = 0.5 * (minElev + maxElev);
+  const padM = Math.max(25, assetBoundingRadiusMeters * maxScale);
+  const halfElevSpanM = 0.5 * (maxElev - minElev) + padM;
+  const boundingRadiusMeters =
+    maxLng - minLng > 180
+      ? Number.POSITIVE_INFINITY
+      : Math.hypot(
+          0.5 * (maxLng - minLng) * 111_320 * Math.max(0.05, Math.abs(Math.cos(centerLat * DEG2RAD))),
+          0.5 * (maxLat - minLat) * 111_320,
+        ) *
+          1.02 +
+        padM;
+  return {
+    centerLng,
+    centerLat,
+    centerElevM,
+    boundingRadiusMeters,
+    halfElevSpanM,
+    maxDrawDistanceMeters,
+    hasRelativeToGround,
+  };
+}
+
 /** Packs bitflags matching `EndureInstance.tint_and_flags.w` in `endure-kits.wgsl`. */
 export function packInstanceFlags(inst: EndureInstanceInput, mirroredByScale: boolean): number {
   let flags = 0;

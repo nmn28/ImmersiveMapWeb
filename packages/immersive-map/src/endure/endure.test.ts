@@ -16,10 +16,13 @@ import {
   buildDrapedRouteMesh,
   buildLightningBoltVertices,
   buildOverlayVolumesMesh,
+  computeInstancedBatchBounds,
   computeVertexAabb,
   ENDURE_DEFAULT_CULL_DISTANCE_METERS,
   flatWorldToGeo,
   geoToFlatWorld,
+  propDensityShare,
+  propThinnedCount,
   rayIntersectAabb,
   rayIntersectSphere,
   rayIntersectTriangle,
@@ -444,5 +447,53 @@ describe("Endure 3D night shaders, sRGB prop upload, and relief datum grounding"
     expect(flat.zScale).toBe(u);
     expect(reliefLiftWorldZ({ ...mvRelief, isActive: false }, 56.6)).toBe(0);
     expect(reliefZFromMetres(undefined, 12, u)).toBeCloseTo(12 * u, 12);
+  });
+
+  test("propDensityShare / propThinnedCount / computeInstancedBatchBounds & Playground=48 shader parity", () => {
+    // Small scatter (<= 160m): z15.2..16.8 -> 0.30..1.0
+    expect(propDensityShare(120, 15.19)).toBe(0);
+    expect(propDensityShare(120, 15.2)).toBeCloseTo(0.30, 5);
+    expect(propDensityShare(160, 16.0)).toBeCloseTo(0.65, 5);
+    expect(propDensityShare(160, 16.8)).toBeCloseTo(1.0, 5);
+
+    // Medium props (160..=320m): z14.5..16.2 -> 0.35..1.0
+    expect(propDensityShare(240, 14.49)).toBe(0);
+    expect(propDensityShare(240, 14.5)).toBeCloseTo(0.35, 5);
+    expect(propDensityShare(320, 16.2)).toBeCloseTo(1.0, 5);
+
+    // Trees / large props (320..=700m): z13.5..15.5 -> 0.40..1.0
+    expect(propDensityShare(600, 13.49)).toBe(0);
+    expect(propDensityShare(600, 13.5)).toBeCloseTo(0.40, 5);
+    expect(propDensityShare(600, 14.5)).toBeCloseTo(0.70, 5);
+    expect(propDensityShare(700, 15.5)).toBeCloseTo(1.0, 5);
+
+    // Landmarks (> 700m): never thinned
+    expect(propDensityShare(4500, 8.0)).toBe(1.0);
+    expect(propDensityShare(701, 10.0)).toBe(1.0);
+
+    // Priority prefix slicing
+    expect(propThinnedCount(100, 0)).toBe(0);
+    expect(propThinnedCount(100, 0.30)).toBe(30);
+    expect(propThinnedCount(10, 0.35)).toBe(4);
+    expect(propThinnedCount(1, 0.30)).toBe(1);
+    expect(propThinnedCount(100, 1.0)).toBe(100);
+
+    const bounds = computeInstancedBatchBounds(
+      [
+        { lng: -122.084, lat: 37.386, maxDistanceMeters: 140 },
+        { lng: -122.083, lat: 37.387, maxDistanceMeters: 140 },
+      ],
+      4,
+    );
+    expect(bounds.maxDrawDistanceMeters).toBe(140);
+    expect(bounds.centerLng).toBeCloseTo(-122.0835, 6);
+    expect(bounds.centerLat).toBeCloseTo(37.3865, 6);
+    expect(bounds.boundingRadiusMeters).toBeGreaterThan(60);
+    expect(bounds.boundingRadiusMeters).toBeLessThan(150);
+
+    // Verify Playground = 48 matte night balance in endure-water.wgsl
+    const waterWgsl = readFileSync(new URL("./endure-water.wgsl", import.meta.url), "utf8");
+    expect(waterWgsl).toContain("in.materialId == 48u");
+    expect(waterWgsl).toContain("vec3f(0.22, 0.19, 0.16)");
   });
 });
