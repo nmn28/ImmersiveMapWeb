@@ -232,4 +232,34 @@ describe("RenderLoopDriver", () => {
     refresh(1 / 60);
     expect(rendered.length).toBe(1);
   });
+
+  test("synchronous requestFrame inside renderFrame is not dropped (D-19)", () => {
+    const callbacks: ((time: number) => void)[] = [];
+    let time = 0;
+    let count = 0;
+    const driver = new RenderLoopDriver({
+      configuration: daySettings.data.renderLoop,
+      renderFrame: () => {
+        count += 1;
+        if (count === 1) driver.requestFrame("tileAvailable");
+        return true;
+      },
+      scheduler: {
+        requestAnimationFrame: (callback) => callbacks.push(callback),
+        cancelAnimationFrame: () => undefined,
+      },
+      now: () => time,
+    });
+    const refresh = (seconds: number): void => {
+      time += seconds;
+      for (const callback of callbacks.splice(0)) callback(time * 1000);
+    };
+    driver.requestFrame("tileAvailable");
+    refresh(1 / 60);
+    expect(count).toBe(1);
+    expect(callbacks.length).toBe(1);
+    refresh(1 / 60);
+    expect(count).toBe(2);
+    expect(driver.isRunning).toBe(false);
+  });
 });

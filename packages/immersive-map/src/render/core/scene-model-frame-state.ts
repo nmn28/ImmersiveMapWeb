@@ -268,6 +268,8 @@ export class SceneModelFrameState {
    */
   private modelFootprintsList: readonly ArchiveModelFootprint[] = [];
   private footprintsVersionCounter = 0;
+  private cachedCoveredTilesRef: ReadonlySet<string> | null = null;
+  private cachedParsedCoveredTiles: readonly Tile[] = [];
 
   /** Geographic AABBs of currently drawn archive models. */
   get modelFootprints(): readonly ArchiveModelFootprint[] {
@@ -316,7 +318,8 @@ export class SceneModelFrameState {
   /**
    * Returns the subset of `quarters` (4-bit mask) for `mapTile` NOT covered by
    * `proceduralCoveredTiles`. Returns 0 when the tile itself or an ancestor is
-   * covered, and clears any quarter whose z+1 child tile is covered.
+   * covered, and clears any quarter whose z+1 child tile OR any deeper descendant
+   * `(cz > z + 1)` is covered.
    */
   uncoveredBuildingQuarters(mapTile: Tile, quarters: number): number {
     const covered = this.proceduralCoveredTiles;
@@ -326,14 +329,47 @@ export class SceneModelFrameState {
       const parent = tileParentAt(mapTile, z);
       if (parent !== undefined && covered.has(tileKey(parent))) return 0;
     }
+    const parsedCovered = this.parsedProceduralCoveredTiles(covered);
+    const childZoom = mapTile.z + 1;
     let remaining = quarters;
     for (let q = 0; q < 4; q++) {
       if ((remaining & (1 << q)) === 0) continue;
-      if (covered.has(tileKey(quarterChild(mapTile, q)))) {
+      const child = quarterChild(mapTile, q);
+      if (covered.has(tileKey(child))) {
         remaining &= ~(1 << q);
+        continue;
+      }
+      for (let i = 0; i < parsedCovered.length; i++) {
+        const desc = parsedCovered[i]!;
+        if (desc.z <= childZoom) continue;
+        const shift = desc.z - childZoom;
+        if ((desc.x >>> shift) === child.x && (desc.y >>> shift) === child.y) {
+          remaining &= ~(1 << q);
+          break;
+        }
       }
     }
     return remaining;
+  }
+
+  private parsedProceduralCoveredTiles(covered: ReadonlySet<string>): readonly Tile[] {
+    if (this.cachedCoveredTilesRef === covered) return this.cachedParsedCoveredTiles;
+    const parsed: Tile[] = [];
+    for (const key of covered) {
+      const firstSlash = key.indexOf("/");
+      if (firstSlash <= 0) continue;
+      const secondSlash = key.indexOf("/", firstSlash + 1);
+      if (secondSlash <= firstSlash + 1) continue;
+      const z = Number(key.slice(0, firstSlash));
+      const x = Number(key.slice(firstSlash + 1, secondSlash));
+      const y = Number(key.slice(secondSlash + 1));
+      if (Number.isInteger(z) && Number.isInteger(x) && Number.isInteger(y) && z >= 0 && x >= 0 && y >= 0) {
+        parsed.push({ z, x, y });
+      }
+    }
+    this.cachedCoveredTilesRef = covered;
+    this.cachedParsedCoveredTiles = parsed;
+    return parsed;
   }
 
   /**

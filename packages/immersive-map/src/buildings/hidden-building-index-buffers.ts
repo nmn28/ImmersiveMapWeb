@@ -48,7 +48,10 @@ export interface WorkingLayout {
 /** A tile whose buildings an entry answers for. */
 export interface HiddenBuildingOwner {
   readonly isDestroyed: boolean;
-  readonly contents: { withoutModels(models: string[]): BuildingIndexLayout | undefined };
+  readonly contents: {
+    withoutModels(models: string[]): BuildingIndexLayout | undefined;
+    withoutModelsAndFeatureIds?(models: string[], featureIds: BigUint64Array): BuildingIndexLayout | undefined;
+  };
 }
 
 interface Entry {
@@ -69,8 +72,11 @@ export class HiddenBuildingIndexBuffers<Owner extends HiddenBuildingOwner> {
   private models: ReadonlySet<string> = new Set();
   /** `models` as the tiles are asked with it. */
   private modelList: string[] = [];
+  private featureIdsRef: ReadonlySet<bigint | number> | undefined;
+  private featureIds: Set<bigint> = new Set();
+  private featureIdArray: BigUint64Array = new BigUint64Array(0);
   private isHidingNothing = true;
-  /** Moves on when the drawn models change: an entry of an older generation is checked again before it answers. */
+  /** Moves on when the drawn models or hidden feature IDs change: an entry of an older generation is checked again before it answers. */
   private generation = 0;
   private readonly entries = new Map<Owner, Entry>();
 
@@ -78,27 +84,61 @@ export class HiddenBuildingIndexBuffers<Owner extends HiddenBuildingOwner> {
   constructor(private readonly makeWorkingBuffer: (owner: Owner, layout: WorkingLayout) => GPUBuffer) {}
 
   /**
-   * Takes the models the frame draws, whose buildings it leaves out. Called
+   * Takes the models and optional OSM/feature IDs the frame leaves out. Called
    * once a frame before the tiles ask: the comparison is the only work a
-   * frame with the same models does here. With none drawn the last models
-   * are kept, and the working buffers with them, for the models' return.
+   * frame with the same hidden sets does here. With nothing hidden the last
+   * sets are kept, and the working buffers with them, for their return.
    */
-  update(models: ReadonlySet<string>): void {
-    this.isHidingNothing = models.size === 0;
-    if (this.isHidingNothing || models === this.models) return;
-    const isSame = models.size === this.models.size && [...models].every((id) => this.models.has(id));
-    this.models = models;
-    if (isSame) return;
-    this.modelList = [...models];
-    this.generation++;
+  update(models: ReadonlySet<string>, featureIds?: ReadonlySet<bigint | number>): void {
+    const hasFeatureIds = featureIds !== undefined && featureIds.size > 0;
+    this.isHidingNothing = models.size === 0 && !hasFeatureIds;
+    if (this.isHidingNothing) return;
+    if (models === this.models && featureIds === this.featureIdsRef) return;
+
+    let changed = false;
+    if (models !== this.models) {
+      const sameModels = models.size === this.models.size && [...models].every((id) => this.models.has(id));
+      this.models = models;
+      if (!sameModels) {
+        this.modelList = [...models];
+        changed = true;
+      }
+    }
+    if (featureIds !== this.featureIdsRef) {
+      this.featureIdsRef = featureIds;
+      const nextIds = new Set<bigint>();
+      if (featureIds !== undefined) {
+        for (const id of featureIds) {
+          if (typeof id === "bigint") {
+            if (id > 0n) nextIds.add(id);
+          } else if (Number.isSafeInteger(id) && id > 0) {
+            nextIds.add(BigInt(id));
+          }
+        }
+      }
+      const sameFeatureIds = nextIds.size === this.featureIds.size && [...nextIds].every((id) => this.featureIds.has(id));
+      if (!sameFeatureIds) {
+        this.featureIds = nextIds;
+        this.featureIdArray = BigUint64Array.from(nextIds);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.generation++;
+    }
   }
 
-  /** What `owner`'s tile draws its buildings from, the ones of the last `update`'s models left out. */
+  /** What `owner`'s tile draws its buildings from, the ones of the last `update`'s models and feature IDs left out. */
   indices(owner: Owner): HiddenBuildingIndices {
     if (this.isHidingNothing) return whole;
     const entry = this.entries.get(owner);
     if (entry !== undefined && entry.generation === this.generation) return entry.indices;
-    const layout = owner.contents.withoutModels(this.modelList);
+    const layout =
+      this.featureIdArray.length > 0 && owner.contents.withoutModelsAndFeatureIds !== undefined
+        ? owner.contents.withoutModelsAndFeatureIds(this.modelList, this.featureIdArray)
+        : this.modelList.length > 0
+          ? owner.contents.withoutModels(this.modelList)
+          : undefined;
     const runs = layout?.runs;
     if (entry !== undefined && sameRuns(entry.runs, runs)) {
       // Another set of models that takes the same buildings out of this

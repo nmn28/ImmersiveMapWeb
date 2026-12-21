@@ -34,7 +34,8 @@ import { quartersAll } from "../tile/tile-quarters.ts";
 import type { Tile } from "../tile/tile.ts";
 import {
   ENDURE_BUILDING_VERTEX_FLOATS,
-  validateProceduralBuildingBuffer,
+  estimateProceduralBuildingTileGpuBytes,
+  estimateWaterTileGpuBytes,
   type ImmersiveMapEndureController,
   type StoredDynamicWaterMesh,
   type StoredInstancedAsset,
@@ -209,6 +210,14 @@ interface GpuWaterTile {
   lastZScale: number;
 }
 
+interface SharedInstancedTexture {
+  readonly key: string;
+  readonly texture: GPUTexture;
+  readonly group: GPUBindGroup;
+  readonly bytes: number;
+  refCount: number;
+}
+
 interface GpuInstancedAsset {
   readonly assetId: string;
   readonly revision: number;
@@ -216,6 +225,7 @@ interface GpuInstancedAsset {
   readonly indexBuffer: GPUBuffer;
   readonly indexCount: number;
   readonly texture: GPUTexture | null;
+  readonly sharedTexture: SharedInstancedTexture | null;
   readonly textureGroup: GPUBindGroup;
   readonly aabb: LocalAabb;
   readonly boundingRadiusMeters: number;
@@ -233,7 +243,6 @@ interface VisibleInstancePickEntry {
   readonly worldZ: number;
   readonly unitsPerMeter: number;
   readonly radiusWorld: number;
-  readonly modelMat: Mat4;
 }
 
 interface GpuInstancedBatch {
@@ -264,6 +273,11 @@ interface GpuDrapedRouteDraw {
 
 const DEG2RAD = Math.PI / 180;
 const INSTANCE_FLOATS = ENDURE_KIT_INSTANCE_BYTES / 4;
+const MAX_BUILDING_TILE_UPLOADS_PER_FRAME = 2;
+const MAX_BUILDING_TILE_UPLOAD_MS = 6;
+const MAX_BUILDING_TILE_UPLOAD_BYTES = 8 * 1024 * 1024;
+const MAX_INSTANCED_ASSET_TEXTURE_UPLOADS_PER_FRAME = 2;
+const MAX_INSTANCED_ASSET_UPLOAD_MS = 5;
 
 /**
  * WebGPU RenderSubsystem for all Endure 3D World layers:
@@ -367,9 +381,12 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private readonly buildingTiles = new Map<string, GpuBuildingTile>();
   private readonly waterTiles = new Map<string, GpuWaterTile>();
   private readonly dynamicWaterTiles = new Map<string, GpuWaterTile>();
+  private readonly sharedInstancedTextures = new Map<string, SharedInstancedTexture>();
   private readonly instancedAssets = new Map<string, GpuInstancedAsset>();
   private readonly instancedBatches = new Map<string, GpuInstancedBatch>();
   private visiblePickProps: VisibleInstancePickEntry[] = [];
+  private readonly pickRecordScratch = new Float32Array(INSTANCE_FLOATS);
+  private readonly pickModelScratch: Mat4 = new Float64Array(16);
 
   // Reusable staging & frustum scratch
   private readonly frustum = new Frustum();
@@ -397,6 +414,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private baseGpuBytes = 0;
   private destroyed = false;
 
+  private readonly requestFrameCallback: () => void;
+
   constructor(
     context: TilePipelineContext,
     private readonly controller: ImmersiveMapEndureController,
@@ -405,6 +424,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   ) {
     const { device } = context;
     this.device = device;
+    this.requestFrameCallback = onAsyncOverlayReady;
     this.pipelines = new EndurePipelines(context);
     this.rasterOverlays = new EndureRasterOverlayRenderer(context, onAsyncOverlayReady);
     this.mvtRouteOverlays = new EndureMvtRouteOverlayRenderer(context, onAsyncOverlayReady);
@@ -534,12 +554,39 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       8;
   }
 
-  /** Resident GPU memory allocated solely for procedural buildings and water tiles, in bytes. */
+  /**
+   * Synchronous resident + pending GPU memory allocated solely for procedural
+   * buildings and water tiles, in bytes. Reflects removals and pending upserts
+   * immediately before the next frame renders so LRU budget enforcement stops
+   * the instant the budget is satisfied.
+   */
   getBuildingAndWaterGpuBytes(): number {
-    let total = this.buildingTexturesBytes;
-    for (const tile of this.buildingTiles.values()) total += tile.gpuBytes;
-    for (const tile of this.waterTiles.values()) total += tile.gpuBytes;
-    for (const tile of this.dynamicWaterTiles.values()) total += tile.gpuBytes;
+    if (this.destroyed) return 0;
+    let total = this.buildingTexturesBytes > 0 ? this.buildingTexturesBytes : this.controller.pendingProceduralBuildingTexturesBytes;
+    for (const [key, stored] of this.controller.proceduralBuildingTiles) {
+      const gpu = this.buildingTiles.get(key);
+      if (gpu !== undefined && gpu.revision === stored.revision) {
+        total += gpu.gpuBytes;
+      } else {
+        total += estimateProceduralBuildingTileGpuBytes(stored.input);
+      }
+    }
+    for (const [key, stored] of this.controller.groundWaterTiles) {
+      const gpu = this.waterTiles.get(key);
+      if (gpu !== undefined && gpu.revision === stored.revision) {
+        total += gpu.gpuBytes;
+      } else {
+        total += estimateWaterTileGpuBytes(stored.input.vertices, stored.input.indices);
+      }
+    }
+    for (const [key, stored] of this.controller.dynamicWaterMeshes) {
+      const gpu = this.dynamicWaterTiles.get(key);
+      if (gpu !== undefined && gpu.revision === stored.revision) {
+        total += gpu.gpuBytes;
+      } else {
+        total += estimateWaterTileGpuBytes(stored.vertices, stored.indices);
+      }
+    }
     return total;
   }
 
@@ -576,8 +623,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     if (this.facadeAtlasTex !== null) textureCount += 1;
     if (this.bloomTexA !== null) textureCount += 1;
     if (this.bloomTexB !== null) textureCount += 1;
+    textureCount += this.sharedInstancedTextures.size;
     for (const asset of this.instancedAssets.values()) {
-      if (asset.texture !== null) textureCount += 1;
+      if (asset.texture !== null && asset.sharedTexture === null) textureCount += 1;
     }
 
     const tileCount =
@@ -614,6 +662,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       this.rasterOverlays.getGpuBytes() +
       this.mvtRouteOverlays.getGpuBytes() +
       this.userLocationOverlay.getGpuBytes();
+    for (const shared of this.sharedInstancedTextures.values()) propsAndOtherBytes += shared.bytes;
     for (const asset of this.instancedAssets.values()) propsAndOtherBytes += asset.gpuBytes;
     for (const batch of this.instancedBatches.values()) propsAndOtherBytes += batch.gpuBytes;
     for (const route of this.routeDraws) propsAndOtherBytes += route.gpuBytes;
@@ -1078,25 +1127,37 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       if (sphereT === null) continue;
       let tWorld = sphereT;
       const asset = this.instancedAssets.get(entry.assetId);
-      if (asset !== undefined && asset.aabb.radius > 0 && mat4Invert(invModel, entry.modelMat)) {
-        mat4TransformInto(localOrig, invModel, ray.origin[0], ray.origin[1], ray.origin[2], 1);
-        mat4TransformInto(localDir, invModel, ray.dir[0], ray.dir[1], ray.dir[2], 0);
-        const boxT = rayIntersectAabb(
-          localOrig[0]!,
-          localOrig[1]!,
-          localOrig[2]!,
-          localDir[0]!,
-          localDir[1]!,
-          localDir[2]!,
-          asset.aabb.minX,
-          asset.aabb.minY,
-          asset.aabb.minZ,
-          asset.aabb.maxX,
-          asset.aabb.maxY,
-          asset.aabb.maxZ,
+      if (asset !== undefined && asset.aabb.radius > 0) {
+        writeEndureInstanceRecord(
+          this.pickRecordScratch,
+          0,
+          entry.worldX,
+          entry.worldY,
+          entry.worldZ,
+          entry.unitsPerMeter,
+          entry.instance,
         );
-        if (boxT === null) continue;
-        tWorld = boxT;
+        for (let m = 0; m < 16; m++) this.pickModelScratch[m] = this.pickRecordScratch[m]!;
+        if (mat4Invert(invModel, this.pickModelScratch)) {
+          mat4TransformInto(localOrig, invModel, ray.origin[0], ray.origin[1], ray.origin[2], 1);
+          mat4TransformInto(localDir, invModel, ray.dir[0], ray.dir[1], ray.dir[2], 0);
+          const boxT = rayIntersectAabb(
+            localOrig[0]!,
+            localOrig[1]!,
+            localOrig[2]!,
+            localDir[0]!,
+            localDir[1]!,
+            localDir[2]!,
+            asset.aabb.minX,
+            asset.aabb.minY,
+            asset.aabb.minZ,
+            asset.aabb.maxX,
+            asset.aabb.maxY,
+            asset.aabb.maxZ,
+          );
+          if (boxT === null) continue;
+          tWorld = boxT;
+        }
       }
       if (!(tWorld > 0) || !Number.isFinite(tWorld)) continue;
       if (bestPrimary === null || tWorld < bestPrimary.tWorld) {
@@ -1646,8 +1707,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.waterTiles.clear();
     for (const tile of this.dynamicWaterTiles.values()) destroyWaterTile(tile);
     this.dynamicWaterTiles.clear();
-    for (const asset of this.instancedAssets.values()) destroyInstancedAsset(asset);
+    for (const asset of this.instancedAssets.values()) this.destroyInstancedAsset(asset);
     this.instancedAssets.clear();
+    for (const shared of this.sharedInstancedTextures.values()) shared.texture.destroy();
+    this.sharedInstancedTextures.clear();
     for (const batch of this.instancedBatches.values()) {
       batch.buffer.destroy();
       batch.casterBuffer.destroy();
@@ -1689,20 +1752,28 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         changed = true;
       }
     }
+    const startMs = performance.now();
+    let uploadedCount = 0;
+    let uploadedBytes = 0;
+    let hasRemaining = false;
+
     for (const [key, stored] of desired) {
       const existing = this.buildingTiles.get(key);
       if (existing !== undefined && existing.revision === stored.revision) continue;
+      if (
+        uploadedCount > 0 &&
+        (uploadedCount >= MAX_BUILDING_TILE_UPLOADS_PER_FRAME ||
+          uploadedBytes >= MAX_BUILDING_TILE_UPLOAD_BYTES ||
+          performance.now() - startMs >= MAX_BUILDING_TILE_UPLOAD_MS)
+      ) {
+        hasRemaining = true;
+        break;
+      }
       if (existing !== undefined) {
         this.buildingReliefLifts.delete(existing);
         destroyBuildingTile(existing);
       }
       const { input } = stored;
-      if (input.vertices.length === 0 && input.opaqueIndices.length === 0 && input.contactIndices.length === 0) {
-        this.buildingTiles.delete(key);
-        changed = true;
-        continue;
-      }
-      validateProceduralBuildingBuffer(input.vertices, input.opaqueIndices, input.contactIndices, key);
       if (input.vertices.length === 0) {
         this.buildingTiles.delete(key);
         changed = true;
@@ -1720,6 +1791,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       });
       const gpuBytes =
         vertexBuffer.size + (opaqueIndexBuffer?.size ?? 0) + (contactIndexBuffer?.size ?? 0) + uniformBuffer.size + reliefUniformBuffer.size;
+      const spans = input.buildingSpans ?? [];
+      const aabb = spans.length > 0 ? computeBuildingSpansAabb(spans) : computeVertexAabb(input.vertices, ENDURE_BUILDING_VERTEX_FLOATS);
       this.buildingTiles.set(key, {
         key,
         tile: { z: input.z, x: input.x, y: input.y },
@@ -1745,8 +1818,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         lastLifts: null,
         lastLiftMinWorldZ: 0,
         lastLiftMaxWorldZ: 0,
-        aabb: computeVertexAabb(input.vertices, ENDURE_BUILDING_VERTEX_FLOATS),
-        buildingSpans: input.buildingSpans ?? [],
+        aabb,
+        buildingSpans: spans,
         gpuBytes,
         lastOriginX: 0,
         lastOriginY: 0,
@@ -1756,10 +1829,15 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         lastUsedFrame: this.frameCounter,
       });
       changed = true;
+      uploadedCount += 1;
+      uploadedBytes += gpuBytes;
     }
     if (changed) {
       this.shadowGeometryRevision += 1;
       this.shadowSentinel = null;
+    }
+    if (hasRemaining) {
+      this.requestFrameCallback();
     }
   }
 
@@ -1919,14 +1997,26 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     const desired: ReadonlyMap<string, StoredInstancedAsset> = this.controller.instancedAssets;
     for (const [id, gpu] of this.instancedAssets) {
       if (!desired.has(id)) {
-        destroyInstancedAsset(gpu);
+        this.destroyInstancedAsset(gpu);
         this.instancedAssets.delete(id);
       }
     }
+    const startMs = performance.now();
+    let textureUploads = 0;
+    let hasRemaining = false;
+
     for (const [id, stored] of desired) {
       const existing = this.instancedAssets.get(id);
       if (existing !== undefined && existing.revision === stored.revision) continue;
-      if (existing !== undefined) destroyInstancedAsset(existing);
+      if (
+        textureUploads > 0 &&
+        stored.mesh.texture !== undefined &&
+        (textureUploads >= MAX_INSTANCED_ASSET_TEXTURE_UPLOADS_PER_FRAME || performance.now() - startMs >= MAX_INSTANCED_ASSET_UPLOAD_MS)
+      ) {
+        hasRemaining = true;
+        break;
+      }
+      if (existing !== undefined) this.destroyInstancedAsset(existing);
       const { mesh } = stored;
       if (mesh.vertices.length === 0 || mesh.indices.length === 0) {
         this.instancedAssets.delete(id);
@@ -1935,20 +2025,33 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       const vertexBuffer = createDataBuffer(this.device, `endure kit vb ${id}`, mesh.vertices, GPUBufferUsage.VERTEX);
       const indexBuffer = createDataBuffer(this.device, `endure kit ib ${id}`, mesh.indices, GPUBufferUsage.INDEX);
       let texture: GPUTexture | null = null;
-      let texBytes = 0;
+      let sharedTexture: SharedInstancedTexture | null = null;
+      let textureGroup: GPUBindGroup;
+      let unsharedTexBytes = 0;
       if (mesh.texture !== undefined) {
-        const up = this.uploadSrgbMipmappedTexture(`endure kit tex ${id}`, mesh.texture);
-        texture = up.texture;
-        texBytes = up.bytes;
+        const acquired = this.acquireSharedInstancedTexture(`endure kit tex ${id}`, mesh.texture);
+        if (acquired.shared !== null) {
+          sharedTexture = acquired.shared;
+          texture = acquired.shared.texture;
+          textureGroup = acquired.shared.group;
+        } else {
+          texture = acquired.texture;
+          textureGroup = acquired.group;
+          unsharedTexBytes = acquired.bytes;
+        }
+        if (acquired.didUpload) {
+          textureUploads += 1;
+        }
+      } else {
+        textureGroup = this.device.createBindGroup({
+          label: `endure kit tex ${id}`,
+          layout: this.pipelines.kitTextureLayout,
+          entries: [
+            { binding: 0, resource: this.defaultWhiteTex.createView() },
+            { binding: 1, resource: this.pipelines.repeatSampler },
+          ],
+        });
       }
-      const textureGroup = this.device.createBindGroup({
-        label: `endure kit tex ${id}`,
-        layout: this.pipelines.kitTextureLayout,
-        entries: [
-          { binding: 0, resource: (texture ?? this.defaultWhiteTex).createView() },
-          { binding: 1, resource: this.pipelines.repeatSampler },
-        ],
-      });
       const aabb = computeVertexAabb(mesh.vertices, 9);
       this.instancedAssets.set(id, {
         assetId: id,
@@ -1957,12 +2060,74 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         indexBuffer,
         indexCount: mesh.indices.length,
         texture,
+        sharedTexture,
         textureGroup,
         aabb,
         boundingRadiusMeters: mesh.boundingRadiusMeters ?? Math.max(0.5, aabb.radius),
         maxDrawDistanceMeters: mesh.maxDrawDistanceMeters,
-        gpuBytes: vertexBuffer.size + indexBuffer.size + texBytes,
+        gpuBytes: vertexBuffer.size + indexBuffer.size + unsharedTexBytes,
       });
+    }
+    if (hasRemaining) {
+      this.requestFrameCallback();
+    }
+  }
+
+  private acquireSharedInstancedTexture(
+    label: string,
+    source: EndureTextureSource,
+  ):
+    | { readonly shared: SharedInstancedTexture; readonly didUpload: boolean }
+    | { readonly shared: null; readonly texture: GPUTexture; readonly group: GPUBindGroup; readonly bytes: number; readonly didUpload: boolean } {
+    const resolved = resolveDedupTextureSource(source);
+    if (resolved !== null) {
+      const existing = this.sharedInstancedTextures.get(resolved.key);
+      if (existing !== undefined) {
+        existing.refCount += 1;
+        return { shared: existing, didUpload: false };
+      }
+      const up = this.uploadSrgbMipmappedTexture(label, resolved.uploadSource);
+      const group = this.device.createBindGroup({
+        label,
+        layout: this.pipelines.kitTextureLayout,
+        entries: [
+          { binding: 0, resource: up.texture.createView() },
+          { binding: 1, resource: this.pipelines.repeatSampler },
+        ],
+      });
+      const entry: SharedInstancedTexture = {
+        key: resolved.key,
+        texture: up.texture,
+        group,
+        bytes: up.bytes,
+        refCount: 1,
+      };
+      this.sharedInstancedTextures.set(resolved.key, entry);
+      return { shared: entry, didUpload: true };
+    }
+    const up = this.uploadSrgbMipmappedTexture(label, source);
+    const group = this.device.createBindGroup({
+      label,
+      layout: this.pipelines.kitTextureLayout,
+      entries: [
+        { binding: 0, resource: up.texture.createView() },
+        { binding: 1, resource: this.pipelines.repeatSampler },
+      ],
+    });
+    return { shared: null, texture: up.texture, group, bytes: up.bytes, didUpload: true };
+  }
+
+  private destroyInstancedAsset(asset: GpuInstancedAsset): void {
+    asset.vertexBuffer.destroy();
+    asset.indexBuffer.destroy();
+    if (asset.sharedTexture !== null) {
+      asset.sharedTexture.refCount -= 1;
+      if (asset.sharedTexture.refCount <= 0) {
+        asset.sharedTexture.texture.destroy();
+        this.sharedInstancedTextures.delete(asset.sharedTexture.key);
+      }
+    } else {
+      asset.texture?.destroy();
     }
   }
 
@@ -2106,8 +2271,6 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         if (inView) {
           const offset = visibleCount * INSTANCE_FLOATS;
           writeEndureInstanceRecord(this.instanceStaging, offset, x, y, z, unitsPerMeter, inst);
-          const modelMat = new Float64Array(16);
-          for (let m = 0; m < 16; m++) modelMat[m] = this.instanceStaging[offset + m]!;
           this.visiblePickProps.push({
             batchKey,
             assetId: stored.assetId,
@@ -2118,7 +2281,6 @@ export class EndureWorldSubsystem implements RenderSubsystem {
             worldZ: z,
             unitsPerMeter,
             radiusWorld,
-            modelMat,
           });
           visibleCount += 1;
         }
@@ -3055,15 +3217,130 @@ function destroyBuildingTile(tile: GpuBuildingTile): void {
   tile.liftStorageBuffer?.destroy();
 }
 
+function computeBuildingSpansAabb(spans: readonly EndureBuildingPickSpan[]): LocalAabb {
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i < spans.length; i++) {
+    const s = spans[i]!;
+    if (s.minX < minX) minX = s.minX;
+    if (s.minY < minY) minY = s.minY;
+    if (s.minZ < minZ) minZ = s.minZ;
+    if (s.maxX > maxX) maxX = s.maxX;
+    if (s.maxY > maxY) maxY = s.maxY;
+    if (s.maxZ > maxZ) maxZ = s.maxZ;
+  }
+  if (!Number.isFinite(minX)) {
+    return { minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0, radius: 0 };
+  }
+  // Small horizontal margin covers contact-shadow skirts extending slightly beyond footprints.
+  minX -= 1;
+  minY -= 1;
+  maxX += 1;
+  maxY += 1;
+  minZ = Math.min(minZ, 0);
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  return {
+    minX,
+    minY,
+    minZ,
+    maxX,
+    maxY,
+    maxZ,
+    radius: Math.hypot(maxX - cx, maxY - cy, maxZ - cz),
+  };
+}
+
+const hashedBytesCache = new WeakMap<Uint8Array, string>();
+
+function hashBytesFast64(bytes: Uint8Array): string {
+  const cached = hashedBytesCache.get(bytes);
+  if (cached !== undefined) return cached;
+  // Two independent 32-bit FNV-1a lanes over 32-bit aligned words (full scan for <= 16 KiB,
+  // deterministic strided sample of ~4096 words + head/tail for large RGBA buffers so hashing
+  // a 4 MiB texture takes < 0.05 ms on the main thread).
+  let h1 = 0x811c9dc5 ^ bytes.byteLength;
+  let h2 = 0x9e3779b9 ^ bytes.byteLength;
+  const len = bytes.byteLength;
+  const wordLen = len >>> 2;
+  if ((bytes.byteOffset & 3) === 0 && wordLen > 0) {
+    const u32 = new Uint32Array(bytes.buffer, bytes.byteOffset, wordLen);
+    const step = wordLen > 4096 ? wordLen >>> 12 : 1;
+    for (let i = 0; i < wordLen; i += step) {
+      const w = u32[i]!;
+      h1 = Math.imul(h1 ^ w, 0x01000193);
+      h2 = Math.imul(h2 ^ ((w >>> 16) | (w << 16)), 0x85ebca6b);
+    }
+    if (step > 1) {
+      const tailStart = Math.max(0, wordLen - 64);
+      for (let i = tailStart; i < wordLen; i++) {
+        const w = u32[i]!;
+        h1 = Math.imul(h1 ^ w, 0x01000193);
+        h2 = Math.imul(h2 ^ ((w >>> 16) | (w << 16)), 0x85ebca6b);
+      }
+    }
+  } else {
+    const step = len > 16384 ? len >>> 14 : 1;
+    for (let i = 0; i < len; i += step) {
+      const b = bytes[i]!;
+      h1 = Math.imul(h1 ^ b, 0x01000193);
+      h2 = Math.imul(h2 ^ b, 0x85ebca6b);
+    }
+  }
+  const key = `${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
+  hashedBytesCache.set(bytes, key);
+  return key;
+}
+
+function resolveDedupTextureSource(
+  source: EndureTextureSource,
+): { readonly key: string; readonly uploadSource: EndureTextureSource } | null {
+  const customHash = (source as { readonly contentHash?: string }).contentHash;
+  if (typeof customHash === "string" && customHash.length > 0) {
+    return { key: `hash:${customHash}`, uploadSource: source };
+  }
+  if ("png" in source) {
+    return {
+      key: `png:${source.png.byteLength}:${hashBytesFast64(source.png)}`,
+      uploadSource: source,
+    };
+  }
+  if ("rgba" in source) {
+    return {
+      key: `rgba:${source.width}x${source.height}:${hashBytesFast64(source.rgba)}`,
+      uploadSource: source,
+    };
+  }
+  if (typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement) {
+    const w = source.width;
+    const h = source.height;
+    if (w > 0 && h > 0) {
+      try {
+        const ctx = source.getContext("2d");
+        if (ctx !== null && typeof ctx.getImageData === "function") {
+          const img = ctx.getImageData(0, 0, w, h);
+          const rgba = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
+          return {
+            key: `rgba:${w}x${h}:${hashBytesFast64(rgba)}`,
+            uploadSource: { rgba, width: w, height: h },
+          };
+        }
+      } catch {
+        // Fall back to unshared upload if canvas is tainted or mock.
+      }
+    }
+  }
+  return null;
+}
+
 function destroyWaterTile(tile: GpuWaterTile): void {
   tile.vertexBuffer.destroy();
   tile.indexBuffer.destroy();
   tile.uniformBuffer.destroy();
   tile.reliefUniformBuffer.destroy();
-}
-
-function destroyInstancedAsset(asset: GpuInstancedAsset): void {
-  asset.vertexBuffer.destroy();
-  asset.indexBuffer.destroy();
-  asset.texture?.destroy();
 }

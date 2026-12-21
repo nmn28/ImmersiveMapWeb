@@ -53,6 +53,7 @@ import type { RenderLayer } from "../../render/core/render-layer.ts";
 import {
   type ArchiveModelFootprint,
   archiveModelFootprintFromTileBounds,
+  ReplacedBuildings,
   type SceneModelFrameState,
 } from "../../render/core/scene-model-frame-state.ts";
 import type { FrameContext, RenderSubsystem } from "../../render/frame-engine.ts";
@@ -243,7 +244,11 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
   /** Drawn model tiles captured each frame for CPU ray-picking (`pickSnapshot()`). */
   private lastDrawnTiles: DrawnModelTilePickEntry[] = [];
   /** The models' ids of the meshes last drawn (`modelIDs`). */
-  private namedModels: { readonly meshes: ReadonlySet<ModelTileMesh>; readonly ids: ReadonlySet<string> } = { meshes: new Set(), ids: new Set() };
+  private namedModels: {
+    readonly fullMeshes: ReadonlySet<ModelTileMesh>;
+    readonly landmarkMeshes: ReadonlySet<ModelTileMesh>;
+    readonly ids: ReadonlySet<string>;
+  } = { fullMeshes: new Set(), landmarkMeshes: new Set(), ids: new Set() };
 
   constructor(
     private readonly device: GPUDevice,
@@ -467,7 +472,26 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     const culledMeshes = new Set<ModelTileMesh>();
     const namedFullTiles = new Set<ModelTileMesh>();
     const namedLandmarkTiles = new Set<ModelTileMesh>();
-    const drawnMeshesForIDs: ModelTileMesh[] = [];
+    const drawnFullMeshes: ModelTileMesh[] = [];
+    const drawnLandmarkOnlyMeshes: ModelTileMesh[] = [];
+    const replacedByZoom = new Map<number, Set<number>>();
+    const addReplacedZoomId = (zoom: number, osmId: number): void => {
+      let set = replacedByZoom.get(zoom);
+      if (set === undefined) {
+        set = new Set<number>();
+        replacedByZoom.set(zoom, set);
+      }
+      set.add(osmId);
+    };
+    const addPrimaryOsmIdAcrossZooms = (tileZoom: number, osmId: number): void => {
+      primaryOsmIds.add(osmId);
+      addReplacedZoomId(13, osmId);
+      addReplacedZoomId(14, osmId);
+      addReplacedZoomId(15, osmId);
+      if (tileZoom !== 13 && tileZoom !== 14 && tileZoom !== 15) {
+        addReplacedZoomId(tileZoom, osmId);
+      }
+    };
 
     for (const { placeIn, landmarksOnly, mesh } of drawnEntries) {
       const hasLandmarks = mesh.landmarkModels.length > 0;
@@ -476,22 +500,25 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
 
       // Drawn, in view or not: its model IDs, primary OSM IDs, and 3D footprints go into SceneModelFrameState.
       if (landmarksOnly) {
-        if (!namedLandmarkTiles.has(mesh)) {
+        if (!namedLandmarkTiles.has(mesh) && !namedFullTiles.has(mesh)) {
           namedLandmarkTiles.add(mesh);
-          drawnMeshesForIDs.push(mesh);
+          drawnLandmarkOnlyMeshes.push(mesh);
           for (const model of mesh.pickableModels) {
             if (!model.isLandmark) continue;
-            if (model.primaryOsmId !== undefined) primaryOsmIds.add(model.primaryOsmId);
+            if (model.primaryOsmId !== undefined) addPrimaryOsmIdAcrossZooms(mesh.tile.z, model.primaryOsmId);
             const fp = archiveModelFootprintFromTileBounds(mesh.tile.z, mesh.tile.x, mesh.tile.y, model.boundsMin, model.boundsMax);
             if (fp !== null) modelFootprints.push(fp);
           }
         }
       } else if (!namedFullTiles.has(mesh)) {
         namedFullTiles.add(mesh);
-        drawnMeshesForIDs.push(mesh);
+        drawnFullMeshes.push(mesh);
+        for (const [zoom, ids] of mesh.replacedBuildings.byMapTileZoom) {
+          for (const id of ids) addReplacedZoomId(zoom, id);
+        }
         if (mesh.pickableModels.length > 0) {
           for (const model of mesh.pickableModels) {
-            if (model.primaryOsmId !== undefined) primaryOsmIds.add(model.primaryOsmId);
+            if (model.primaryOsmId !== undefined) addPrimaryOsmIdAcrossZooms(mesh.tile.z, model.primaryOsmId);
             const fp = archiveModelFootprintFromTileBounds(mesh.tile.z, mesh.tile.x, mesh.tile.y, model.boundsMin, model.boundsMax);
             if (fp !== null) modelFootprints.push(fp);
           }
@@ -610,21 +637,32 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
         }
       }
     }
-    state.drawnModelIDs = this.modelIDs(drawnMeshesForIDs);
+    state.drawnModelIDs = this.modelIDs(drawnFullMeshes, drawnLandmarkOnlyMeshes);
     state.drawnModelPrimaryOsmIds = primaryOsmIds;
+    state.replacedBuildings = replacedByZoom.size > 0 ? new ReplacedBuildings(replacedByZoom) : ReplacedBuildings.none;
     state.setModelFootprints(modelFootprints);
     state.hasShadowCasters ||= this.casterItems.length > 0;
     state.hasDrawnModels ||= this.drawItems.length > 0;
   }
 
-  /** The ids of every model in `meshes`, joined once and kept while the same tiles draw. */
-  private modelIDs(meshes: readonly ModelTileMesh[]): ReadonlySet<string> {
-    const unique = new Set(meshes);
+  /** The ids of every drawn model (full tiles contribute all modelIDs; `landmarksOnly` horizon tiles contribute ONLY landmarkModelIDs). */
+  private modelIDs(fullMeshes: readonly ModelTileMesh[], landmarkOnlyMeshes: readonly ModelTileMesh[]): ReadonlySet<string> {
+    const uniqueFull = new Set(fullMeshes);
+    const uniqueLandmark = new Set<ModelTileMesh>();
+    for (const mesh of landmarkOnlyMeshes) {
+      if (!uniqueFull.has(mesh)) uniqueLandmark.add(mesh);
+    }
     const last = this.namedModels;
-    if (unique.size !== last.meshes.size || [...unique].some((mesh) => !last.meshes.has(mesh))) {
+    const same =
+      uniqueFull.size === last.fullMeshes.size &&
+      uniqueLandmark.size === last.landmarkMeshes.size &&
+      [...uniqueFull].every((mesh) => last.fullMeshes.has(mesh)) &&
+      [...uniqueLandmark].every((mesh) => last.landmarkMeshes.has(mesh));
+    if (!same) {
       const ids = new Set<string>();
-      for (const mesh of unique) for (const id of mesh.modelIDs) ids.add(id);
-      this.namedModels = { meshes: unique, ids };
+      for (const mesh of uniqueFull) for (const id of mesh.modelIDs) ids.add(id);
+      for (const mesh of uniqueLandmark) for (const id of mesh.landmarkModelIDs) ids.add(id);
+      this.namedModels = { fullMeshes: uniqueFull, landmarkMeshes: uniqueLandmark, ids };
     }
     return this.namedModels.ids;
   }

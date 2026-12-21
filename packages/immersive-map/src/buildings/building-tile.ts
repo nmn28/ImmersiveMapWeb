@@ -42,7 +42,9 @@ export class BuildingTile implements VersionedTileContents, BuildingAnchorTile {
     const { arena, meta, roofs } = prepared;
     const geometry = readExtrudedGeometry(meta, arena.byteLength);
     if (geometry === undefined) return undefined;
-    const contents = BuildingTileContents.read(roofs, JSON.stringify(meta.modelRanges), Uint32Array.from(meta.quarterIndexStarts), geometry.indexCount);
+    const featureIdRangesJson =
+      meta.featureIdRanges !== undefined && Object.keys(meta.featureIdRanges).length > 0 ? JSON.stringify(meta.featureIdRanges) : undefined;
+    const contents = BuildingTileContents.read(roofs, JSON.stringify(meta.modelRanges), Uint32Array.from(meta.quarterIndexStarts), geometry.indexCount, featureIdRangesJson);
     if (contents === undefined) return undefined;
     const buffer = device.createBuffer({
       label: `buildings ${tile.z}/${tile.x}/${tile.y}`,

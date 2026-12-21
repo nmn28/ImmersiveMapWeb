@@ -9,13 +9,13 @@
 //! `map_frame::buildings::coverage` states. The TypeScript side is
 //! packages/immersive-map/src/buildings.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use map_frame::buildings::coverage::{self, BuildingPlacement};
 use map_frame::buildings::{hidden, roofs, trees};
 use map_frame::planner::{Slot, T};
-use tile_parse::buildings::packing::ModelRanges;
+use tile_parse::buildings::packing::{IndexRun, ModelRanges};
 use tile_parse::buildings::roofs::BuildingRoofs;
 use wasm_bindgen::prelude::*;
 
@@ -45,6 +45,7 @@ pub fn place_building_tiles(wanted: &[i32], states: &[u8], shown: &[i32], held: 
 pub struct BuildingTileContents {
     roofs: Arc<BuildingRoofs>,
     model_ranges: ModelRanges,
+    feature_id_ranges: BTreeMap<u64, Vec<IndexRun>>,
     quarter_index_starts: Vec<u32>,
     index_count: u32,
 }
@@ -90,13 +91,23 @@ impl BuildingIndexLayout {
 
 #[wasm_bindgen]
 impl BuildingTileContents {
-    /// `roofs` is the tile's roofs as the worker wrote them, and
-    /// `model_ranges` the metadata's `modelRanges` as JSON. None when either
-    /// cannot be read.
-    pub fn read(roofs: &[u8], model_ranges: &str, quarter_index_starts: Vec<u32>, index_count: u32) -> Option<BuildingTileContents> {
+    /// `roofs` is the tile's roofs as the worker wrote them, `model_ranges` the
+    /// metadata's `modelRanges` as JSON, and optional `feature_id_ranges` the
+    /// metadata's `featureIdRanges` as JSON. None when any cannot be read.
+    pub fn read(
+        roofs: &[u8],
+        model_ranges: &str,
+        quarter_index_starts: Vec<u32>,
+        index_count: u32,
+        feature_id_ranges: Option<String>,
+    ) -> Option<BuildingTileContents> {
         let roofs = Arc::new(BuildingRoofs::from_bytes(roofs)?);
         let model_ranges = serde_json::from_str(model_ranges).ok()?;
-        Some(BuildingTileContents { roofs, model_ranges, quarter_index_starts, index_count })
+        let feature_id_ranges = match feature_id_ranges.as_deref() {
+            Some(json) if !json.is_empty() => serde_json::from_str(json).ok()?,
+            _ => BTreeMap::new(),
+        };
+        Some(BuildingTileContents { roofs, model_ranges, feature_id_ranges, quarter_index_starts, index_count })
     }
 
     /// The indices to draw when the buildings of `models` are left out, none
@@ -105,6 +116,16 @@ impl BuildingTileContents {
     pub fn without_models(&self, models: Vec<String>) -> Option<BuildingIndexLayout> {
         let models: BTreeSet<String> = models.into_iter().collect();
         let runs = hidden::index_runs(&self.model_ranges, self.index_count, &models)?;
+        Some(BuildingIndexLayout { inner: hidden::working_layout(&runs, &self.quarter_index_starts) })
+    }
+
+    /// The indices to draw when both the buildings of `models` and `feature_ids`
+    /// are left out, none when the tile has none of them and draws its own.
+    #[wasm_bindgen(js_name = withoutModelsAndFeatureIds)]
+    pub fn without_models_and_feature_ids(&self, models: Vec<String>, feature_ids: Vec<u64>) -> Option<BuildingIndexLayout> {
+        let models: BTreeSet<String> = models.into_iter().collect();
+        let feature_ids: BTreeSet<u64> = feature_ids.into_iter().collect();
+        let runs = hidden::index_runs_combined(&self.model_ranges, &self.feature_id_ranges, self.index_count, &models, &feature_ids)?;
         Some(BuildingIndexLayout { inner: hidden::working_layout(&runs, &self.quarter_index_starts) })
     }
 }
@@ -188,7 +209,7 @@ mod tests {
     #[test]
     fn a_layout_is_the_copy_the_shader_reads() {
         let roofs = BuildingRoofs::default().to_bytes();
-        let contents = BuildingTileContents::read(&roofs, r#"{"mall":[[0,6]],"tower":[[9,12]]}"#, Vec::new(), 18).expect("a tile");
+        let contents = BuildingTileContents::read(&roofs, r#"{"mall":[[0,6]],"tower":[[9,12]]}"#, Vec::new(), 18, None).expect("a tile");
         assert!(contents.without_models(vec!["theatre".into()]).is_none(), "the tile has none of its buildings");
         let layout = contents.without_models(vec!["tower".into()]).expect("a layout");
         assert_eq!(layout.runs(), [0, 0, 9, 0, 9, 12, 6, 0]);
@@ -197,9 +218,26 @@ mod tests {
     }
 
     #[test]
+    fn feature_id_ranges_strip_osm_buildings_alongside_models() {
+        let roofs = BuildingRoofs::default().to_bytes();
+        let contents = BuildingTileContents::read(
+            &roofs,
+            r#"{"mall":[[0,6]]}"#,
+            Vec::new(),
+            18,
+            Some(r#"{"308145178":[[6,12]]}"#.into()),
+        )
+        .expect("a tile");
+        assert!(contents.without_models_and_feature_ids(vec![], vec![999]).is_none());
+        let layout = contents.without_models_and_feature_ids(vec!["mall".into()], vec![308_145_178]).expect("combined layout");
+        assert_eq!(layout.runs(), [0, 12, 6, 0]);
+        assert_eq!(layout.index_count(), 6);
+    }
+
+    #[test]
     fn a_tile_that_cannot_be_read_is_refused() {
         let roofs = BuildingRoofs::default().to_bytes();
-        assert!(BuildingTileContents::read(&roofs, "[", Vec::new(), 0).is_none());
-        assert!(BuildingTileContents::read(&[1], "{}", Vec::new(), 0).is_none());
+        assert!(BuildingTileContents::read(&roofs, "[", Vec::new(), 0, None).is_none());
+        assert!(BuildingTileContents::read(&[1], "{}", Vec::new(), 0, None).is_none());
     }
 }

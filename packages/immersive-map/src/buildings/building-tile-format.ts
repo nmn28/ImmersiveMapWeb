@@ -15,6 +15,8 @@ export interface BuildingTileMeta {
   readonly spans: readonly ArenaSpan[];
   /** Where the buildings of each model lie in the indices, as [start, end) runs, by the model's id. */
   readonly modelRanges: Readonly<Record<string, readonly (readonly [number, number])[]>>;
+  /** Optional map of building feature/OSM ID -> [start, end) index runs for OSM-ID suppression. */
+  readonly featureIdRanges?: Readonly<Record<string, readonly (readonly [number, number])[]>>;
   /** Each building's anchor by its ordinal, x and y in the tile's render units (y up): what the relief lifts the building by. */
   readonly buildingAnchors: readonly (readonly [number, number])[];
   /** Where each quarter's indices start, the last the count: empty for a tile kept whole (`TileQuarters`). */

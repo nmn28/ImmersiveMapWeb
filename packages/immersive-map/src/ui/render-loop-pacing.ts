@@ -624,9 +624,12 @@ export class RenderLoopDriver implements CameraRenderRequests {
     if (this.isFrameDue(now)) {
       this.lastFrameTime = now;
       this.invokeBeforeFrame(now);
+      const hadPendingRequest = this.pacing.hasPendingFrameRequest;
+      this.pacing.consumeOneFrameRequest();
       if (this.renderFrame(now)) {
         this.frameCountValue += 1;
-        this.pacing.consumeOneFrameRequest();
+      } else if (hadPendingRequest && !this.pacing.hasPendingFrameRequest) {
+        this.pacing.requestOneFrame("externalStateChanged");
       }
     }
     this.wake();

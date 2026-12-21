@@ -595,14 +595,16 @@ export class EndureKitTileState {
   /**
    * Evicts oldest unreferenced (`refcount === 0`) and not-drawn-this-frame
    * (`lastDrawnFrame !== currentFrame`) kit modules when total resident GPU
-   * module bytes exceed `budgetBytes`.
+   * module bytes exceed `budgetBytes`. Optional `protectKey` prevents a newly
+   * installed `refcount === 0` module from being self-evicted.
    */
-  evictOverBudget(): number {
+  evictOverBudget(protectKey?: string): number {
     let totalBytes = this.totalKitModuleBytes;
     if (totalBytes <= this.budgetBytes) return 0;
 
     const candidates: StoredKitModule[] = [];
     for (const mod of this.modulesMap.values()) {
+      if (protectKey !== undefined && mod.moduleKey === protectKey) continue;
       if ((this.moduleRefcounts.get(mod.moduleKey) ?? 0) > 0) continue;
       if (this.currentFrame > 0 && mod.lastDrawnFrame === this.currentFrame) continue;
       candidates.push(mod);
@@ -660,7 +662,7 @@ export class EndureKitTileState {
     }
 
     this.modulesMap.set(moduleKey, mod);
-    this.evictOverBudget();
+    this.evictOverBudget(moduleKey);
     return true;
   }
 

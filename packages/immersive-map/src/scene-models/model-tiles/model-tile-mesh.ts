@@ -19,6 +19,7 @@
  * models on a GPU without ASTC.
  */
 
+import { ReplacedBuildings } from "../../render/core/scene-model-frame-state.ts";
 import type { VersionedTileContents } from "../../tile/loading/versioned/versioned-tile-store.ts";
 import type { Tile } from "../../tile/tile.ts";
 import type { ModelTileCullModel } from "./model-tile-culling.ts";
@@ -49,6 +50,10 @@ export class ModelTileMesh implements VersionedTileContents {
   readonly indexCount: number;
   /** The ids of the tile's models: the buildings that name one are left out while the tile draws. */
   readonly modelIDs: readonly string[];
+  /** The ids of only the tile's landmark (`lmk_*`) models (used on `landmarksOnly` horizon tiles). */
+  readonly landmarkModelIDs: readonly string[];
+  /** Optional zoom-keyed replaced building IDs carried in the archive metadata. */
+  readonly replacedBuildings: ReplacedBuildings;
   /** The bounds of the whole tile, in tile space. */
   readonly boundsMinimum: readonly [number, number, number];
   readonly boundsMaximum: readonly [number, number, number];
@@ -92,6 +97,24 @@ export class ModelTileMesh implements VersionedTileContents {
     this.pickableModels = buildModelTilePickableModels(meta);
     this.costInBytes = vertexBuffer.size + indexBuffer.size + culledIndexBuffer.size + textureByteCount;
     this.modelIDs = meta.models.map((model) => model.id);
+    this.landmarkModelIDs = this.modelIDs.filter(isLandmarkModelId);
+    const rawReplaced = (meta as ModelTileMeta & { readonly replacedBuildingIds?: Readonly<Record<string, readonly number[]>> }).replacedBuildingIds;
+    if (rawReplaced !== undefined) {
+      const byZoom = new Map<number, Set<number>>();
+      for (const [zoomStr, ids] of Object.entries(rawReplaced)) {
+        const z = Number(zoomStr);
+        if (!Number.isInteger(z) || ids.length === 0) continue;
+        const set = new Set<number>();
+        for (const id of ids) {
+          const osm = extractProtomapsOsmId(id) ?? (Number.isSafeInteger(id) && id > 0 ? id : undefined);
+          if (osm !== undefined) set.add(osm);
+        }
+        if (set.size > 0) byZoom.set(z, set);
+      }
+      this.replacedBuildings = byZoom.size > 0 ? new ReplacedBuildings(byZoom) : ReplacedBuildings.none;
+    } else {
+      this.replacedBuildings = ReplacedBuildings.none;
+    }
   }
 
   get isDestroyed(): boolean {

@@ -333,6 +333,8 @@ export class EndureMvtRouteOverlayRenderer {
   private readonly failedAt = new Map<string, number>();
   private nextGeneration = 1;
   private lruClock = 0;
+  private geometryRevision = 0;
+  private lastGeometryKey = "";
 
   private visibleEntries: { readonly overlayId: string; readonly cacheKey: string }[] = [];
   private lastProjection: GeoScreenProjectionFrameConstants | null = null;
@@ -417,6 +419,16 @@ export class EndureMvtRouteOverlayRenderer {
         existing.refreshRevision = refreshRevision;
         this.evictOverlayTiles(config.id);
       }
+      if (
+        sourceChanged ||
+        existing.config.visible !== config.visible ||
+        existing.config.minZoom !== config.minZoom ||
+        existing.config.maxZoom !== config.maxZoom ||
+        !stringArraysEqual(existing.config.filterActivityTypes, config.filterActivityTypes) ||
+        !stringSetsEqual(existing.config.selectedRouteIds, config.selectedRouteIds)
+      ) {
+        this.geometryRevision += 1;
+      }
       existing.config = config;
       return;
     }
@@ -426,6 +438,7 @@ export class EndureMvtRouteOverlayRenderer {
       generation: this.nextGeneration++,
       refreshRevision,
     });
+    this.geometryRevision += 1;
   }
 
   refreshOverlay(id: string): boolean {
@@ -433,12 +446,14 @@ export class EndureMvtRouteOverlayRenderer {
     if (entry === undefined) return false;
     entry.generation = this.nextGeneration++;
     this.evictOverlayTiles(id);
+    this.geometryRevision += 1;
     return true;
   }
 
   removeOverlay(id: string): boolean {
     if (!this.overlays.delete(id)) return false;
     this.evictOverlayTiles(id);
+    this.geometryRevision += 1;
     return true;
   }
 
@@ -450,6 +465,7 @@ export class EndureMvtRouteOverlayRenderer {
     const cacheKey = makeTileCacheKey(overlayId, entry.generation, z, x, y);
     this.tiles.set(cacheKey, { features, lastUsed: ++this.lruClock });
     this.evictLru();
+    this.geometryRevision += 1;
     return features.length;
   }
 
@@ -502,9 +518,12 @@ export class EndureMvtRouteOverlayRenderer {
     this.lastProjection = projection;
     this.lastPixelsPerPoint = pixelsPerPoint;
     this.visibleEntries = [];
-    this.indexCount = 0;
 
-    if (this.overlays.size === 0 || visibleTiles.length === 0) return;
+    if (this.overlays.size === 0 || visibleTiles.length === 0) {
+      this.indexCount = 0;
+      this.lastGeometryKey = "";
+      return;
+    }
 
     const nowMs = performance.now();
 
@@ -552,7 +571,33 @@ export class EndureMvtRouteOverlayRenderer {
       }
     }
 
-    if (this.visibleEntries.length === 0) return;
+    if (this.visibleEntries.length === 0) {
+      this.indexCount = 0;
+      this.lastGeometryKey = "";
+      return;
+    }
+
+    const visibleSig = this.visibleEntries.map((item) => item.cacheKey).join("|");
+    const surfaceSig =
+      projection.mode === "flat"
+        ? `f:${projection.flatPan[0].toFixed(9)},${projection.flatPan[1].toFixed(9)},${projection.flatRenderMapSize.toFixed(6)}`
+        : `g:${projection.globe.panX.toFixed(7)},${projection.globe.panY.toFixed(7)},${projection.globe.transition.toFixed(5)},${projection.globe.radius.toFixed(4)}`;
+    const geomKey = `${this.geometryRevision}#${planningZoom.toFixed(4)}#${centerMercatorY.toFixed(6)}#${surfaceSig}#${visibleSig}`;
+
+    if (geomKey === this.lastGeometryKey) {
+      if (this.indexCount > 0) {
+        for (let i = 0; i < 16; i++) this.uniformStaging[i] = gpuProjectionView[i]!;
+        this.uniformStaging[16] = 0;
+        this.uniformStaging[17] = 1;
+        this.uniformStaging[18] = 0;
+        this.uniformStaging[19] = 0;
+        this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformStaging);
+      }
+      return;
+    }
+
+    this.lastGeometryKey = geomKey;
+    this.indexCount = 0;
 
     const wupp = worldUnitsPerCssPoint(planningZoom, centerMercatorY, projection);
     const normalWidthW = 3.5 * wupp;
@@ -638,6 +683,7 @@ export class EndureMvtRouteOverlayRenderer {
     this.indexBuffer = null;
     this.indexCapacityBytes = 0;
     this.indexCount = 0;
+    this.lastGeometryKey = "";
   }
 
   private startFetch(
@@ -678,6 +724,7 @@ export class EndureMvtRouteOverlayRenderer {
         this.failedAt.delete(cacheKey);
         this.tiles.set(cacheKey, { features, lastUsed: ++this.lruClock });
         this.evictLru();
+        this.geometryRevision += 1;
         this.onTileReady();
       } catch {
         if (!this.destroyed && !controller.signal.aborted) {
@@ -791,6 +838,18 @@ export function pickMvtRoutesFromFeatures(
   }
 
   return [...bestById.values()].sort((a, b) => a.dist - b.dist).map((x) => x.hit);
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function stringSetsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const v of a) if (!b.has(v)) return false;
+  return true;
 }
 
 function nextPow2(n: number): number {

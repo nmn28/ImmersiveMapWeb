@@ -41,6 +41,53 @@ import type {
 /** Exact interleaved float count per procedural building vertex (56 bytes: `pos3 + normal3 + uv2 + wall_uv2 + seed_facade4`). */
 export const ENDURE_BUILDING_VERTEX_FLOATS = 14;
 
+function align4Bytes(bytes: number): number {
+  return Math.max(4, (bytes + 3) & ~3);
+}
+
+/** Synchronous estimate of resident GPU buffer bytes for one procedural building tile. */
+export function estimateProceduralBuildingTileGpuBytes(tile: EndureProceduralBuildingTileInput): number {
+  if (tile.vertices.length === 0) return 0;
+  return (
+    align4Bytes(tile.vertices.byteLength) +
+    (tile.opaqueIndices.length > 0 ? align4Bytes(tile.opaqueIndices.byteLength) : 0) +
+    (tile.contactIndices.length > 0 ? align4Bytes(tile.contactIndices.byteLength) : 0) +
+    80 + // ENDURE_BUILDING_TILE_BYTES
+    32 // ENDURE_BUILDING_RELIEF_UNIFORM_BYTES
+  );
+}
+
+/** Synchronous estimate of resident GPU buffer bytes for one ground/dynamic water tile. */
+export function estimateWaterTileGpuBytes(vertices: Float32Array, indices: Uint32Array): number {
+  if (vertices.length === 0 || indices.length === 0) return 0;
+  return align4Bytes(vertices.byteLength) + align4Bytes(indices.byteLength) + 80 + 32;
+}
+
+/** Synchronous estimate of mipmapped RGBA8 GPU texture bytes for an `EndureTextureSource`. */
+export function estimateTextureGpuBytes(source: EndureTextureSource): number {
+  let width = 0;
+  let height = 0;
+  if ("png" in source) {
+    const b = source.png;
+    if (b.byteLength >= 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+      const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      width = dv.getUint32(16, false);
+      height = dv.getUint32(20, false);
+    } else {
+      return b.byteLength * 4;
+    }
+  } else {
+    width = Math.max(1, source.width);
+    height = Math.max(1, source.height);
+  }
+  const levels = Math.floor(Math.log2(Math.max(1, width, height))) + 1;
+  let bytes = 0;
+  for (let level = 0; level < levels; level++) {
+    bytes += Math.max(1, width >> level) * Math.max(1, height >> level) * 4;
+  }
+  return bytes;
+}
+
 /**
  * Strictly validates that a procedural building tile buffer uses the v2 14-float (56-byte)
  * layout (`pos3 + normal3 + uv2 + wall_uv2 + seed_facade4`) and that all opaque/contact
@@ -180,6 +227,10 @@ export class ImmersiveMapEndureController {
   private proceduralBuildingBudgetBytesValue: number | null = null;
   private readonly waterTilesMap = new Map<string, StoredWaterTile>();
   private readonly dynamicWaterMap = new Map<string, StoredDynamicWaterMesh>();
+  private readonly pendingBuildingBytesMap = new Map<string, number>();
+  private readonly pendingWaterBytesMap = new Map<string, number>();
+  private readonly pendingDynamicWaterBytesMap = new Map<string, number>();
+  private pendingBuildingTexturesBytes = 0;
   private readonly instancedAssetsMap = new Map<string, StoredInstancedAsset>();
   private readonly instancedBatchesMap = new Map<string, StoredInstancedBatch>();
   private weatherConfig: EndureWeatherConfig = {};
@@ -240,6 +291,18 @@ export class ImmersiveMapEndureController {
   /** @internal Removes a procedural building tile evicted by GPU LRU budget enforcement. */
   evictProceduralBuildingTile(key: string): void {
     this.buildingTilesMap.delete(key);
+    this.pendingBuildingBytesMap.delete(key);
+    if (this.proceduralCoveredTilesSet.has(key)) {
+      const next = new Set(this.proceduralCoveredTilesSet);
+      next.delete(key);
+      this.proceduralCoveredTilesSet = next;
+      this.host?.syncHiddenBuildings(this.hiddenBuildingIdsSet, this.proceduralCoveredTilesSet);
+    }
+  }
+
+  /** @internal Synchronous estimated GPU bytes for procedural building textures (palette + facade atlas). */
+  get pendingProceduralBuildingTexturesBytes(): number {
+    return this.pendingBuildingTexturesBytes;
   }
 
   /** @internal Stored ground water tiles. */
@@ -431,6 +494,7 @@ export class ImmersiveMapEndureController {
       return false;
     }
     this.buildingTextures = { palette, facadeAtlas, revision: ++this.revisionCounter };
+    this.pendingBuildingTexturesBytes = estimateTextureGpuBytes(palette) + estimateTextureGpuBytes(facadeAtlas);
     this.host?.requestFrame();
     return true;
   }
@@ -453,11 +517,15 @@ export class ImmersiveMapEndureController {
     // Re-insert so Map iteration order tracks LRU recency (oldest first).
     this.buildingTilesMap.delete(tile.key);
     this.buildingTilesMap.set(tile.key, { input: tile, revision: ++this.revisionCounter });
+    const estBytes = estimateProceduralBuildingTileGpuBytes(tile);
+    if (estBytes > 0) this.pendingBuildingBytesMap.set(tile.key, estBytes);
+    else this.pendingBuildingBytesMap.delete(tile.key);
     this.host?.requestFrame();
   }
 
   /** Removes a procedural building tile and frees its GPU buffers. */
   removeProceduralBuildingTile(key: string): void {
+    this.pendingBuildingBytesMap.delete(key);
     if (!this.buildingTilesMap.delete(key)) return;
     this.host?.requestFrame();
   }
@@ -479,12 +547,16 @@ export class ImmersiveMapEndureController {
       hasAnimatedWater: waterVerticesHaveAnimatedWater(tile.vertices),
       revision: ++this.revisionCounter,
     });
+    const estBytes = estimateWaterTileGpuBytes(tile.vertices, tile.indices);
+    if (estBytes > 0) this.pendingWaterBytesMap.set(tile.key, estBytes);
+    else this.pendingWaterBytesMap.delete(tile.key);
     this.syncContinuousState();
     this.host?.requestFrame();
   }
 
   /** Removes a ground water tile and frees its GPU buffers. */
   removeGroundWaterTile(key: string): void {
+    this.pendingWaterBytesMap.delete(key);
     if (!this.waterTilesMap.delete(key)) return;
     this.syncContinuousState();
     this.host?.requestFrame();
@@ -496,6 +568,7 @@ export class ImmersiveMapEndureController {
    */
   setDynamicWaterMesh(key: string, originLat: number, originLng: number, vertices: Float32Array, indices: Uint32Array): void {
     if (vertices.length === 0 || indices.length === 0) {
+      this.pendingDynamicWaterBytesMap.delete(key);
       if (this.dynamicWaterMap.delete(key)) {
         this.syncContinuousState();
         this.host?.requestFrame();
@@ -503,6 +576,7 @@ export class ImmersiveMapEndureController {
       return;
     }
     this.dynamicWaterMap.set(key, { key, originLat, originLng, vertices, indices, revision: ++this.revisionCounter });
+    this.pendingDynamicWaterBytesMap.set(key, estimateWaterTileGpuBytes(vertices, indices));
     this.syncContinuousState();
     this.host?.requestFrame();
   }
@@ -513,6 +587,13 @@ export class ImmersiveMapEndureController {
   registerInstancedAsset(assetId: string, mesh: EndureInstancedAssetMesh): void {
     this.instancedAssetsMap.set(assetId, { assetId, mesh, revision: ++this.revisionCounter });
     this.host?.requestFrame();
+  }
+
+  /** Unregisters an instanced mesh asset and releases its GPU vertex/index buffers and texture refcount. */
+  unregisterInstancedAsset(assetId: string): boolean {
+    if (!this.instancedAssetsMap.delete(assetId)) return false;
+    this.host?.requestFrame();
+    return true;
   }
 
   /** Sets or replaces an instanced placement batch for `assetId`. */
@@ -844,9 +925,21 @@ export class ImmersiveMapEndureController {
     };
   }
 
-  /** Resident GPU memory allocated solely for procedural buildings and water tiles, in bytes. */
+  /**
+   * Synchronous effective GPU byte estimate for procedural buildings and water tiles,
+   * updated immediately on `upsert*` / `remove*` / `evict*` before the next GPU frame runs.
+   */
+  getEffectiveBuildingAndWaterGpuBytes(): number {
+    let total = this.pendingBuildingTexturesBytes;
+    for (const bytes of this.pendingBuildingBytesMap.values()) total += bytes;
+    for (const bytes of this.pendingWaterBytesMap.values()) total += bytes;
+    for (const bytes of this.pendingDynamicWaterBytesMap.values()) total += bytes;
+    return total;
+  }
+
+  /** Resident + pending GPU memory allocated solely for procedural buildings and water tiles, in bytes. */
   getBuildingAndWaterGpuBytes(): number {
-    return this.host?.getBuildingAndWaterGpuBytes?.() ?? 0;
+    return this.host?.getBuildingAndWaterGpuBytes?.() ?? this.getEffectiveBuildingAndWaterGpuBytes();
   }
 
   /** Computes per-object `|objectBaseZ - drawnGroundZ|` across active procedural buildings and grounded props. */
@@ -870,9 +963,13 @@ export class ImmersiveMapEndureController {
     this.replacedListeners.clear();
     this.beforeFrameListeners.clear();
     this.buildingTextures = null;
+    this.pendingBuildingTexturesBytes = 0;
     this.buildingTilesMap.clear();
+    this.pendingBuildingBytesMap.clear();
     this.waterTilesMap.clear();
+    this.pendingWaterBytesMap.clear();
     this.dynamicWaterMap.clear();
+    this.pendingDynamicWaterBytesMap.clear();
     this.instancedAssetsMap.clear();
     this.instancedBatchesMap.clear();
     this.kitTileState.destroy();

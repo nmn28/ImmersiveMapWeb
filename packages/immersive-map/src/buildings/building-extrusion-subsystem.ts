@@ -135,6 +135,10 @@ export class BuildingExtrusionSubsystem implements RenderSubsystem {
   private readonly styleGroups = new WeakMap<BuildingTile, GPUBindGroup>();
   private readonly model: Mat4 = new Float64Array(16);
   private readonly composed: Mat4 = new Float64Array(16);
+  private cachedHiddenAppRef: ReadonlySet<bigint | number> | null = null;
+  private cachedHiddenReplacedRef: unknown = null;
+  private cachedHiddenPrimaryRef: ReadonlySet<number> | null = null;
+  private cachedHiddenFeatureIds: ReadonlySet<bigint | number> = new Set();
 
   constructor(
     private readonly device: GPUDevice,
@@ -162,7 +166,7 @@ export class BuildingExtrusionSubsystem implements RenderSubsystem {
    * a tile with buildings left out for a model is another caster.
    */
   get casters(): ShadowCasterKeyPlacement[] {
-    this.hidden.update(this.models.drawnModelIDs);
+    this.hidden.update(this.models.drawnModelIDs, this.hiddenFeatureIds());
     return this.drawn.filter((d) => !d.isFlat).map((d) => this.caster(d));
   }
 
@@ -297,9 +301,38 @@ export class BuildingExtrusionSubsystem implements RenderSubsystem {
 
   /** The working index buffers the frame draws from, made and filled before its passes. */
   prepareGPU(_context: FrameContext, encoder: GPUCommandEncoder): void {
-    this.hidden.update(this.models.drawnModelIDs);
+    this.hidden.update(this.models.drawnModelIDs, this.hiddenFeatureIds());
     for (const { tile } of this.drawn) this.hidden.indices(tile);
     this.copier.encode(encoder);
+  }
+
+  /** Effective OSM/feature IDs hidden from engine extrusions (`appHiddenOsmIds` + `replacedBuildings` + `drawnModelPrimaryOsmIds`). */
+  private hiddenFeatureIds(): ReadonlySet<bigint | number> {
+    const app = this.models.appHiddenOsmIds;
+    const replaced = this.models.replacedBuildings;
+    const primary = this.models.drawnModelPrimaryOsmIds;
+    if (app === this.cachedHiddenAppRef && replaced === this.cachedHiddenReplacedRef && primary === this.cachedHiddenPrimaryRef) {
+      return this.cachedHiddenFeatureIds;
+    }
+    this.cachedHiddenAppRef = app;
+    this.cachedHiddenReplacedRef = replaced;
+    this.cachedHiddenPrimaryRef = primary;
+    if (app.size === 0 && replaced.isEmpty && primary.size === 0) {
+      this.cachedHiddenFeatureIds = app;
+      return app;
+    }
+    if (replaced.isEmpty && primary.size === 0) {
+      this.cachedHiddenFeatureIds = app;
+      return app;
+    }
+    const merged = new Set<bigint | number>(app);
+    for (const id of primary) merged.add(id);
+    for (const ids of replaced.byMapTileZoom.values()) {
+      for (const id of ids) merged.add(id);
+    }
+    for (const id of replaced.globalHiddenIds) merged.add(id);
+    this.cachedHiddenFeatureIds = merged;
+    return merged;
   }
 
   /** A tile's lifts on the GPU, made once for its lifts. */

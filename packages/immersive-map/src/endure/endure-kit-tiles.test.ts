@@ -235,6 +235,11 @@ describe("Pack-building kits (IMKT v1/v2, refcounted LRU, thinning, 600 m cull)"
     expect(endure.getGpuStats().kitModuleRefcountedCount).toBe(0);
     expect(endure.getGpuStats().kitModuleCount).toBe(1);
     expect(endure.getGpuStats().kitModuleEvictionsTotal).toBe(2);
+
+    // D-06: Installing a brand-new refcount=0 module when already at/over budget must NEVER self-evict it.
+    endure.setKitMeshBudgetBytes(100);
+    expect(endure.registerKitModule("mod_fresh", "pal", { vertices: verts, stdIndices: idx })).toBe(true);
+    expect(endure.hasKitModule("mod_fresh")).toBe(true);
   });
 
   test("legacy IMKT v1 load/register/unload tracks kitCpuPackBytes accurately", () => {

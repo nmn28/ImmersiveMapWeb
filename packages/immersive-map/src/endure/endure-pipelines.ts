@@ -64,12 +64,13 @@ function surfaceMaskDepthStencil(format: GPUTextureFormat): GPUDepthStencilState
   };
 }
 
-function depthReadOnly(format: GPUTextureFormat): GPUDepthStencilState {
+function depthReadOnly(format: GPUTextureFormat, depthBias = 0, depthBiasSlopeScale = 0): GPUDepthStencilState {
   return {
     format,
     depthWriteEnabled: false,
     depthCompare: "less-equal",
     stencilWriteMask: 0,
+    ...(depthBias !== 0 || depthBiasSlopeScale !== 0 ? { depthBias, depthBiasSlopeScale } : {}),
   };
 }
 
@@ -506,7 +507,7 @@ export class EndurePipelines {
         vertex: { module: waterMod, entryPoint: "vs_main", buffers: [waterVertexLayout] },
         fragment: { module: waterMod, entryPoint: "fs_main", targets: [{ format: colorFormat, blend: alphaBlend }] },
         primitive: noCull,
-        depthStencil: depthReadOnly(depthStencilFormat),
+        depthStencil: depthReadOnly(depthStencilFormat, -1, -1),
         multisample,
       },
       weatherPrecip: {

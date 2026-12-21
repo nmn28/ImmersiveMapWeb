@@ -153,7 +153,16 @@ describe("No Double Buildings", () => {
     // Uncovered tile stays intact
     expect(state.uncoveredBuildingQuarters({ z: 14, x: 51, y: 100 }, 0b1111)).toBe(0b1111);
 
+    // Multi-zoom descendant suppression (D-02): z15 tile 15/5269/12708 clears the matching
+    // quarter of BOTH z14 parent 14/2634/6354 (bit 1 -> 0b1101) AND z13 grandparent 13/1317/3177 (bit 0 -> 0b1110).
+    state.proceduralCoveredTiles = new Set(["15/5269/12708"]);
+    expect(state.uncoveredBuildingQuarters({ z: 14, x: 2634, y: 6354 }, 0b1111)).toBe(0b1101);
+    expect(state.uncoveredBuildingQuarters({ z: 13, x: 1317, y: 3177 }, 0b1111)).toBe(0b1110);
+    // Sibling z13 tile unaffected
+    expect(state.uncoveredBuildingQuarters({ z: 13, x: 1318, y: 3177 }, 0b1111)).toBe(0b1111);
+
     // Persistent across per-frame reset()
+    state.proceduralCoveredTiles = new Set(["15/100/200", "15/101/200"]);
     state.appHiddenOsmIds = new Set([42n]);
     state.replacedBuildings = new ReplacedBuildings({ 14: [7], 15: [3, 7] });
     expect(state.modelArchiveReplacedOsmIds()).toEqual([3, 7]);
@@ -161,6 +170,53 @@ describe("No Double Buildings", () => {
     expect(state.proceduralCoveredTiles.size).toBe(2);
     expect(state.appHiddenOsmIds.size).toBe(1);
     expect(state.modelArchiveReplacedOsmIds()).toEqual([]);
+  });
+
+  test("evictProceduralBuildingTile clears proceduralCoveredTiles and synchronous pending GPU bytes", () => {
+    const ctrl = new ImmersiveMapEndureController();
+    let syncedCovered: readonly string[] = [];
+    ctrl.attachHost({
+      requestFrame: () => undefined,
+      syncEngineEnvironment: () => undefined,
+      syncHiddenBuildings: (_hidden, covered) => {
+        syncedCovered = [...covered];
+      },
+      syncContinuousRendering: () => undefined,
+      pick: () => null,
+      getGpuBytes: () => 0,
+      onBeforeFrame: () => () => undefined,
+    });
+
+    ctrl.upsertProceduralBuildingTile({
+      key: "15/5269/12708",
+      z: 15,
+      x: 5269,
+      y: 12708,
+      tileLat: 37.4,
+      tileLng: -122.1,
+      vertices: new Float32Array(14 * 3),
+      opaqueIndices: new Uint32Array([0, 1, 2]),
+      contactIndices: new Uint32Array(0),
+    });
+    ctrl.setProceduralCoveredTiles(["15/5269/12708", "15/5270/12708"]);
+    const beforeBytes = ctrl.getEffectiveBuildingAndWaterGpuBytes();
+    expect(beforeBytes).toBeGreaterThan(0);
+
+    ctrl.evictProceduralBuildingTile("15/5269/12708");
+    expect(ctrl.proceduralCoveredTiles.has("15/5269/12708")).toBe(false);
+    expect(ctrl.proceduralCoveredTiles.has("15/5270/12708")).toBe(true);
+    expect(syncedCovered).toEqual(["15/5270/12708"]);
+    expect(ctrl.getEffectiveBuildingAndWaterGpuBytes()).toBe(0);
+
+    // unregisterInstancedAsset removes registered asset
+    ctrl.registerInstancedAsset("prop:bench#0", {
+      vertices: new Float32Array(9 * 3),
+      indices: new Uint32Array([0, 1, 2]),
+    });
+    expect(ctrl.instancedAssets.has("prop:bench#0")).toBe(true);
+    expect(ctrl.unregisterInstancedAsset("prop:bench#0")).toBe(true);
+    expect(ctrl.instancedAssets.has("prop:bench#0")).toBe(false);
+    expect(ctrl.unregisterInstancedAsset("prop:bench#0")).toBe(false);
   });
 });
 
@@ -381,7 +437,7 @@ describe("Endure 3D night shaders, sRGB prop upload, and relief datum grounding"
     expect(kitTilesWgsl).toContain("facadeHash21(windowCell + vec2f(in.instSeed * 100.0, 0.0)) < litShare");
     expect(kitTilesWgsl).toContain("vec2f(floor(horiz / 2.5), floor(max(in.localPos.z, 0.0) / 3.2))");
     expect(kitTilesWgsl).toContain("smoothstep(22.0, 26.0, h)");
-    expect(kitTilesWgsl).toContain("vec3f(0.15, 0.17, 0.22)");
+    expect(kitTilesWgsl).toContain("srgb_to_linear(vec3f(0.08, 0.10, 0.15))");
     expect(kitTilesWgsl).toContain("mix(vec3f(1.0, 0.77, 0.42), vec3f(0.81, 0.89, 1.0)");
     expect(buildingsWgsl).toContain("smoothstep(22.0, 26.0, h)");
     expect(buildingsWgsl).toContain("srgb_to_linear(vec3f(0.08, 0.10, 0.15))");
@@ -391,10 +447,11 @@ describe("Endure 3D night shaders, sRGB prop upload, and relief datum grounding"
     const kitsWgsl = readFileSync(new URL("./endure-kits.wgsl", import.meta.url), "utf8");
     const subsystemTs = readFileSync(new URL("./endure-world-subsystem.ts", import.meta.url), "utf8");
 
-    expect(kitsWgsl).toContain("let nightFill = mix(vec3f(0.55, 0.62, 0.74), vec3f(0.88, 0.92, 1.0), hemi * 0.6 + ndotl * 0.4);");
+    expect(kitsWgsl).toContain("srgb_to_linear(vec3f(0.55, 0.62, 0.74))");
     expect(kitsWgsl).toContain("let nightLight = max(direct + ambient, nightFill * 0.85) + flash;");
     expect(kitsWgsl).toContain("return vec4f(linear_to_srgb(color), tex.a);");
-    expect(subsystemTs).toContain("this.uploadSrgbMipmappedTexture(`endure kit tex ${id}`, mesh.texture)");
+    expect(subsystemTs).toContain("this.acquireSharedInstancedTexture(`endure kit tex ${id}`, mesh.texture)");
+    expect(subsystemTs).toContain("this.uploadSrgbMipmappedTexture(label,");
     expect(subsystemTs).not.toContain("uploadTexture(this.device");
   });
 

@@ -131,4 +131,26 @@ describe("HiddenBuildingIndexBuffers", () => {
     expect(made.filter((b) => b.destroyed).length).toBe(tiles.length - 1);
     expect(made[0]!.destroyed).toBe(false);
   });
+
+  it("hides buildings by OSM feature IDs via withoutModelsAndFeatureIds (D-03)", () => {
+    const featureRanges: Record<string, [number, number]> = { "308145178": [3, 9] };
+    const tile: HiddenBuildingOwner = {
+      isDestroyed: false,
+      contents: {
+        withoutModels: () => undefined,
+        withoutModelsAndFeatureIds: (_models, featureIds) => {
+          const idSet = new Set([...featureIds].map((id) => id.toString()));
+          if (!idSet.has("308145178")) return undefined;
+          const runs = Uint32Array.from([0, 0, 3, 0, 3, 9, 3, 0]);
+          return { runs, indexCount: 6, quarterStarts: new Uint32Array(0), free: () => undefined } as unknown as BuildingIndexLayout;
+        },
+      },
+    };
+    const buffers = new HiddenBuildingIndexBuffers<HiddenBuildingOwner>((_owner, layout) => ({ layout, destroyed: false, destroy() {} }) as unknown as GPUBuffer);
+    buffers.update(new Set(), new Set([308145178n]));
+    expect(kept(buffers.indices(tile)).indices).toEqual([0, 1, 2, 9, 10, 11]);
+    buffers.update(new Set(), new Set());
+    expect(buffers.indices(tile).kind).toBe("whole");
+    expect(Object.keys(featureRanges)).toHaveLength(1);
+  });
 });
