@@ -112,6 +112,7 @@ export class EndureRasterOverlayRenderer {
   private readonly textureLayout: GPUBindGroupLayout;
   private readonly sampler: GPUSampler;
   private pipeline: GPURenderPipeline | undefined;
+  private prewarmPromise: Promise<void> | undefined;
 
   private readonly overlays = new Map<string, OverlayEntry>();
   private readonly tiles = new Map<string, CachedRasterTile>();
@@ -162,23 +163,41 @@ export class EndureRasterOverlayRenderer {
       addressModeU: "clamp-to-edge",
       addressModeV: "clamp-to-edge",
     });
+
+    void this.prewarm();
   }
 
-  private getPipeline(): GPURenderPipeline {
-    if (this.pipeline !== undefined) return this.pipeline;
+  get isPipelineReady(): boolean {
+    return this.pipeline !== undefined;
+  }
+
+  prewarm(): Promise<void> {
+    if (this.pipeline !== undefined) return Promise.resolve();
+    if (this.prewarmPromise !== undefined) return this.prewarmPromise;
     const { device, colorFormat, depthStencilFormat, sampleCount } = this.context;
     const mod = device.createShaderModule({ label: "endure raster overlay", code: rasterOverlaySource });
     const layout = device.createPipelineLayout({ bindGroupLayouts: [this.uniformLayout, this.textureLayout] });
-    this.pipeline = device.createRenderPipeline({
-      label: "endure raster overlay",
-      layout,
-      vertex: { module: mod, entryPoint: "vs_raster", buffers: [rasterVertexLayout] },
-      fragment: { module: mod, entryPoint: "fs_raster", targets: [{ format: colorFormat, blend: alphaBlend }] },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: { format: depthStencilFormat, depthWriteEnabled: false, depthCompare: "always", stencilWriteMask: 0 },
-      multisample: { count: sampleCount },
-    });
-    return this.pipeline;
+    this.prewarmPromise = device
+      .createRenderPipelineAsync({
+        label: "endure raster overlay",
+        layout,
+        vertex: { module: mod, entryPoint: "vs_raster", buffers: [rasterVertexLayout] },
+        fragment: { module: mod, entryPoint: "fs_raster", targets: [{ format: colorFormat, blend: alphaBlend }] },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+        depthStencil: { format: depthStencilFormat, depthWriteEnabled: false, depthCompare: "always", stencilWriteMask: 0 },
+        multisample: { count: sampleCount },
+      })
+      .then((pipeline) => {
+        if (this.destroyed) return;
+        this.pipeline = pipeline;
+        this.onTileReady();
+      })
+      .catch((error: unknown) => {
+        if (!this.destroyed) {
+          console.error(`ImmersiveMap Endure raster overlay pipeline could not compile: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      });
+    return this.prewarmPromise;
   }
 
   /** Reconciles renderer overlay state with the controller's persistent overlay configs. */
@@ -350,8 +369,8 @@ export class EndureRasterOverlayRenderer {
   }
 
   encode(pass: GPURenderPassEncoder): void {
-    if (this.preparedDraws.length === 0 || this.vertexBuffer === null || this.indexBuffer === null) return;
-    pass.setPipeline(this.getPipeline());
+    if (this.pipeline === undefined || this.preparedDraws.length === 0 || this.vertexBuffer === null || this.indexBuffer === null) return;
+    pass.setPipeline(this.pipeline);
     pass.setVertexBuffer(0, this.vertexBuffer);
     pass.setIndexBuffer(this.indexBuffer, "uint32");
     let boundOverlay = "";

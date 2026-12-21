@@ -678,6 +678,25 @@ export class ImmersiveMap {
     return this.renderer.getRenderStats();
   }
 
+  /** True once all Endure WebGPU render pipelines have finished async prewarming. */
+  isEndurePipelinesReady(): boolean {
+    if (this.destroyed || this.recreation !== null) return false;
+    return this.renderer?.isEndurePipelinesReady() ?? false;
+  }
+
+  /**
+   * Resolves once all Endure WebGPU render pipelines have finished async prewarming
+   * (waiting for any in-flight renderer recreation / device-loss recovery first).
+   */
+  async whenEndurePipelinesReady(): Promise<void> {
+    if (this.destroyed) return;
+    while (this.recreation !== null) {
+      await this.recreation;
+      if (this.destroyed) return;
+    }
+    await this.renderer?.whenEndurePipelinesReady();
+  }
+
   /**
    * Triggers a real WebGPU device loss (`device.destroy()`) on the active renderer
    * so apps and tests can verify `onDeviceLost` -> `DeviceRecovery` -> `onDeviceRestored`.

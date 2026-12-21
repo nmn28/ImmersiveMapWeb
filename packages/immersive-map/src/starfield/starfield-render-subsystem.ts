@@ -26,6 +26,42 @@ export interface StarfieldPipelineContext {
 const PARAMS_BYTES = 160;
 const STAR_STRIDE = 32;
 
+interface CachedStarfieldVertexData {
+  readonly starCount: number;
+  readonly data: ReturnType<typeof StarfieldModel.vertexData>;
+}
+
+const STARFIELD_CACHE_LIMIT = 8;
+const starfieldVertexCache = new Map<string, CachedStarfieldVertexData>();
+
+function starfieldCacheKey(config: StarfieldSettings): string {
+  return `${Math.floor(config.starCount)}|${config.sizeMin}|${config.sizeMax}|${config.brightnessMin}|${config.brightnessMax}`;
+}
+
+function getCachedStarVertexData(config: StarfieldSettings): CachedStarfieldVertexData {
+  if (config.starCount <= 0) {
+    return { starCount: 0, data: new Float32Array(0) };
+  }
+  const key = starfieldCacheKey(config);
+  const hit = starfieldVertexCache.get(key);
+  if (hit !== undefined) {
+    starfieldVertexCache.delete(key);
+    starfieldVertexCache.set(key, hit);
+    return hit;
+  }
+  const stars = StarfieldModel.makeStars(config);
+  const entry: CachedStarfieldVertexData = {
+    starCount: stars.length,
+    data: StarfieldModel.vertexData(stars),
+  };
+  if (starfieldVertexCache.size >= STARFIELD_CACHE_LIMIT) {
+    const oldestKey = starfieldVertexCache.keys().next().value;
+    if (oldestKey !== undefined) starfieldVertexCache.delete(oldestKey);
+  }
+  starfieldVertexCache.set(key, entry);
+  return entry;
+}
+
 /**
  * The stars' pipeline, a port of the Swift `StarfieldPipeline`: additive,
  * with `one` for the alpha so coverage accumulates like the colour instead
@@ -89,9 +125,11 @@ export class StarfieldRenderSubsystem implements RenderSubsystem {
   readonly layers: readonly RenderLayer[] = ["starfield"];
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: GPURenderPipeline;
-  /** Undefined when the model is empty (`starCount` 0): the pass is skipped and space still shows. */
+  /** Undefined when the model is empty (`starCount` 0) or lazily deferred while stars are not visible. */
   private starBuffer: GPUBuffer | undefined;
   private starCount = 0;
+  private starsDirty = true;
+  private uploadedStarsKey: string | undefined;
   /** The settings the stars were made by and the frame's projection reads, the frame's own since (`update`). */
   private config: StarfieldSettings;
   private readonly paramsBuffer: GPUBuffer;
@@ -115,27 +153,36 @@ export class StarfieldRenderSubsystem implements RenderSubsystem {
     });
     this.pipeline = makeStarfieldPipeline(gpu, this.layout);
     this.config = config;
-    this.makeStars(config);
+    // Defer generating & uploading the starfield vertex buffer lazily until the first frame
+    // where stars are actually visible (spherical mode with sky visible & starfield enabled).
+    this.starsDirty = true;
     this.paramsBuffer = device.createBuffer({ label: "starfield", size: PARAMS_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.bindGroup = device.createBindGroup({ label: "starfield", layout: this.layout, entries: [{ binding: 0, resource: { buffer: this.paramsBuffer } }] });
   }
 
   /** The stars of `config`, in a buffer of their own, the last ones let go. */
   private makeStars(config: StarfieldSettings): void {
+    const key = starfieldCacheKey(config);
+    if (this.uploadedStarsKey === key && (this.starCount === 0 || this.starBuffer !== undefined)) {
+      this.starsDirty = false;
+      return;
+    }
     this.starBuffer?.destroy();
     this.starBuffer = undefined;
-    const stars = StarfieldModel.makeStars(config);
-    this.starCount = stars.length;
-    if (stars.length === 0) return;
-    const data = StarfieldModel.vertexData(stars);
-    this.starBuffer = this.gpu.device.createBuffer({ label: "starfield stars", size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-    this.gpu.device.queue.writeBuffer(this.starBuffer, 0, data);
+    const cached = getCachedStarVertexData(config);
+    this.starCount = cached.starCount;
+    this.uploadedStarsKey = key;
+    this.starsDirty = false;
+    if (cached.starCount === 0) return;
+    this.starBuffer = this.gpu.device.createBuffer({ label: "starfield stars", size: cached.data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.gpu.device.queue.writeBuffer(this.starBuffer, 0, cached.data);
   }
 
   /**
    * The frame's starfield settings, so a change applies to the open map:
-   * the stars are made again when what they are made of changes (their
-   * count, sizes and brightness), the projection when its planes do.
+   * marks stars dirty when what they are made of changes (their count,
+   * sizes and brightness) so the buffer is rebuilt lazily only when stars
+   * are actually visible, and updates the projection when its planes do.
    */
   private adopt(config: StarfieldSettings): void {
     if (config === this.config) return;
@@ -143,7 +190,17 @@ export class StarfieldRenderSubsystem implements RenderSubsystem {
     this.config = config;
     // The planes and the radius are the frame's: what is left makes the stars.
     const made = (settings: StarfieldSettings) => ({ ...settings, near: 0, far: 0, radiusScale: 0 });
-    if (!deepEqual(made(config), made(previous))) this.makeStars(config);
+    if (!deepEqual(made(config), made(previous))) {
+      if (config.starCount <= 0 && this.starBuffer !== undefined) {
+        this.starBuffer.destroy();
+        this.starBuffer = undefined;
+        this.starCount = 0;
+        this.uploadedStarsKey = starfieldCacheKey(config);
+        this.starsDirty = false;
+      } else {
+        this.starsDirty = true;
+      }
+    }
     if (config.near !== previous.near || config.far !== previous.far) this.projectionAspect = undefined;
   }
 
@@ -167,9 +224,13 @@ export class StarfieldRenderSubsystem implements RenderSubsystem {
   update(context: FrameContext): void {
     this.drawsThisFrame = false;
     const scene = this.state();
-    if (scene !== undefined) this.adopt(scene.settings.scene.starfield);
-    if (scene === undefined || this.starBuffer === undefined || this.starCount === 0) return;
+    if (scene === undefined) return;
+    this.adopt(scene.settings.scene.starfield);
     if (scene.presentation.renderSurfaceMode !== "spherical" || !StarfieldRenderSubsystem.isStarfieldEnabled(scene.settings) || !this.frameShowsSky(scene)) return;
+    if (this.starsDirty) {
+      this.makeStars(this.config);
+    }
+    if (this.starBuffer === undefined || this.starCount === 0) return;
     const aspect = context.drawWidth / context.drawHeight;
     if (this.projectionAspect !== aspect) {
       Matrix.perspectiveMatrix(this.projection, Math.PI / 4, aspect, this.config.near, this.config.far);
@@ -203,6 +264,8 @@ export class StarfieldRenderSubsystem implements RenderSubsystem {
     this.starBuffer?.destroy();
     this.starBuffer = undefined;
     this.starCount = 0;
+    this.uploadedStarsKey = undefined;
+    this.starsDirty = true;
     this.paramsBuffer.destroy();
     this.drawsThisFrame = false;
   }

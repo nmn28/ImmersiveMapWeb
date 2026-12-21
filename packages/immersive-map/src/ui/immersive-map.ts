@@ -1027,6 +1027,8 @@ export class ImmersiveMapRenderer {
       getGpuStats: () => this.endureWorld.getGpuStats(),
       getBuildingAndWaterGpuBytes: () => this.endureWorld.getBuildingAndWaterGpuBytes(),
       debugGroundContactError: () => this.endureWorld.debugGroundContactError(),
+      isPipelinesReady: () => this.isEndurePipelinesReady(),
+      whenPipelinesReady: () => this.whenEndurePipelinesReady(),
       onBeforeFrame: (cb) => this.loop.onBeforeFrame(cb),
     };
     this.endure.attachHost(this.endureHost);
@@ -1603,6 +1605,17 @@ export class ImmersiveMapRenderer {
       tileCount,
       listenerCount,
     };
+  }
+
+  /** True once all Endure WebGPU render pipelines have finished async prewarming. */
+  isEndurePipelinesReady(): boolean {
+    return !this.destroyed && this.endureWorld.isEndurePipelinesReady();
+  }
+
+  /** Resolves once all Endure WebGPU render pipelines have finished async prewarming. */
+  whenEndurePipelinesReady(): Promise<void> {
+    if (this.destroyed) return Promise.resolve();
+    return this.endureWorld.whenEndurePipelinesReady();
   }
 
   /**

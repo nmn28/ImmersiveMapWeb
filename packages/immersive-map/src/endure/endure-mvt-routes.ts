@@ -326,6 +326,7 @@ export class EndureMvtRouteOverlayRenderer {
   private readonly uniformGroup: GPUBindGroup;
   private readonly uniformStaging = new Float32Array(OVERLAY_2D_UNIFORM_BYTES / 4);
   private pipeline: GPURenderPipeline | undefined;
+  private prewarmPromise: Promise<void> | undefined;
 
   private readonly overlays = new Map<string, OverlayEntry>();
   private readonly tiles = new Map<string, CachedMvtTile>();
@@ -375,23 +376,41 @@ export class EndureMvtRouteOverlayRenderer {
       layout: this.uniformLayout,
       entries: [{ binding: 0, resource: { buffer: this.uniformBuffer } }],
     });
+
+    void this.prewarm();
   }
 
-  private getPipeline(): GPURenderPipeline {
-    if (this.pipeline !== undefined) return this.pipeline;
+  get isPipelineReady(): boolean {
+    return this.pipeline !== undefined;
+  }
+
+  prewarm(): Promise<void> {
+    if (this.pipeline !== undefined) return Promise.resolve();
+    if (this.prewarmPromise !== undefined) return this.prewarmPromise;
     const { device, colorFormat, depthStencilFormat, sampleCount } = this.context;
     const mod = device.createShaderModule({ label: "endure 2d overlays", code: overlay2dSource });
     const layout = device.createPipelineLayout({ bindGroupLayouts: [this.uniformLayout] });
-    this.pipeline = device.createRenderPipeline({
-      label: "endure mvt routes",
-      layout,
-      vertex: { module: mod, entryPoint: "vs_overlay_2d", buffers: [overlay2dVertexLayout] },
-      fragment: { module: mod, entryPoint: "fs_overlay_2d", targets: [{ format: colorFormat, blend: alphaBlend }] },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: { format: depthStencilFormat, depthWriteEnabled: false, depthCompare: "always", stencilWriteMask: 0 },
-      multisample: { count: sampleCount },
-    });
-    return this.pipeline;
+    this.prewarmPromise = device
+      .createRenderPipelineAsync({
+        label: "endure mvt routes",
+        layout,
+        vertex: { module: mod, entryPoint: "vs_overlay_2d", buffers: [overlay2dVertexLayout] },
+        fragment: { module: mod, entryPoint: "fs_overlay_2d", targets: [{ format: colorFormat, blend: alphaBlend }] },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+        depthStencil: { format: depthStencilFormat, depthWriteEnabled: false, depthCompare: "always", stencilWriteMask: 0 },
+        multisample: { count: sampleCount },
+      })
+      .then((pipeline) => {
+        if (this.destroyed) return;
+        this.pipeline = pipeline;
+        this.onTileReady();
+      })
+      .catch((error: unknown) => {
+        if (!this.destroyed) {
+          console.error(`ImmersiveMap Endure MVT routes pipeline could not compile: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      });
+    return this.prewarmPromise;
   }
 
   /** Reconciles renderer state with the controller's stored MVT overlays & refresh revisions. */
@@ -657,8 +676,8 @@ export class EndureMvtRouteOverlayRenderer {
   }
 
   encode(pass: GPURenderPassEncoder): void {
-    if (this.indexCount === 0 || this.vertexBuffer === null || this.indexBuffer === null) return;
-    pass.setPipeline(this.getPipeline());
+    if (this.pipeline === undefined || this.indexCount === 0 || this.vertexBuffer === null || this.indexBuffer === null) return;
+    pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.uniformGroup);
     pass.setVertexBuffer(0, this.vertexBuffer);
     pass.setIndexBuffer(this.indexBuffer, "uint32");

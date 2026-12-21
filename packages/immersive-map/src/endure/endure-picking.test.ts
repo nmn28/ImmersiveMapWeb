@@ -107,6 +107,7 @@ function makeFakeGpuDevice(): GPUDevice {
     createPipelineLayout: () => ({}) as GPUPipelineLayout,
     createShaderModule: () => ({}) as GPUShaderModule,
     createRenderPipeline: () => ({}) as GPURenderPipeline,
+    createRenderPipelineAsync: async () => ({}) as GPURenderPipeline,
     createBindGroup: () => ({}) as GPUBindGroup,
     createCommandEncoder: () =>
       ({

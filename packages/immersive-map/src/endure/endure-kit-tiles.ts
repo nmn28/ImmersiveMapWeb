@@ -759,6 +759,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     private readonly fallbackReliefView: GPUTextureView,
     private readonly reliefSampler: GPUSampler,
     private readonly uploadSrgbPalette: (label: string, source: EndureTextureSource) => { readonly texture: GPUTexture; readonly bytes: number },
+    private readonly onTextureDestroy: (texture: GPUTexture) => void = () => undefined,
   ) {
     [this.tileUniformBuffer, this.tileUniformGroup] = this.makeTileUniformBuffer(16);
     this.state.attachGpuSink(this);
@@ -1000,6 +1001,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
   encodeWorld(pass: GPURenderPassEncoder, frameGroup: GPUBindGroup): void {
     if (this.scheduled.length === 0) return;
     const p = this.pipelines.pipelines;
+    if (p === undefined) return;
     pass.setStencilReference(TileSourceStencilPriority.surfaceMaskBit);
 
     // Pass 1: standard lit submeshes (`kForceNightLit = false`)
@@ -1049,7 +1051,9 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
 
   encodeShadow(pass: GPURenderPassEncoder, shadowFrameGroup: GPUBindGroup): void {
     if (this.scheduled.length === 0) return;
-    pass.setPipeline(this.pipelines.pipelines.kitTileShadow);
+    const p = this.pipelines.pipelines;
+    if (p === undefined) return;
+    pass.setPipeline(p.kitTileShadow);
     pass.setBindGroup(0, shadowFrameGroup);
     pass.setBindGroup(2, this.pipelines.emptyGroup);
     for (const item of this.scheduled) {
@@ -1076,7 +1080,10 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     this.state.attachGpuSink(null);
     this.tileUniformBuffer.destroy();
     this.tileUniformBytes = 0;
-    for (const p of this.gpuPalettes.values()) p.texture.destroy();
+    for (const p of this.gpuPalettes.values()) {
+      this.onTextureDestroy(p.texture);
+      p.texture.destroy();
+    }
     this.gpuPalettes.clear();
     for (const m of this.gpuModules.values()) destroyGpuKitModule(m);
     this.gpuModules.clear();
@@ -1093,6 +1100,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     const desired = this.state.palettes;
     for (const [id, existing] of this.gpuPalettes) {
       if (!desired.has(id)) {
+        this.onTextureDestroy(existing.texture);
         existing.texture.destroy();
         this.gpuPalettes.delete(id);
       }
@@ -1100,7 +1108,10 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     for (const [id, stored] of desired) {
       const existing = this.gpuPalettes.get(id);
       if (existing !== undefined && existing.revision === stored.revision) continue;
-      existing?.texture.destroy();
+      if (existing !== undefined) {
+        this.onTextureDestroy(existing.texture);
+        existing.texture.destroy();
+      }
       const uploaded = this.uploadSrgbPalette(`endure kit palette ${id}`, stored.source);
       const bindGroup = this.device.createBindGroup({
         label: `endure kit palette ${id}`,

@@ -202,6 +202,8 @@ export interface EndureControllerRuntimeHost {
   readonly getGpuStats?: () => EndureGpuStats;
   readonly getBuildingAndWaterGpuBytes?: () => number;
   readonly debugGroundContactError?: () => EndureGroundContactErrorReport;
+  readonly isPipelinesReady?: () => boolean;
+  readonly whenPipelinesReady?: () => Promise<void>;
   readonly onBeforeFrame: (cb: (dtSec: number, nowSec: number) => void) => () => void;
 }
 
@@ -940,6 +942,16 @@ export class ImmersiveMapEndureController {
   /** Resident + pending GPU memory allocated solely for procedural buildings and water tiles, in bytes. */
   getBuildingAndWaterGpuBytes(): number {
     return this.host?.getBuildingAndWaterGpuBytes?.() ?? this.getEffectiveBuildingAndWaterGpuBytes();
+  }
+
+  /** True once all Endure WebGPU render pipelines have finished async prewarming. */
+  isPipelinesReady(): boolean {
+    return this.host?.isPipelinesReady?.() ?? false;
+  }
+
+  /** Resolves once all Endure WebGPU render pipelines have finished async prewarming. */
+  whenPipelinesReady(): Promise<void> {
+    return this.host?.whenPipelinesReady?.() ?? Promise.resolve();
   }
 
   /** Computes per-object `|objectBaseZ - drawnGroundZ|` across active procedural buildings and grounded props. */

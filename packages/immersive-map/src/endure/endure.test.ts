@@ -21,6 +21,9 @@ import {
   ENDURE_DEFAULT_CULL_DISTANCE_METERS,
   flatWorldToGeo,
   geoToFlatWorld,
+  isTileAabbVisibleInClip,
+  parseTilePropKey,
+  partitionAndSortTileQuarters,
   propDensityShare,
   propThinnedCount,
   rayIntersectAabb,
@@ -30,6 +33,16 @@ import {
   reliefLiftWorldZ,
   reliefZFromMetres,
   resolveInstanceMaxDistance,
+  TILE_PROP_FULL_DENSITY_ZOOM,
+  TILE_PROP_MAXIMUM_PER_TILE,
+  TILE_PROP_MINIMUM_ZOOM,
+  TILE_PROP_NEAR_DETAIL_ZOOM,
+  tileAabbWithinXyDistance,
+  tileCenterGeo,
+  tilePropDensityShare,
+  tilePropDetailLevel,
+  tilePropQuarterDrawnCount,
+  treeInstancePriority,
   writeEndureInstanceRecord,
   writeTileModelUniform,
 } from "./endure-math.ts";
@@ -552,5 +565,73 @@ describe("Endure 3D night shaders, sRGB prop upload, and relief datum grounding"
     const waterWgsl = readFileSync(new URL("./endure-water.wgsl", import.meta.url), "utf8");
     expect(waterWgsl).toContain("in.materialId == 48u");
     expect(waterWgsl).toContain("vec3f(0.22, 0.19, 0.16)");
+  });
+
+  test("Step 2B upstream tree quarter runs, smooth 2^(z-fullDensityZoom) share, detail 0/1 & maximumPerTile=4000", () => {
+    expect(TILE_PROP_MINIMUM_ZOOM).toBe(14.0);
+    expect(TILE_PROP_FULL_DENSITY_ZOOM).toBe(18.2);
+    expect(TILE_PROP_NEAR_DETAIL_ZOOM).toBe(16.5);
+    expect(TILE_PROP_MAXIMUM_PER_TILE).toBe(4000);
+
+    expect(tilePropDensityShare(250, 13.99)).toBe(0);
+    const share159 = tilePropDensityShare(250, 15.9);
+    const share161 = tilePropDensityShare(250, 16.1);
+    const share162 = tilePropDensityShare(250, 16.2);
+    const share172 = tilePropDensityShare(250, 17.2);
+    const share182 = tilePropDensityShare(250, 18.2);
+    expect(share159).toBeCloseTo(Math.pow(2, 15.9 - 18.2), 5);
+    expect(share161).toBeCloseTo(Math.pow(2, 16.1 - 18.2), 5);
+    expect(share162).toBeCloseTo(0.25, 5);
+    expect(share172).toBeCloseTo(0.5, 5);
+    expect(share182).toBe(1.0);
+    expect(share161).toBeGreaterThan(share159);
+    expect(share161 - share159).toBeLessThan(0.12);
+
+    expect(tilePropDetailLevel(16.49)).toBe(1);
+    expect(tilePropDetailLevel(16.5)).toBe(0);
+    expect(tilePropQuarterDrawnCount(100, share162)).toBe(25);
+    expect(tilePropQuarterDrawnCount(100, share172)).toBe(50);
+    expect(tilePropQuarterDrawnCount(100, 0.001)).toBe(1);
+    expect(tilePropQuarterDrawnCount(0, 1.0)).toBe(0);
+
+    expect(parseTilePropKey("tile_props:15/5268/12708:oak")).toEqual({ z: 15, x: 5268, y: 12708 });
+    expect(parseTilePropKey("london_trees")).toBeNull();
+
+    const tile = { z: 15, x: 5268, y: 12708 };
+    const { lat, lng } = tileCenterGeo(tile.z, tile.x, tile.y);
+    const raw = Array.from({ length: 4400 }, (_, i) => ({
+      lng: lng + ((i & 1) === 0 ? -0.0004 : 0.0004) + Math.floor(i / 4) * 1e-7,
+      lat: lat + ((i & 2) === 0 ? 0.0004 : -0.0004) + Math.floor(i / 4) * 1e-7,
+      maxDistanceMeters: 250,
+    }));
+    const { quarters, quarterStarts } = partitionAndSortTileQuarters(tile, raw, TILE_PROP_MAXIMUM_PER_TILE);
+    expect(quarterStarts[4]).toBe(4000);
+    for (let q = 0; q < 4; q++) {
+      expect(quarters[q]!.length).toBe(1000);
+      for (let j = 1; j < quarters[q]!.length; j++) {
+        const a = treeInstancePriority(quarters[q]![j - 1]!.lng, quarters[q]![j - 1]!.lat);
+        const b = treeInstancePriority(quarters[q]![j]!.lng, quarters[q]![j]!.lat);
+        expect(a[0]).toBeLessThanOrEqual(b[0]);
+      }
+    }
+  });
+
+  test("Step 2B tight 8-corner AABB quarter culling rejects off-screen and accepts on-screen quarters", () => {
+    // Orthographic clip matrix mapping [-100, 100] x [-100, 100] x [0, 100] -> NDC [-1, 1] x [-1, 1] x [0, 1].
+    const pvTile = new Float64Array([
+      0.01, 0, 0, 0,
+      0, 0.01, 0, 0,
+      0, 0, 0.01, 0,
+      0, 0, 0, 1,
+    ]);
+    expect(isTileAabbVisibleInClip(pvTile, -20, -20, 0, 40, 40, 15, 0)).toBe(true);
+    expect(tileAabbWithinXyDistance(0, 0, -20, -20, 40, 40, 600)).toBe(true);
+
+    // Off-screen to the right (x in [150, 350] => clip x > w).
+    expect(isTileAabbVisibleInClip(pvTile, 150, -20, 0, 350, 40, 15, 0)).toBe(false);
+
+    // Distant beyond 600 m XY distance.
+    expect(tileAabbWithinXyDistance(0, 0, 700, -20, 900, 40, 600)).toBe(false);
+    expect(tileAabbWithinXyDistance(200, 0, 700, -20, 900, 40, 600)).toBe(true);
   });
 });

@@ -217,8 +217,8 @@ export interface EndureBuiltPipelines {
 }
 
 /**
- * Owns all bind group layouts, samplers, and lazily built WebGPU render
- * pipelines for the 6 Endure world shaders.
+ * Owns all bind group layouts, samplers, and asynchronously prewarmed WebGPU
+ * render pipelines for the Endure world shaders.
  */
 export class EndurePipelines {
   readonly buildingFrameLayout: GPUBindGroupLayout;
@@ -241,6 +241,8 @@ export class EndurePipelines {
   readonly nearestSampler: GPUSampler;
   readonly repeatSampler: GPUSampler;
   private built: EndureBuiltPipelines | undefined;
+  private prewarmPromise: Promise<void> | undefined;
+  private destroyed = false;
 
   constructor(private readonly context: TilePipelineContext) {
     const { device } = context;
@@ -384,30 +386,46 @@ export class EndurePipelines {
     });
   }
 
-  get pipelines(): EndureBuiltPipelines {
-    if (this.built !== undefined) return this.built;
+  /** Whether all 17 Endure world render pipelines have finished compiling. */
+  get isReady(): boolean {
+    return this.built !== undefined;
+  }
+
+  /** The compiled Endure render pipelines, or `undefined` while async prewarming is still in flight. */
+  get pipelines(): EndureBuiltPipelines | undefined {
+    return this.built;
+  }
+
+  /**
+   * Builds all 17 Endure world render pipelines asynchronously via
+   * `createRenderPipelineAsync` so no frame stalls on synchronous compilation.
+   */
+  prewarm(onReady?: () => void): Promise<void> {
+    if (this.built !== undefined) return Promise.resolve();
+    if (this.prewarmPromise !== undefined) return this.prewarmPromise;
     const { device } = this.context;
     const d = this.descriptors();
-    this.built = {
-      buildingOpaque: device.createRenderPipeline(d.buildingOpaque),
-      buildingContact: device.createRenderPipeline(d.buildingContact),
-      buildingShadow: device.createRenderPipeline(d.buildingShadow),
-      kitOpaque: device.createRenderPipeline(d.kitOpaque),
-      kitShadow: device.createRenderPipeline(d.kitShadow),
-      kitTileStd: device.createRenderPipeline(d.kitTileStd),
-      kitTileNight: device.createRenderPipeline(d.kitTileNight),
-      kitTileShadow: device.createRenderPipeline(d.kitTileShadow),
-      water: device.createRenderPipeline(d.water),
-      weatherPrecip: device.createRenderPipeline(d.weatherPrecip),
-      weatherClouds: device.createRenderPipeline(d.weatherClouds),
-      weatherLightning: device.createRenderPipeline(d.weatherLightning),
-      overlayRoute: device.createRenderPipeline(d.overlayRoute),
-      overlayVolume: device.createRenderPipeline(d.overlayVolume),
-      postSsao: device.createRenderPipeline(d.postSsao),
-      postBloomBlur: device.createRenderPipeline(d.postBloomBlur),
-      postBloomComposite: device.createRenderPipeline(d.postBloomComposite),
-    };
-    return this.built;
+    const keys = Object.keys(d) as (keyof EndureBuiltPipelines)[];
+    this.prewarmPromise = Promise.all(keys.map((key) => device.createRenderPipelineAsync(d[key])))
+      .then((compiled) => {
+        if (this.destroyed) return;
+        const made = {} as Record<keyof EndureBuiltPipelines, GPURenderPipeline>;
+        keys.forEach((key, i) => {
+          made[key] = compiled[i]!;
+        });
+        this.built = made;
+        onReady?.();
+      })
+      .catch((error: unknown) => {
+        if (!this.destroyed) {
+          console.error(`ImmersiveMap Endure pipelines could not compile: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      });
+    return this.prewarmPromise;
+  }
+
+  destroy(): void {
+    this.destroyed = true;
   }
 
   private descriptors(): Record<keyof EndureBuiltPipelines, GPURenderPipelineDescriptor> {

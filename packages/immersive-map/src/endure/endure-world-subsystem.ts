@@ -60,6 +60,9 @@ import {
   computeVertexAabb,
   flatWorldToGeo,
   geoToFlatWorld,
+  isTileAabbVisibleInClip,
+  parseTilePropKey,
+  partitionAndSortTileQuarters,
   propDensityShare,
   propThinnedCount,
   rayIntersectAabb,
@@ -69,7 +72,14 @@ import {
   reliefZFromMetres,
   resolveInstanceMaxDistance,
   screenPointToWorldRay,
+  TILE_PROP_MAXIMUM_PER_TILE,
+  tileAabbWithinXyDistance,
+  tileCenterGeo,
+  tilePropDensityShare,
+  tilePropDetailLevel,
+  tilePropQuarterDrawnCount,
   writeEndureInstanceRecord,
+  writeTileLocalInstanceRecord,
   writeTileModelUniform,
   type InstancedBatchBounds,
   type LocalAabb,
@@ -211,6 +221,7 @@ interface GpuWaterTile {
 }
 
 interface SharedInstancedTexture {
+  readonly id: number;
   readonly key: string;
   readonly texture: GPUTexture;
   readonly group: GPUBindGroup;
@@ -219,6 +230,8 @@ interface SharedInstancedTexture {
 }
 
 interface GpuInstancedAsset {
+  readonly meshId: number;
+  readonly texSortId: number;
   readonly assetId: string;
   readonly revision: number;
   readonly vertexBuffer: GPUBuffer;
@@ -233,6 +246,36 @@ interface GpuInstancedAsset {
   readonly gpuBytes: number;
 }
 
+interface TilePropCameraSlot {
+  readonly key: string;
+  readonly id: number;
+  readonly camWorldBuffer: GPUBuffer;
+  readonly camWorldGroup: GPUBindGroup;
+  readonly camNearBuffer: GPUBuffer;
+  readonly camNearGroup: GPUBindGroup;
+  readonly camFarBuffer: GPUBuffer;
+  readonly camFarGroup: GPUBindGroup;
+  lastComputedFrame: number;
+  lastWorldUploadedFrame: number;
+  lastShadowUploadedFrame: number;
+  readonly eyeLocal: [number, number, number];
+  readonly pvTile: Mat4;
+  readonly nearLightPvTile: Mat4;
+  readonly farLightPvTile: Mat4;
+  hasNearLightPv: boolean;
+  hasFarLightPv: boolean;
+}
+
+interface SortedPropDraw {
+  texSortId: number;
+  meshId: number;
+  camId: number;
+  asset: GpuInstancedAsset | null;
+  camGroup: GPUBindGroup | null;
+  instGroup: GPUBindGroup | null;
+  instanceCount: number;
+}
+
 interface VisibleInstancePickEntry {
   readonly batchKey: string;
   readonly assetId: string;
@@ -245,9 +288,38 @@ interface VisibleInstancePickEntry {
   readonly radiusWorld: number;
 }
 
+interface TilePropQuarterGpu {
+  readonly count: number;
+  readonly buffer: GPUBuffer;
+  readonly group: GPUBindGroup;
+  readonly aabbMinX: number;
+  readonly aabbMinY: number;
+  readonly aabbMinZ: number;
+  readonly aabbMaxX: number;
+  readonly aabbMaxY: number;
+  readonly aabbMaxZ: number;
+  readonly gpuBytes: number;
+  readonly instances: readonly EndureInstanceInput[];
+}
+
+interface TilePropBatchGpu {
+  readonly tile: { readonly z: number; readonly x: number; readonly y: number };
+  readonly tileLat: number;
+  readonly tileLng: number;
+  readonly camKey: string;
+  readonly quarterStarts: readonly [number, number, number, number, number];
+  quarters: [TilePropQuarterGpu | null, TilePropQuarterGpu | null, TilePropQuarterGpu | null, TilePropQuarterGpu | null];
+  builtFootprintsKey: string;
+  builtBuildingsKey: string;
+  builtReliefKey: string;
+  quarterGpuBytes: number;
+}
+
 interface GpuInstancedBatch {
   readonly batchKey: string;
   assetId: string;
+  lod1AssetId: string;
+  activeDetailLevel: 0 | 1;
   revision: number;
   boundsAssetRevision: number;
   bounds: InstancedBatchBounds;
@@ -259,6 +331,7 @@ interface GpuInstancedBatch {
   casterCapacity: number;
   casterGroup: GPUBindGroup;
   casterCount: number;
+  tileProp: TilePropBatchGpu | null;
   gpuBytes: number;
 }
 
@@ -273,8 +346,8 @@ interface GpuDrapedRouteDraw {
 
 const DEG2RAD = Math.PI / 180;
 const INSTANCE_FLOATS = ENDURE_KIT_INSTANCE_BYTES / 4;
-const MAX_BUILDING_TILE_UPLOADS_PER_FRAME = 2;
-const MAX_BUILDING_TILE_UPLOAD_MS = 6;
+const MAX_BUILDING_TILE_UPLOADS_PER_FRAME = 1;
+const MAX_BUILDING_TILE_UPLOAD_MS = 3;
 const MAX_BUILDING_TILE_UPLOAD_BYTES = 8 * 1024 * 1024;
 const MAX_INSTANCED_ASSET_TEXTURE_UPLOADS_PER_FRAME = 2;
 const MAX_INSTANCED_ASSET_UPLOAD_MS = 5;
@@ -369,7 +442,12 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private buildingWorldGroup: GPUBindGroup;
   private buildingNearShadowGroup: GPUBindGroup;
   private buildingFarShadowGroup: GPUBindGroup;
-  private srgbMip: { readonly pipeline: GPURenderPipeline; readonly layout: GPUBindGroupLayout; readonly sampler: GPUSampler } | undefined;
+  private readonly srgbMipLayout: GPUBindGroupLayout;
+  private readonly srgbMipSampler: GPUSampler;
+  private srgbMipPipelineState: GPURenderPipeline | undefined;
+  private readonly srgbMipPromise: Promise<void>;
+  private readonly pendingSrgbMips = new Map<GPUTexture, { readonly label: string; readonly levels: number }>();
+  private readonly pipelinesReadyPromise: Promise<void>;
   private frameCounter = 0;
 
   private readonly kitWorldGroup: GPUBindGroup;
@@ -382,8 +460,21 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private readonly waterTiles = new Map<string, GpuWaterTile>();
   private readonly dynamicWaterTiles = new Map<string, GpuWaterTile>();
   private readonly sharedInstancedTextures = new Map<string, SharedInstancedTexture>();
+  private nextSharedTextureId = 1;
+  private nextInstancedMeshId = 1;
   private readonly instancedAssets = new Map<string, GpuInstancedAsset>();
   private readonly instancedBatches = new Map<string, GpuInstancedBatch>();
+  private readonly tilePropCameras = new Map<string, TilePropCameraSlot>();
+  private nextTilePropCameraId = 1;
+  private readonly sortedPropDrawPool: SortedPropDraw[] = [];
+  private sortedPropDrawPoolCursor = 0;
+  private readonly sortedPropWorldDraws: SortedPropDraw[] = [];
+  private readonly sortedPropNearShadowDraws: SortedPropDraw[] = [];
+  private readonly sortedPropFarShadowDraws: SortedPropDraw[] = [];
+  private drawnInstancedPropCountLastFrame = 0;
+  private drawnInstancedTriangleCountLastFrame = 0;
+  private instancedBatchRebuildsTotalCount = 0;
+  private readonly tileModelMatScratch: Mat4 = new Float64Array(16);
   private visiblePickProps: VisibleInstancePickEntry[] = [];
   private readonly pickRecordScratch = new Float32Array(INSTANCE_FLOATS);
   private readonly pickModelScratch: Mat4 = new Float64Array(16);
@@ -428,7 +519,32 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.pipelines = new EndurePipelines(context);
     this.rasterOverlays = new EndureRasterOverlayRenderer(context, onAsyncOverlayReady);
     this.mvtRouteOverlays = new EndureMvtRouteOverlayRenderer(context, onAsyncOverlayReady);
-    this.userLocationOverlay = new EndureUserLocationRenderer(context);
+    this.userLocationOverlay = new EndureUserLocationRenderer(context, onAsyncOverlayReady);
+
+    this.srgbMipLayout = device.createBindGroupLayout({
+      label: "endure srgb mip",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+      ],
+    });
+    this.srgbMipSampler = device.createSampler({ label: "endure srgb mip", minFilter: "linear", magFilter: "linear" });
+    this.srgbMipPromise = this.prewarmSrgbMip();
+
+    // Prewarm ALL Endure render pipelines asynchronously immediately on creation
+    // (before 3D is toggled on) so toggling 3D never stalls a frame.
+    this.pipelinesReadyPromise = Promise.all([
+      this.pipelines.prewarm(() => {
+        if (this.destroyed) return;
+        this.shadowGeometryRevision += 1;
+        this.shadowSentinel = null;
+        this.requestFrameCallback();
+      }),
+      this.srgbMipPromise,
+      this.rasterOverlays.prewarm(),
+      this.mvtRouteOverlays.prewarm(),
+      this.userLocationOverlay.prewarm(),
+    ]).then(() => undefined);
 
     this.envUniformBuffer = device.createBuffer({
       label: "endure environment",
@@ -512,6 +628,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       this.fallbackReliefView,
       this.pipelines.linearSampler,
       (label, source) => this.uploadSrgbMipmappedTexture(label, source),
+      (tex) => {
+        this.pendingSrgbMips.delete(tex);
+      },
     );
 
     this.waterFrameGroup = device.createBindGroup({
@@ -595,6 +714,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     if (this.destroyed) {
       return { bufferCount: 0, textureCount: 0, tileCount: 0 };
     }
+    if (this.controller.environment.bloomStrength <= 0.001) {
+      this.releaseBloomTextures();
+    }
     const kitCounts = this.kitTilesRenderer.getGpuResourceCounts();
     const rasterCounts = this.rasterOverlays.getGpuResourceCounts();
     const mvtCounts = this.mvtRouteOverlays.getGpuResourceCounts();
@@ -615,7 +737,16 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     }
     bufferCount += (this.waterTiles.size + this.dynamicWaterTiles.size) * 4;
     bufferCount += this.instancedAssets.size * 2;
-    bufferCount += this.instancedBatches.size * 2;
+    bufferCount += this.tilePropCameras.size * 3;
+    for (const batch of this.instancedBatches.values()) {
+      if (batch.tileProp !== null) {
+        for (const q of batch.tileProp.quarters) {
+          if (q !== null) bufferCount += 1;
+        }
+      } else {
+        bufferCount += 2;
+      }
+    }
 
     // 3 fallback textures created in constructor (defaultWhiteTex + defaultBlackTex + fallbackReliefTex)
     let textureCount = 3 + kitCounts.textureCount + rasterCounts.textureCount + mvtCounts.textureCount + userLocCounts.textureCount;
@@ -665,6 +796,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     for (const shared of this.sharedInstancedTextures.values()) propsAndOtherBytes += shared.bytes;
     for (const asset of this.instancedAssets.values()) propsAndOtherBytes += asset.gpuBytes;
     for (const batch of this.instancedBatches.values()) propsAndOtherBytes += batch.gpuBytes;
+    propsAndOtherBytes += this.tilePropCameras.size * ENDURE_KIT_CAMERA_BYTES * 3;
     for (const route of this.routeDraws) propsAndOtherBytes += route.gpuBytes;
     const totalBytes = buildingAndWaterBytes + kitPaletteBytes + kitModuleBytes + kitTileInstanceBytes + propsAndOtherBytes;
     return {
@@ -694,12 +826,31 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
   /**
    * Total Endure instanced prop/tree instances actively scheduled for drawing in the last frame
-   * (after distance/frustum culling and archive-model footprint suppression).
+   * (after distance/frustum culling, zoom thinning, and building/archive-model suppression).
    */
   drawnInstancedPropCount(): number {
-    let total = 0;
-    for (const batch of this.instancedBatches.values()) total += batch.visibleCount;
-    return total;
+    return this.drawnInstancedPropCountLastFrame;
+  }
+
+  /**
+   * Total Endure instanced prop/tree triangles scheduled for drawing in the last frame
+   * (reflects detail 0 vs detail 1 `_lod1` mesh triangle counts).
+   */
+  drawnInstancedTriangleCount(): number {
+    return this.drawnInstancedTriangleCountLastFrame;
+  }
+
+  /**
+   * Cumulative number of static GPU instance buffer builds/rebuilds for tile prop batches.
+   * Must stay constant (0 per-frame rebuilds) during steady-state panning and zooming.
+   */
+  instancedBatchRebuildsTotal(): number {
+    return this.instancedBatchRebuildsTotalCount;
+  }
+
+  /** Number of unique deduplicated GPU textures shared by registered instanced prop assets. */
+  sharedInstancedTextureCount(): number {
+    return this.sharedInstancedTextures.size;
   }
 
   /** Screen-space hit-test against visible filtered secondary MVT routes. */
@@ -707,22 +858,42 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     return this.mvtRouteOverlays.pickRoutes(screenX, screenY, radiusPx);
   }
 
+  /** True once all Endure WebGPU render pipelines (17 world + sRGB mip + raster + MVT routes + user location) have compiled. */
+  isEndurePipelinesReady(): boolean {
+    return (
+      !this.destroyed &&
+      this.pipelines.isReady &&
+      this.srgbMipPipelineState !== undefined &&
+      this.rasterOverlays.isPipelineReady &&
+      this.mvtRouteOverlays.isPipelineReady &&
+      this.userLocationOverlay.isPipelineReady
+    );
+  }
+
+  /** Resolves once all Endure WebGPU render pipelines have finished async prewarming. */
+  whenEndurePipelinesReady(): Promise<void> {
+    return this.pipelinesReadyPromise;
+  }
+
   /** Optional static shadow caster sentinel for `ShadowFrameRuntime.plan`. */
   get staticShadowCasterSentinel(): ShadowCasterKeyPlacement | null {
-    return this.activeHasShadowCasters ? this.shadowSentinel : null;
+    return this.pipelines.isReady && this.activeHasShadowCasters ? this.shadowSentinel : null;
   }
 
   /** True when wind-swaying kits or dynamic casters require shadow map redraw this frame. */
   get hasDynamicShadowCasters(): boolean {
-    return this.activeHasDynamicShadowCasters;
+    return this.pipelines.isReady && this.activeHasDynamicShadowCasters;
   }
 
   /** Returns the `FrameSetup.endurePost` hook when SSAO or emissive bloom is active, else `undefined`. */
   postProcessSetup(isFlat = this.isFlatThisFrame): FrameSetup["endurePost"] {
-    if (!isFlat) return undefined;
     const env = this.controller.environment;
     const hasSsao = env.ssaoStrength > 0.001;
     const hasBloom = env.bloomStrength > 0.001;
+    if (!isFlat || (!hasSsao && !hasBloom) || !hasBloom) {
+      this.releaseBloomTextures();
+    }
+    if (!isFlat || !this.pipelines.isReady) return undefined;
     if (!hasSsao && !hasBloom) return undefined;
     return {
       needsSceneDepth: hasSsao,
@@ -734,6 +905,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     const frame = this.input();
     this.lastInput = frame ?? null;
     this.isFlatThisFrame = frame !== undefined && frame.renderSurfaceMode === "flat";
+    if (!this.isFlatThisFrame || this.controller.environment.bloomStrength <= 0.001) {
+      this.releaseBloomTextures();
+    }
     this.visiblePickProps = [];
     this.activeHasShadowCasters = false;
     this.activeHasDynamicShadowCasters = false;
@@ -1031,8 +1205,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     if (!this.isFlatThisFrame) return;
     const hasContact = this.hasAnyContactShadows();
     const hasWater = this.waterTiles.size > 0 || this.dynamicWaterTiles.size > 0;
-    const hasKits = this.hasAnyVisibleKits();
-    if (hasContact || hasWater || hasKits) {
+    if (hasContact || hasWater) {
       availability.sceneModelsEnabled = true;
     }
     if (this.routeDraws.length > 0 || this.volumeIndexCount > 0) {
@@ -1055,7 +1228,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       return;
     }
 
-    if (!this.isFlatThisFrame) return;
+    if (!this.isFlatThisFrame || !this.pipelines.isReady) return;
 
     const shadowSlot = ShadowCascadeAtlas.slotOfCasterLayer(layer);
     if (shadowSlot !== undefined) {
@@ -1066,13 +1239,13 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     if (layer === "buildingExtrusion") {
       this.encodeProceduralBuildingsOpaque(pass);
       this.kitTilesRenderer.encodeWorld(pass, this.kitWorldGroup);
+      this.encodeInstancedKits(pass);
       return;
     }
 
     if (layer === "sceneModels") {
       this.encodeProceduralBuildingsContact(pass);
       this.encodeWater(pass);
-      this.encodeInstancedKits(pass);
       return;
     }
 
@@ -1659,6 +1832,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.pipelines.destroy();
+    this.pendingSrgbMips.clear();
     this.rasterOverlays.destroy();
     this.mvtRouteOverlays.destroy();
     this.userLocationOverlay.destroy();
@@ -1682,13 +1857,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.bloomHUniformBuffer.destroy();
     this.bloomVUniformBuffer.destroy();
     this.bloomCompUniformBuffer.destroy();
-    this.bloomTexA?.destroy();
-    this.bloomTexB?.destroy();
-    this.bloomTexA = null;
-    this.bloomTexB = null;
-    this.bloomWidth = 0;
-    this.bloomHeight = 0;
-    this.postGpuBytes = 0;
+    this.releaseBloomTextures();
     this.defaultWhiteTex.destroy();
     this.defaultBlackTex.destroy();
     this.fallbackReliefTex.destroy();
@@ -1712,10 +1881,22 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     for (const shared of this.sharedInstancedTextures.values()) shared.texture.destroy();
     this.sharedInstancedTextures.clear();
     for (const batch of this.instancedBatches.values()) {
-      batch.buffer.destroy();
-      batch.casterBuffer.destroy();
+      destroyInstancedBatch(batch);
     }
     this.instancedBatches.clear();
+    for (const camSlot of this.tilePropCameras.values()) {
+      camSlot.camWorldBuffer.destroy();
+      camSlot.camNearBuffer.destroy();
+      camSlot.camFarBuffer.destroy();
+    }
+    this.tilePropCameras.clear();
+    this.sortedPropWorldDraws.length = 0;
+    this.sortedPropNearShadowDraws.length = 0;
+    this.sortedPropFarShadowDraws.length = 0;
+    this.sortedPropDrawPool.length = 0;
+    this.sortedPropDrawPoolCursor = 0;
+    this.drawnInstancedPropCountLastFrame = 0;
+    this.drawnInstancedTriangleCountLastFrame = 0;
     this.visiblePickProps = [];
     this.lastInput = null;
     this.shadowSentinel = null;
@@ -1728,8 +1909,14 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private syncBuildingTextures(): void {
     const tex = this.controller.proceduralBuildingTextures;
     if (tex === null || tex.revision === this.buildingTexturesRevision) return;
-    this.paletteTex?.destroy();
-    this.facadeAtlasTex?.destroy();
+    if (this.paletteTex !== null) {
+      this.pendingSrgbMips.delete(this.paletteTex);
+      this.paletteTex.destroy();
+    }
+    if (this.facadeAtlasTex !== null) {
+      this.pendingSrgbMips.delete(this.facadeAtlasTex);
+      this.facadeAtlasTex.destroy();
+    }
     const p = this.uploadSrgbMipmappedTexture("endure building palette", tex.palette);
     const f = this.uploadSrgbMipmappedTexture("endure facade atlas", tex.facadeAtlas);
     this.paletteTex = p.texture;
@@ -2053,7 +2240,12 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         });
       }
       const aabb = computeVertexAabb(mesh.vertices, 9);
+      const meshId = this.nextInstancedMeshId++;
+      const texSortId =
+        sharedTexture !== null ? sharedTexture.id : texture !== null ? (0x80000000 | meshId) >>> 0 : 0;
       this.instancedAssets.set(id, {
+        meshId,
+        texSortId,
         assetId: id,
         revision: stored.revision,
         vertexBuffer,
@@ -2096,6 +2288,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         ],
       });
       const entry: SharedInstancedTexture = {
+        id: this.nextSharedTextureId++,
         key: resolved.key,
         texture: up.texture,
         group,
@@ -2123,12 +2316,237 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     if (asset.sharedTexture !== null) {
       asset.sharedTexture.refCount -= 1;
       if (asset.sharedTexture.refCount <= 0) {
+        this.pendingSrgbMips.delete(asset.sharedTexture.texture);
         asset.sharedTexture.texture.destroy();
         this.sharedInstancedTextures.delete(asset.sharedTexture.key);
       }
-    } else {
-      asset.texture?.destroy();
+    } else if (asset.texture !== null) {
+      this.pendingSrgbMips.delete(asset.texture);
+      asset.texture.destroy();
     }
+  }
+
+  private resolveInstancedAssetForDetail(batch: GpuInstancedBatch): GpuInstancedAsset | undefined {
+    if (batch.activeDetailLevel >= 1) {
+      const lod1 = this.instancedAssets.get(batch.lod1AssetId);
+      if (lod1 !== undefined && lod1.indexCount > 0) return lod1;
+    }
+    return this.instancedAssets.get(batch.assetId);
+  }
+
+  private computeBuildingsFootprintsKeyForTile(tile: { readonly z: number; readonly x: number; readonly y: number }): string {
+    const parts: string[] = [];
+    for (const bt of this.buildingTiles.values()) {
+      if (bt.tile.z === tile.z && bt.tile.x === tile.x && bt.tile.y === tile.y && bt.buildingSpans.length > 0) {
+        parts.push(`b:${bt.key}:${bt.revision}`);
+      }
+    }
+    for (const [k, kt] of this.controller.kitTiles.tiles) {
+      const parsed = parseTilePropKey(k);
+      if (parsed !== null && parsed.z === tile.z && parsed.x === tile.x && parsed.y === tile.y && kt.buildingSpans.length > 0) {
+        parts.push(`k:${k}:${kt.revision}`);
+      }
+    }
+    return parts.join("|");
+  }
+
+  private isSuppressedByTileBuildings(
+    tile: { readonly z: number; readonly x: number; readonly y: number },
+    inst: EndureInstanceInput,
+  ): boolean {
+    if (inst.landmark === true || inst.category === "landmark") return false;
+    const [instNx, instNy] = ImmersiveMapProjection.worldMercator(inst.lat * DEG2RAD, inst.lng * DEG2RAD);
+    const hitsSpans = (originLat: number, originLng: number, spans: readonly EndureBuildingPickSpan[]): boolean => {
+      if (spans.length === 0) return false;
+      const oLatRad = originLat * DEG2RAD;
+      const [oNx, oNy] = ImmersiveMapProjection.worldMercator(oLatRad, originLng * DEG2RAD);
+      const mPerNorm = 40_075_016.686 * Math.max(1e-6, Math.abs(Math.cos(oLatRad)));
+      let dnx = instNx - oNx;
+      if (dnx > 0.5) dnx -= 1;
+      else if (dnx < -0.5) dnx += 1;
+      const eastM = dnx * mPerNorm;
+      const northM = (oNy - instNy) * mPerNorm;
+      for (const s of spans) {
+        const minX = Math.min(s.minX, s.maxX);
+        const maxX = Math.max(s.minX, s.maxX);
+        const minY = Math.min(s.minY, s.maxY);
+        const maxY = Math.max(s.minY, s.maxY);
+        if (eastM >= minX && eastM <= maxX && northM >= minY && northM <= maxY) return true;
+      }
+      return false;
+    };
+    for (const bt of this.buildingTiles.values()) {
+      if (bt.tile.z === tile.z && bt.tile.x === tile.x && bt.tile.y === tile.y) {
+        if (hitsSpans(bt.tileLat, bt.tileLng, bt.buildingSpans)) return true;
+      }
+    }
+    for (const [k, kt] of this.controller.kitTiles.tiles) {
+      const parsed = parseTilePropKey(k);
+      if (parsed !== null && parsed.z === tile.z && parsed.x === tile.x && parsed.y === tile.y) {
+        if (hitsSpans(kt.tileLat, kt.tileLng, kt.buildingSpans)) return true;
+      }
+    }
+    return false;
+  }
+
+  private acquireTilePropCameraSlot(camKey: string): TilePropCameraSlot {
+    const existing = this.tilePropCameras.get(camKey);
+    if (existing !== undefined) return existing;
+    const camWorldBuffer = createUniform(this.device, `endure tile prop cam w ${camKey}`, ENDURE_KIT_CAMERA_BYTES);
+    const camNearBuffer = createUniform(this.device, `endure tile prop cam n ${camKey}`, ENDURE_KIT_CAMERA_BYTES);
+    const camFarBuffer = createUniform(this.device, `endure tile prop cam f ${camKey}`, ENDURE_KIT_CAMERA_BYTES);
+    const slot: TilePropCameraSlot = {
+      key: camKey,
+      id: this.nextTilePropCameraId++,
+      camWorldBuffer,
+      camWorldGroup: this.makeKitFrameGroup(camWorldBuffer),
+      camNearBuffer,
+      camNearGroup: this.makeKitFrameGroup(camNearBuffer),
+      camFarBuffer,
+      camFarGroup: this.makeKitFrameGroup(camFarBuffer),
+      lastComputedFrame: -1,
+      lastWorldUploadedFrame: -1,
+      lastShadowUploadedFrame: -1,
+      eyeLocal: [0, 0, 0],
+      pvTile: new Float64Array(16),
+      nearLightPvTile: new Float64Array(16),
+      farLightPvTile: new Float64Array(16),
+      hasNearLightPv: false,
+      hasFarLightPv: false,
+    };
+    this.tilePropCameras.set(camKey, slot);
+    return slot;
+  }
+
+  private pushSortedPropDraw(
+    target: SortedPropDraw[],
+    asset: GpuInstancedAsset,
+    camId: number,
+    camGroup: GPUBindGroup,
+    instGroup: GPUBindGroup,
+    instanceCount: number,
+  ): void {
+    let entry: SortedPropDraw;
+    if (this.sortedPropDrawPoolCursor < this.sortedPropDrawPool.length) {
+      entry = this.sortedPropDrawPool[this.sortedPropDrawPoolCursor++]!;
+      entry.texSortId = asset.texSortId;
+      entry.meshId = asset.meshId;
+      entry.camId = camId;
+      entry.asset = asset;
+      entry.camGroup = camGroup;
+      entry.instGroup = instGroup;
+      entry.instanceCount = instanceCount;
+    } else {
+      entry = {
+        texSortId: asset.texSortId,
+        meshId: asset.meshId,
+        camId,
+        asset,
+        camGroup,
+        instGroup,
+        instanceCount,
+      };
+      this.sortedPropDrawPool.push(entry);
+      this.sortedPropDrawPoolCursor += 1;
+    }
+    target.push(entry);
+  }
+
+  private buildTilePropQuartersGpu(
+    batchKey: string,
+    tile: { readonly z: number; readonly x: number; readonly y: number },
+    tileLat: number,
+    tileLng: number,
+    rawInstances: readonly EndureInstanceInput[],
+    modelFootprints: readonly ArchiveModelFootprint[],
+    frame: EndureWorldFrameInput,
+  ): {
+    readonly quarters: [TilePropQuarterGpu | null, TilePropQuarterGpu | null, TilePropQuarterGpu | null, TilePropQuarterGpu | null];
+    readonly quarterStarts: readonly [number, number, number, number, number];
+    readonly gpuBytes: number;
+  } {
+    const { quarters: sortedQ, quarterStarts } = partitionAndSortTileQuarters(tile, rawInstances, TILE_PROP_MAXIMUM_PER_TILE);
+    const outQuarters: [TilePropQuarterGpu | null, TilePropQuarterGpu | null, TilePropQuarterGpu | null, TilePropQuarterGpu | null] = [
+      null,
+      null,
+      null,
+      null,
+    ];
+    let totalBytes = 0;
+    const reliefStrength = frame.relief?.isActive === true ? frame.relief.strength : 0;
+
+    for (let q = 0; q < 4; q++) {
+      const src = sortedQ[q]!;
+      if (src.length === 0) continue;
+      const kept: EndureInstanceInput[] = [];
+      for (let i = 0; i < src.length; i++) {
+        const inst = src[i]!;
+        if (isInstanceSuppressedByFootprints(inst, modelFootprints)) continue;
+        if (this.isSuppressedByTileBuildings(tile, inst)) continue;
+        kept.push(inst);
+      }
+      if (kept.length === 0) continue;
+      const staging = new Float32Array(kept.length * INSTANCE_FLOATS);
+      let minX = Number.POSITIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let minZ = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      let maxZ = Number.NEGATIVE_INFINITY;
+      let maxScaleXZ = 0;
+      let maxScaleY = 0;
+      for (let i = 0; i < kept.length; i++) {
+        const inst = kept[i]!;
+        let groundM = 0;
+        if (reliefStrength > 0 && (inst.relativeToGround === true || inst.altitudeMeters === undefined)) {
+          const sampled = this.propGroundCache.sample(inst, inst.lng, inst.lat, frame.groundPlacements, frame.relief, frame.tileZoomLevel);
+          if (sampled !== undefined) {
+            groundM = inst.clampSeaLevel === true ? Math.max(0, sampled) : sampled;
+          }
+        }
+        const off = i * INSTANCE_FLOATS;
+        writeTileLocalInstanceRecord(staging, off, tileLat, tileLng, inst, groundM, reliefStrength);
+        const tx = staging[off + 12]!;
+        const ty = staging[off + 13]!;
+        const tz = staging[off + 14]!;
+        if (tx < minX) minX = tx;
+        if (tx > maxX) maxX = tx;
+        if (ty < minY) minY = ty;
+        if (ty > maxY) maxY = ty;
+        if (tz < minZ) minZ = tz;
+        if (tz > maxZ) maxZ = tz;
+        let sHoriz = 1;
+        let sVert = 1;
+        if (typeof inst.scale === "number") {
+          sHoriz = Math.abs(inst.scale);
+          sVert = Math.abs(inst.scale);
+        } else if (inst.scale !== undefined) {
+          sHoriz = Math.max(Math.abs(inst.scale[0]), Math.abs(inst.scale[1]));
+          sVert = Math.abs(inst.scale[2]);
+        }
+        if (sHoriz > maxScaleXZ) maxScaleXZ = sHoriz;
+        if (sVert > maxScaleY) maxScaleY = sVert;
+      }
+      const padXY = maxScaleXZ * 4.0;
+      const buf = createInstanceStorage(this.device, `endure tile prop ${batchKey} q${q}`, kept.length);
+      this.device.queue.writeBuffer(buf, 0, staging, 0, kept.length * INSTANCE_FLOATS);
+      const grp = this.makeKitInstanceGroup(buf);
+      totalBytes += buf.size;
+      outQuarters[q] = {
+        count: kept.length,
+        buffer: buf,
+        group: grp,
+        aabbMinX: minX - padXY,
+        aabbMinY: minY - padXY,
+        aabbMinZ: minZ - 2.0,
+        aabbMaxX: maxX + padXY,
+        aabbMaxY: maxY + padXY,
+        aabbMaxZ: maxZ + maxScaleY * 12.0,
+        gpuBytes: buf.size,
+        instances: kept,
+      };
+    }
+    return { quarters: outQuarters, quarterStarts, gpuBytes: totalBytes };
   }
 
   private updateInstancedBatches(frame: EndureWorldFrameInput, camMetersPerUnit: number, hasShadows: boolean): void {
@@ -2136,15 +2554,32 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     let batchTopologyChanged = false;
     for (const [key, gpu] of this.instancedBatches) {
       if (!desired.has(key)) {
-        gpu.buffer.destroy();
-        gpu.casterBuffer.destroy();
+        destroyInstancedBatch(gpu);
         this.instancedBatches.delete(key);
         batchTopologyChanged = true;
       }
     }
 
+    this.sortedPropDrawPoolCursor = 0;
+    this.sortedPropWorldDraws.length = 0;
+    this.sortedPropNearShadowDraws.length = 0;
+    this.sortedPropFarShadowDraws.length = 0;
+
     const { flatRenderState, cameraEye } = frame;
     const modelFootprints = resolveModelFootprints(frame.modelFootprints);
+    const footprintsKey = computeModelFootprintsKey(modelFootprints);
+    const detailLevel = tilePropDetailLevel(frame.planningZoom);
+    const reliefKey =
+      frame.relief?.isActive === true
+        ? `1:${frame.relief.strength.toFixed(4)}:${frame.tileZoomLevel}`
+        : "0";
+    const resolvedShadows = frame.resolvedShadowFrameState;
+    const nearLightPv = resolvedShadows?.lightProjectionView;
+    const farLightPv = resolvedShadows?.farLightProjectionView;
+
+    // First pass: ensure tile-prop static quarter buffers exist & count per-tile totals for maximumPerTile=4000.
+    const tileTotals = new Map<string, number>();
+    const activeCamKeys = new Set<string>();
     for (const [batchKey, stored] of desired) {
       const asset = this.instancedAssets.get(stored.assetId);
       if (asset === undefined || stored.instances.length === 0) {
@@ -2166,6 +2601,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         boundsDirty = true;
       } else if (gpuBatch.revision !== stored.revision || gpuBatch.assetId !== stored.assetId) {
         gpuBatch.assetId = stored.assetId;
+        gpuBatch.lod1AssetId = `${stored.assetId}_lod1`;
         gpuBatch.revision = stored.revision;
         batchTopologyChanged = true;
         boundsDirty = true;
@@ -2174,6 +2610,269 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         gpuBatch.bounds = computeInstancedBatchBounds(stored.instances, asset.boundingRadiusMeters, asset.maxDrawDistanceMeters);
         gpuBatch.boundsAssetRevision = asset.revision;
         gpuBatch.revision = stored.revision;
+      }
+      gpuBatch.activeDetailLevel = detailLevel;
+
+      const parsedTile = parseTilePropKey(batchKey);
+      const isStaticTileProp = parsedTile !== null && gpuBatch.bounds.maxDrawDistanceMeters <= 700;
+      if (isStaticTileProp && parsedTile !== null) {
+        const buildingsKey = this.computeBuildingsFootprintsKeyForTile(parsedTile);
+        const batchReliefKey = gpuBatch.bounds.hasRelativeToGround ? reliefKey : "0";
+        const camKey = `${parsedTile.z}/${parsedTile.x}/${parsedTile.y}:${gpuBatch.bounds.hasRelativeToGround ? 1 : 0}`;
+        activeCamKeys.add(camKey);
+        let tp = gpuBatch.tileProp;
+        if (tp === null || tp.camKey !== camKey) {
+          if (tp !== null) {
+            for (const q of tp.quarters) q?.buffer.destroy();
+          }
+          const { lat: tileLat, lng: tileLng } = tileCenterGeo(parsedTile.z, parsedTile.x, parsedTile.y);
+          tp = {
+            tile: parsedTile,
+            tileLat,
+            tileLng,
+            camKey,
+            quarterStarts: [0, 0, 0, 0, 0],
+            quarters: [null, null, null, null],
+            builtFootprintsKey: "\u0000",
+            builtBuildingsKey: "\u0000",
+            builtReliefKey: "\u0000",
+            quarterGpuBytes: 0,
+          };
+          gpuBatch.tileProp = tp;
+        }
+        this.acquireTilePropCameraSlot(camKey);
+        const needsRebuild =
+          boundsDirty ||
+          tp.builtFootprintsKey !== footprintsKey ||
+          tp.builtBuildingsKey !== buildingsKey ||
+          tp.builtReliefKey !== batchReliefKey;
+        if (needsRebuild) {
+          for (const q of tp.quarters) q?.buffer.destroy();
+          const built = this.buildTilePropQuartersGpu(
+            batchKey,
+            parsedTile,
+            tp.tileLat,
+            tp.tileLng,
+            stored.instances,
+            modelFootprints,
+            frame,
+          );
+          tp.quarters = built.quarters;
+          (tp as { quarterStarts: readonly [number, number, number, number, number] }).quarterStarts = built.quarterStarts;
+          tp.builtFootprintsKey = footprintsKey;
+          tp.builtBuildingsKey = buildingsKey;
+          tp.builtReliefKey = batchReliefKey;
+          tp.quarterGpuBytes = built.gpuBytes;
+          gpuBatch.gpuBytes = built.gpuBytes;
+          this.instancedBatchRebuildsTotalCount += 1;
+          batchTopologyChanged = true;
+        }
+        const tKey = `${parsedTile.z}/${parsedTile.x}/${parsedTile.y}`;
+        let c = 0;
+        for (const q of tp.quarters) if (q !== null) c += q.count;
+        tileTotals.set(tKey, (tileTotals.get(tKey) ?? 0) + c);
+      }
+    }
+
+    // Prune stale per-tile camera uniform slots for unloaded tiles.
+    for (const [camKey, camSlot] of this.tilePropCameras) {
+      if (!activeCamKeys.has(camKey)) {
+        camSlot.camWorldBuffer.destroy();
+        camSlot.camNearBuffer.destroy();
+        camSlot.camFarBuffer.destroy();
+        this.tilePropCameras.delete(camKey);
+      }
+    }
+
+    let totalDrawnProps = 0;
+    let totalDrawnTris = 0;
+
+    for (const [batchKey, stored] of desired) {
+      const gpuBatch = this.instancedBatches.get(batchKey);
+      if (gpuBatch === undefined) continue;
+      const asset = this.resolveInstancedAssetForDetail(gpuBatch);
+      if (asset === undefined || stored.instances.length === 0) {
+        gpuBatch.visibleCount = 0;
+        gpuBatch.casterCount = 0;
+        continue;
+      }
+
+      if (gpuBatch.tileProp !== null) {
+        const tp = gpuBatch.tileProp;
+        const rawShare = tilePropDensityShare(gpuBatch.bounds.maxDrawDistanceMeters, frame.planningZoom);
+        const tKey = `${tp.tile.z}/${tp.tile.x}/${tp.tile.y}`;
+        const tileTotal = tileTotals.get(tKey) ?? 0;
+        const capScale = tileTotal > TILE_PROP_MAXIMUM_PER_TILE ? TILE_PROP_MAXIMUM_PER_TILE / tileTotal : 1;
+        const effectiveShare = rawShare * capScale;
+
+        let batchVisible = 0;
+        let batchCasters = 0;
+        if (effectiveShare > 0) {
+          // Shared per-tile camera uniform: compute `pvTile`, `eyeLocal`, `lightPvTile`
+          // AT MOST ONCE per active tile per frame (<= 4 tiles instead of 91 batches!).
+          const camSlot = this.acquireTilePropCameraSlot(tp.camKey);
+          if (camSlot.lastComputedFrame !== this.frameCounter) {
+            const { x: ox, y: oy, unitsPerMeter: tileU } = geoToFlatWorld(
+              tp.tileLng,
+              tp.tileLat,
+              flatRenderState.pan,
+              flatRenderState.renderMapSize,
+            );
+            const originZ =
+              frame.relief?.isActive === true && gpuBatch.bounds.hasRelativeToGround
+                ? -frame.relief.datumMetres * frame.relief.strength * frame.relief.worldUnitsPerMetre
+                : 0;
+            const m = this.tileModelMatScratch;
+            m.fill(0);
+            m[0] = tileU;
+            m[5] = tileU;
+            m[10] = tileU;
+            m[12] = ox;
+            m[13] = oy;
+            m[14] = originZ;
+            m[15] = 1;
+            const invU = tileU > 1e-12 ? 1 / tileU : 1;
+            camSlot.eyeLocal[0] = (cameraEye[0] - ox) * invU;
+            camSlot.eyeLocal[1] = (cameraEye[1] - oy) * invU;
+            camSlot.eyeLocal[2] = (cameraEye[2] - originZ) * invU;
+            mat4Multiply(camSlot.pvTile, this.gpuPvScratch, m);
+            if (nearLightPv !== undefined) {
+              mat4Multiply(camSlot.nearLightPvTile, nearLightPv, m);
+              camSlot.hasNearLightPv = true;
+            } else {
+              camSlot.hasNearLightPv = false;
+            }
+            if (farLightPv !== undefined) {
+              mat4Multiply(camSlot.farLightPvTile, farLightPv, m);
+              camSlot.hasFarLightPv = true;
+            } else {
+              camSlot.hasFarLightPv = false;
+            }
+            camSlot.lastComputedFrame = this.frameCounter;
+          }
+
+          const reliefPadM = frame.relief?.isActive === true && gpuBatch.bounds.hasRelativeToGround ? 250 : 0;
+          const eyeLocalX = camSlot.eyeLocal[0];
+          const eyeLocalY = camSlot.eyeLocal[1];
+          for (let q = 0; q < 4; q++) {
+            const quarter = tp.quarters[q];
+            if (quarter === null || quarter === undefined || quarter.count === 0) continue;
+            if (
+              !tileAabbWithinXyDistance(
+                eyeLocalX,
+                eyeLocalY,
+                quarter.aabbMinX,
+                quarter.aabbMinY,
+                quarter.aabbMaxX,
+                quarter.aabbMaxY,
+                gpuBatch.bounds.maxDrawDistanceMeters,
+              )
+            ) {
+              continue;
+            }
+            const inView = isTileAabbVisibleInClip(
+              camSlot.pvTile,
+              quarter.aabbMinX,
+              quarter.aabbMinY,
+              quarter.aabbMinZ,
+              quarter.aabbMaxX,
+              quarter.aabbMaxY,
+              quarter.aabbMaxZ,
+              reliefPadM,
+            );
+            const inNearShadow =
+              hasShadows &&
+              camSlot.hasNearLightPv &&
+              isTileAabbVisibleInClip(
+                camSlot.nearLightPvTile,
+                quarter.aabbMinX,
+                quarter.aabbMinY,
+                quarter.aabbMinZ,
+                quarter.aabbMaxX,
+                quarter.aabbMaxY,
+                quarter.aabbMaxZ,
+                reliefPadM,
+              );
+            const inFarShadow =
+              hasShadows &&
+              camSlot.hasFarLightPv &&
+              isTileAabbVisibleInClip(
+                camSlot.farLightPvTile,
+                quarter.aabbMinX,
+                quarter.aabbMinY,
+                quarter.aabbMinZ,
+                quarter.aabbMaxX,
+                quarter.aabbMaxY,
+                quarter.aabbMaxZ,
+                reliefPadM,
+              );
+            const drawn = tilePropQuarterDrawnCount(quarter.count, effectiveShare);
+            if (inView && drawn > 0) {
+              batchVisible += drawn;
+              this.pushSortedPropDraw(
+                this.sortedPropWorldDraws,
+                asset,
+                camSlot.id,
+                camSlot.camWorldGroup,
+                quarter.group,
+                drawn,
+              );
+            }
+            if (inNearShadow && drawn > 0) {
+              batchCasters += drawn;
+              this.activeHasShadowCasters = true;
+              this.pushSortedPropDraw(
+                this.sortedPropNearShadowDraws,
+                asset,
+                camSlot.id,
+                camSlot.camNearGroup,
+                quarter.group,
+                drawn,
+              );
+            }
+            if (inFarShadow && drawn > 0) {
+              batchCasters += drawn;
+              this.activeHasShadowCasters = true;
+              this.pushSortedPropDraw(
+                this.sortedPropFarShadowDraws,
+                asset,
+                camSlot.id,
+                camSlot.camFarGroup,
+                quarter.group,
+                drawn,
+              );
+            }
+          }
+
+          if (batchVisible > 0 && camSlot.lastWorldUploadedFrame !== this.frameCounter) {
+            this.writeBuildingKitCamera(
+              camSlot.camWorldBuffer,
+              camSlot.pvTile,
+              camSlot.eyeLocal,
+              1.0,
+              camSlot.hasNearLightPv ? camSlot.nearLightPvTile : undefined,
+            );
+            camSlot.lastWorldUploadedFrame = this.frameCounter;
+          }
+          if (batchCasters > 0 && camSlot.lastShadowUploadedFrame !== this.frameCounter) {
+            if (camSlot.hasNearLightPv) {
+              this.writeBuildingKitCamera(camSlot.camNearBuffer, camSlot.pvTile, camSlot.eyeLocal, 1.0, camSlot.nearLightPvTile);
+            }
+            if (camSlot.hasFarLightPv) {
+              this.writeBuildingKitCamera(camSlot.camFarBuffer, camSlot.pvTile, camSlot.eyeLocal, 1.0, camSlot.farLightPvTile);
+            }
+            camSlot.lastShadowUploadedFrame = this.frameCounter;
+          }
+        }
+
+        if (gpuBatch.casterCount !== batchCasters) {
+          batchTopologyChanged = true;
+        }
+        gpuBatch.visibleCount = batchVisible;
+        gpuBatch.casterCount = batchCasters;
+        totalDrawnProps += batchVisible;
+        totalDrawnTris += Math.floor(asset.indexCount / 3) * batchVisible;
+        continue;
       }
 
       // 1. Zoom prefix-thinning by maxDrawDistanceMeters tier (priority-ordered blue-noise prefix slice).
@@ -2321,7 +3020,22 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       }
       gpuBatch.visibleCount = visibleCount;
       gpuBatch.casterCount = casterCount;
+      if (visibleCount > 0) {
+        this.pushSortedPropDraw(this.sortedPropWorldDraws, asset, 0, this.kitWorldGroup, gpuBatch.group, visibleCount);
+      }
+      if (casterCount > 0) {
+        this.pushSortedPropDraw(this.sortedPropNearShadowDraws, asset, 0, this.kitNearShadowGroup, gpuBatch.casterGroup, casterCount);
+        this.pushSortedPropDraw(this.sortedPropFarShadowDraws, asset, 0, this.kitFarShadowGroup, gpuBatch.casterGroup, casterCount);
+      }
+      totalDrawnProps += visibleCount;
+      totalDrawnTris += Math.floor(asset.indexCount / 3) * visibleCount;
     }
+
+    this.sortedPropWorldDraws.sort(compareSortedPropDraws);
+    this.sortedPropNearShadowDraws.sort(compareSortedPropDraws);
+    this.sortedPropFarShadowDraws.sort(compareSortedPropDraws);
+    this.drawnInstancedPropCountLastFrame = totalDrawnProps;
+    this.drawnInstancedTriangleCountLastFrame = totalDrawnTris;
 
     if (batchTopologyChanged) {
       this.shadowGeometryRevision += 1;
@@ -2468,12 +3182,13 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   // MARK: Encoding Passes
 
   private encodeProceduralBuildingsOpaque(pass: GPURenderPassEncoder): void {
-    if (this.buildingTiles.size === 0) return;
+    const p = this.pipelines.pipelines;
+    if (p === undefined || this.buildingTiles.size === 0) return;
     let bound = false;
     for (const tile of this.buildingTiles.values()) {
       if (tile.opaqueIndexBuffer === null || tile.opaqueIndexCount === 0) continue;
       if (!bound) {
-        pass.setPipeline(this.pipelines.pipelines.buildingOpaque);
+        pass.setPipeline(p.buildingOpaque);
         pass.setBindGroup(0, this.buildingWorldGroup);
         pass.setStencilReference(TileSourceStencilPriority.surfaceMaskBit);
         bound = true;
@@ -2487,12 +3202,13 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   }
 
   private encodeProceduralBuildingsContact(pass: GPURenderPassEncoder): void {
-    if (this.buildingTiles.size === 0) return;
+    const p = this.pipelines.pipelines;
+    if (p === undefined || this.buildingTiles.size === 0) return;
     let bound = false;
     for (const tile of this.buildingTiles.values()) {
       if (tile.contactIndexBuffer === null || tile.contactIndexCount === 0) continue;
       if (!bound) {
-        pass.setPipeline(this.pipelines.pipelines.buildingContact);
+        pass.setPipeline(p.buildingContact);
         pass.setBindGroup(0, this.buildingWorldGroup);
         bound = true;
       }
@@ -2505,13 +3221,14 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   }
 
   private encodeWater(pass: GPURenderPassEncoder): void {
-    if (this.waterTiles.size === 0 && this.dynamicWaterTiles.size === 0) return;
+    const p = this.pipelines.pipelines;
+    if (p === undefined || (this.waterTiles.size === 0 && this.dynamicWaterTiles.size === 0)) return;
     let bound = false;
     for (const map of [this.waterTiles, this.dynamicWaterTiles]) {
       for (const tile of map.values()) {
         if (tile.indexCount === 0) continue;
         if (!bound) {
-          pass.setPipeline(this.pipelines.pipelines.water);
+          pass.setPipeline(p.water);
           pass.setBindGroup(0, this.waterFrameGroup);
           bound = true;
         }
@@ -2525,29 +3242,40 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   }
 
   private encodeInstancedKits(pass: GPURenderPassEncoder): void {
-    if (this.instancedBatches.size === 0) return;
-    let bound = false;
-    for (const batch of this.instancedBatches.values()) {
-      if (batch.visibleCount === 0) continue;
-      const asset = this.instancedAssets.get(batch.assetId);
-      if (asset === undefined || asset.indexCount === 0) continue;
-      if (!bound) {
-        pass.setPipeline(this.pipelines.pipelines.kitOpaque);
-        pass.setBindGroup(0, this.kitWorldGroup);
-        pass.setStencilReference(TileSourceStencilPriority.surfaceMaskBit);
-        bound = true;
+    const p = this.pipelines.pipelines;
+    const draws = this.sortedPropWorldDraws;
+    if (p === undefined || draws.length === 0) return;
+    pass.setPipeline(p.kitOpaque);
+    pass.setStencilReference(TileSourceStencilPriority.surfaceMaskBit);
+    let lastTexId = -1;
+    let lastMeshId = -1;
+    let lastCamId = -1;
+    for (let i = 0; i < draws.length; i++) {
+      const d = draws[i]!;
+      const asset = d.asset;
+      if (asset === null || asset.indexCount === 0 || d.camGroup === null || d.instGroup === null) continue;
+      if (d.texSortId !== lastTexId) {
+        pass.setBindGroup(2, asset.textureGroup);
+        lastTexId = d.texSortId;
       }
-      pass.setBindGroup(1, batch.group);
-      pass.setBindGroup(2, asset.textureGroup);
-      pass.setVertexBuffer(0, asset.vertexBuffer);
-      pass.setIndexBuffer(asset.indexBuffer, "uint32");
-      pass.drawIndexed(asset.indexCount, batch.visibleCount);
+      if (d.meshId !== lastMeshId) {
+        pass.setVertexBuffer(0, asset.vertexBuffer);
+        pass.setIndexBuffer(asset.indexBuffer, "uint32");
+        lastMeshId = d.meshId;
+      }
+      if (d.camId !== lastCamId) {
+        pass.setBindGroup(0, d.camGroup);
+        lastCamId = d.camId;
+      }
+      pass.setBindGroup(1, d.instGroup);
+      pass.drawIndexed(asset.indexCount, d.instanceCount);
     }
   }
 
   private encodeShadowCasters(pass: GPURenderPassEncoder, slot: ShadowCascadeSlot): void {
+    const p = this.pipelines.pipelines;
     const shadows = this.lastInput?.shadowFrameState;
-    if (shadows === undefined || ShadowFrameState.lightProjectionView(shadows, slot) === undefined) return;
+    if (p === undefined || shadows === undefined || ShadowFrameState.lightProjectionView(shadows, slot) === undefined) return;
     const isNear = slot === "near";
 
     // Procedural building casters
@@ -2556,7 +3284,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       for (const tile of this.buildingTiles.values()) {
         if (tile.opaqueIndexBuffer === null || tile.opaqueIndexCount === 0) continue;
         if (!bound) {
-          pass.setPipeline(this.pipelines.pipelines.buildingShadow);
+          pass.setPipeline(p.buildingShadow);
           pass.setBindGroup(0, isNear ? this.buildingNearShadowGroup : this.buildingFarShadowGroup);
           bound = true;
         }
@@ -2572,28 +3300,35 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.kitTilesRenderer.encodeShadow(pass, isNear ? this.kitNearShadowGroup : this.kitFarShadowGroup);
 
     // Instanced kit/prop casters
-    if (this.instancedBatches.size > 0) {
-      let bound = false;
-      for (const batch of this.instancedBatches.values()) {
-        if (batch.casterCount === 0) continue;
-        const asset = this.instancedAssets.get(batch.assetId);
-        if (asset === undefined || asset.indexCount === 0) continue;
-        if (!bound) {
-          pass.setPipeline(this.pipelines.pipelines.kitShadow);
-          pass.setBindGroup(0, isNear ? this.kitNearShadowGroup : this.kitFarShadowGroup);
-          bound = true;
+    const shadowDraws = isNear ? this.sortedPropNearShadowDraws : this.sortedPropFarShadowDraws;
+    if (shadowDraws.length > 0) {
+      pass.setPipeline(p.kitShadow);
+      let lastMeshId = -1;
+      let lastCamId = -1;
+      for (let i = 0; i < shadowDraws.length; i++) {
+        const d = shadowDraws[i]!;
+        const asset = d.asset;
+        if (asset === null || asset.indexCount === 0 || d.camGroup === null || d.instGroup === null) continue;
+        if (d.meshId !== lastMeshId) {
+          pass.setVertexBuffer(0, asset.vertexBuffer);
+          pass.setIndexBuffer(asset.indexBuffer, "uint32");
+          lastMeshId = d.meshId;
         }
-        pass.setBindGroup(1, batch.casterGroup);
-        pass.setVertexBuffer(0, asset.vertexBuffer);
-        pass.setIndexBuffer(asset.indexBuffer, "uint32");
-        pass.drawIndexed(asset.indexCount, batch.casterCount);
+        if (d.camId !== lastCamId) {
+          pass.setBindGroup(0, d.camGroup);
+          lastCamId = d.camId;
+        }
+        pass.setBindGroup(1, d.instGroup);
+        pass.drawIndexed(asset.indexCount, d.instanceCount);
       }
     }
   }
 
   private encodeOverlays(pass: GPURenderPassEncoder): void {
+    const p = this.pipelines.pipelines;
+    if (p === undefined) return;
     if (this.routeDraws.length > 0) {
-      pass.setPipeline(this.pipelines.pipelines.overlayRoute);
+      pass.setPipeline(p.overlayRoute);
       for (const draw of this.routeDraws) {
         pass.setBindGroup(0, draw.overlayGroup);
         pass.setVertexBuffer(0, draw.vertexBuffer);
@@ -2602,7 +3337,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       }
     }
     if (this.volumeVertexBuffer !== null && this.volumeIndexBuffer !== null && this.volumeIndexCount > 0) {
-      pass.setPipeline(this.pipelines.pipelines.overlayVolume);
+      pass.setPipeline(p.overlayVolume);
       pass.setBindGroup(0, this.volumeOverlayGroup);
       pass.setVertexBuffer(0, this.volumeVertexBuffer);
       pass.setIndexBuffer(this.volumeIndexBuffer, "uint32");
@@ -2612,6 +3347,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
   private encodeWeather(pass: GPURenderPassEncoder): void {
     const p = this.pipelines.pipelines;
+    if (p === undefined) return;
     // 1. Cloud strata dome
     if (this.activeCloudCover > 0.01) {
       pass.setPipeline(p.weatherClouds);
@@ -2643,6 +3379,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   ): void {
     const env = this.controller.environment;
     const p = this.pipelines.pipelines;
+    if (p === undefined) return;
     const w = sceneColor.width;
     const h = sceneColor.height;
     const hasSsao = env.ssaoStrength > 0.001 && sceneDepth !== undefined;
@@ -2739,6 +3476,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       vPass.end();
 
       bloomAuxView = this.bloomTexB!.createView();
+    } else {
+      this.releaseBloomTextures();
     }
 
     // 3. Final composite into target (drawable or FXAA input)
@@ -2763,6 +3502,17 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     compPass.setBindGroup(0, compGroup);
     compPass.draw(3);
     compPass.end();
+  }
+
+  private releaseBloomTextures(): void {
+    if (this.bloomTexA === null && this.bloomTexB === null && this.postGpuBytes === 0) return;
+    this.bloomTexA?.destroy();
+    this.bloomTexB?.destroy();
+    this.bloomTexA = null;
+    this.bloomTexB = null;
+    this.bloomWidth = 0;
+    this.bloomHeight = 0;
+    this.postGpuBytes = 0;
   }
 
   private ensureBloomTextures(width: number, height: number): void {
@@ -2935,52 +3685,66 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       bytes += Math.max(1, width >> level) * Math.max(1, height >> level) * 4;
     }
     if (levels > 1) {
-      const mip = this.srgbMipPipeline();
-      const encoder = device.createCommandEncoder({ label: `${label} mips` });
-      for (let level = 1; level < levels; level++) {
-        const group = device.createBindGroup({
-          label: `${label} mip ${level}`,
-          layout: mip.layout,
-          entries: [
-            { binding: 0, resource: texture.createView({ baseMipLevel: level - 1, mipLevelCount: 1 }) },
-            { binding: 1, resource: mip.sampler },
-          ],
-        });
-        const pass = encoder.beginRenderPass({
-          label: `${label} mip ${level}`,
-          colorAttachments: [{ view: texture.createView({ baseMipLevel: level, mipLevelCount: 1 }), loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store" }],
-        });
-        pass.setPipeline(mip.pipeline);
-        pass.setBindGroup(0, group);
-        pass.draw(3);
-        pass.end();
+      if (this.srgbMipPipelineState !== undefined) {
+        this.encodeSrgbMips(label, texture, levels, this.srgbMipPipelineState);
+      } else {
+        this.pendingSrgbMips.set(texture, { label, levels });
       }
-      device.queue.submit([encoder.finish()]);
     }
     return { texture, bytes };
   }
 
-  private srgbMipPipeline(): { readonly pipeline: GPURenderPipeline; readonly layout: GPUBindGroupLayout; readonly sampler: GPUSampler } {
-    if (this.srgbMip !== undefined) return this.srgbMip;
+  private encodeSrgbMips(label: string, texture: GPUTexture, levels: number, pipeline: GPURenderPipeline): void {
     const { device } = this;
-    const layout = device.createBindGroupLayout({
-      label: "endure srgb mip",
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
-      ],
-    });
+    const encoder = device.createCommandEncoder({ label: `${label} mips` });
+    for (let level = 1; level < levels; level++) {
+      const group = device.createBindGroup({
+        label: `${label} mip ${level}`,
+        layout: this.srgbMipLayout,
+        entries: [
+          { binding: 0, resource: texture.createView({ baseMipLevel: level - 1, mipLevelCount: 1 }) },
+          { binding: 1, resource: this.srgbMipSampler },
+        ],
+      });
+      const pass = encoder.beginRenderPass({
+        label: `${label} mip ${level}`,
+        colorAttachments: [{ view: texture.createView({ baseMipLevel: level, mipLevelCount: 1 }), loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store" }],
+      });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
+      pass.draw(3);
+      pass.end();
+    }
+    device.queue.submit([encoder.finish()]);
+  }
+
+  private prewarmSrgbMip(): Promise<void> {
+    const { device } = this;
     const module = device.createShaderModule({ label: "endure srgb mip", code: mipSource });
-    const pipeline = device.createRenderPipeline({
-      label: "endure srgb mip",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-      vertex: { module, entryPoint: "sceneModelMipVertex" },
-      fragment: { module, entryPoint: "sceneModelMipFragment", targets: [{ format: "rgba8unorm-srgb" }] },
-      primitive: { topology: "triangle-list" },
-    });
-    const sampler = device.createSampler({ label: "endure srgb mip", minFilter: "linear", magFilter: "linear" });
-    this.srgbMip = { pipeline, layout, sampler };
-    return this.srgbMip;
+    return device
+      .createRenderPipelineAsync({
+        label: "endure srgb mip",
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.srgbMipLayout] }),
+        vertex: { module, entryPoint: "sceneModelMipVertex" },
+        fragment: { module, entryPoint: "sceneModelMipFragment", targets: [{ format: "rgba8unorm-srgb" }] },
+        primitive: { topology: "triangle-list" },
+      })
+      .then((pipeline) => {
+        if (this.destroyed) return;
+        this.srgbMipPipelineState = pipeline;
+        if (this.pendingSrgbMips.size > 0) {
+          for (const [texture, info] of this.pendingSrgbMips) {
+            this.encodeSrgbMips(info.label, texture, info.levels, pipeline);
+          }
+          this.pendingSrgbMips.clear();
+          this.requestFrameCallback();
+        }
+      })
+      .catch((error: unknown) => {
+        if (!this.destroyed) {
+          console.error(`ImmersiveMap Endure sRGB mip pipeline could not compile: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      });
   }
 
   private makeKitFrameGroup(cameraBuffer: GPUBuffer): GPUBindGroup {
@@ -3009,6 +3773,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     return {
       batchKey,
       assetId,
+      lod1AssetId: `${assetId}_lod1`,
+      activeDetailLevel: 0,
       revision: -1,
       boundsAssetRevision: -1,
       bounds: {
@@ -3028,6 +3794,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       casterCapacity: cap,
       casterGroup: this.makeKitInstanceGroup(casterBuffer),
       casterCount: 0,
+      tileProp: null,
       gpuBytes: buffer.size + casterBuffer.size,
     };
   }
@@ -3108,13 +3875,33 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     }
     return undefined;
   }
+}
 
-  private hasAnyVisibleKits(): boolean {
-    for (const batch of this.instancedBatches.values()) {
-      if (batch.visibleCount > 0) return true;
-    }
-    return false;
+function compareSortedPropDraws(a: SortedPropDraw, b: SortedPropDraw): number {
+  return a.texSortId - b.texSortId || a.meshId - b.meshId || a.camId - b.camId;
+}
+
+function destroyInstancedBatch(batch: GpuInstancedBatch): void {
+  batch.buffer.destroy();
+  batch.casterBuffer.destroy();
+  if (batch.tileProp !== null) {
+    for (const q of batch.tileProp.quarters) q?.buffer.destroy();
   }
+}
+
+function computeModelFootprintsKey(footprints: readonly ArchiveModelFootprint[]): string {
+  if (footprints.length === 0) return "";
+  let h = footprints.length >>> 0;
+  for (let i = 0; i < footprints.length; i++) {
+    const fp = footprints[i]!;
+    const a = Math.round(fp.minX * 1e6) | 0;
+    const b = Math.round(fp.minY * 1e6) | 0;
+    const c = Math.round(fp.maxX * 1e6) | 0;
+    const d = Math.round(fp.maxY * 1e6) | 0;
+    h = (Math.imul(h ^ a, 0x01000193) ^ b) >>> 0;
+    h = (Math.imul(h ^ c, 0x01000193) ^ d) >>> 0;
+  }
+  return `${footprints.length}:${h.toString(16)}`;
 }
 
 function resolveModelFootprints(

@@ -146,6 +146,7 @@ function makeTrackedMockGpu(options: { readonly timestampQuery?: boolean } = {})
     createPipelineLayout: () => ({}) as GPUPipelineLayout,
     createShaderModule: () => ({}) as GPUShaderModule,
     createRenderPipeline: () => ({}) as GPURenderPipeline,
+    createRenderPipelineAsync: async () => ({}) as GPURenderPipeline,
     createBindGroup: () => ({}) as GPUBindGroup,
     createCommandEncoder: () =>
       ({
@@ -453,7 +454,7 @@ describe("Render on Demand (3-tier policy: full rate / 20 fps ambient / 0 fps id
 });
 
 describe("10x create/dispose GPU buffer, texture, querySet, and listener leak proof", () => {
-  test("10 full create/populate/render/destroy cycles return all GPU buffers, textures, querySets, listeners, and counters to 0", () => {
+  test("10 full create/populate/render/destroy cycles return all GPU buffers, textures, querySets, listeners, and counters to 0", async () => {
     let activeListeners = 0;
 
     for (let cycle = 0; cycle < 10; cycle++) {
@@ -569,6 +570,7 @@ describe("10x create/dispose GPU buffer, texture, querySet, and listener leak pr
       endure.setUserLocation({ lng: FAYETTE_ARMS_LNG, lat: FAYETTE_ARMS_LAT, accuracyM: 15, visible: true });
 
       // Run a frame so EndureWorldSubsystem uploads all GPU buffers & textures + bloom post textures.
+      await subsystem.whenEndurePipelinesReady();
       engine.register(starfield);
       engine.register(horizon);
       engine.register(subsystem);
@@ -611,7 +613,7 @@ describe("10x create/dispose GPU buffer, texture, querySet, and listener leak pr
       expect(liveStats.bufferCount).toBeGreaterThan(20);
       expect(liveStats.textureCount).toBeGreaterThanOrEqual(8); // 3 fallback + palette + facade + oak + kitPalette + bloomA + bloomB
       expect(mock.liveBuffers.size).toBe(
-        liveStats.bufferCount + engine.bufferCount + 2 /* starfield */ + 3 /* horizon */,
+        liveStats.bufferCount + engine.bufferCount + 1 /* starfield params (starBuffer deferred while flat) */ + 3 /* horizon */,
       );
       expect(mock.liveTextures.size).toBe(liveStats.textureCount + engine.textureCount);
       expect(mock.liveQuerySets.size).toBe(1);
@@ -698,5 +700,168 @@ describe("Device loss hook & public render-stats/teardown surface", () => {
     expect(typeof ImmersiveMap.prototype.requestRender).toBe("function");
     expect(typeof ImmersiveMap.prototype.dispose).toBe("function");
     expect(typeof ImmersiveMap.prototype.debugTriggerDeviceLoss).toBe("function");
+  });
+});
+
+describe("F6.3 engine trace fixes: building tile upload pacing & post-process target release", () => {
+  test("syncBuildingTiles uploads at most 1 dirty tile per frame and schedules redraws until complete", async () => {
+    const mock = makeTrackedMockGpu();
+    const endure = new ImmersiveMapEndureController();
+    const onRequestRedraw = vi.fn();
+    const frame = makeFayetteFrameInput(1);
+    const sceneGpu = {
+      device: mock.device,
+      colorFormat: mock.gpuContext.colorFormat,
+      depthStencilFormat: mock.gpuContext.depthStencilFormat,
+      sampleCount: 1,
+    };
+    const subsystem = new EndureWorldSubsystem(
+      sceneGpu,
+      endure,
+      () => ({ ...frame, shadowFrameState: undefined, resolvedShadowFrameState: undefined }),
+      onRequestRedraw,
+    );
+    await subsystem.whenEndurePipelinesReady();
+    onRequestRedraw.mockClear();
+
+    for (let i = 0; i < 3; i++) {
+      endure.upsertProceduralBuildingTile({
+        key: `15/527${i}/12695`,
+        z: 15,
+        x: 5270 + i,
+        y: 12695,
+        tileLat: FAYETTE_ARMS_LAT,
+        tileLng: FAYETTE_ARMS_LNG,
+        vertices: new Float32Array(14 * 3),
+        opaqueIndices: new Uint32Array([0, 1, 2]),
+        contactIndices: new Uint32Array([0, 1, 2]),
+      });
+    }
+
+    const fakeContext = {
+      frameNumber: 1,
+      drawWidth: 800,
+      drawHeight: 600,
+      pixelsPerPoint: 1,
+      planningZoom: 16.5,
+      frameBindGroup: {} as GPUBindGroup,
+      paletteRevision: 1,
+      paletteColors: new Float32Array(4),
+      drawParameters: {} as never,
+      sceneDepth: undefined,
+    };
+
+    // Frame 1: only 1 of 3 tiles uploaded, redraw requested for remaining tiles.
+    subsystem.update(fakeContext);
+    expect(subsystem.getGpuResourceCounts().tileCount).toBe(1);
+    expect(onRequestRedraw).toHaveBeenCalledTimes(1);
+
+    // Frame 2: 2nd tile uploaded, redraw requested for 3rd tile.
+    subsystem.update({ ...fakeContext, frameNumber: 2 });
+    expect(subsystem.getGpuResourceCounts().tileCount).toBe(2);
+    expect(onRequestRedraw).toHaveBeenCalledTimes(2);
+
+    // Frame 3: 3rd tile uploaded, no remaining dirty tiles -> no extra redraw.
+    subsystem.update({ ...fakeContext, frameNumber: 3 });
+    expect(subsystem.getGpuResourceCounts().tileCount).toBe(3);
+    expect(onRequestRedraw).toHaveBeenCalledTimes(2);
+
+    subsystem.destroy();
+    endure.destroy();
+    expect(mock.liveBuffers.size).toBe(0);
+    expect(mock.liveTextures.size).toBe(0);
+  });
+
+  test("toggling dark -> light (bloomStrength <= 0 && ssaoStrength <= 0) releases bloom GPU targets and updates gpuBytes synchronously", async () => {
+    const mock = makeTrackedMockGpu();
+    const engine = new FrameEngine(mock.gpuContext, mock.canvasContext, false);
+    const sceneGpu = {
+      device: mock.device,
+      colorFormat: mock.gpuContext.colorFormat,
+      depthStencilFormat: mock.gpuContext.depthStencilFormat,
+      sampleCount: 1,
+    };
+    const endure = new ImmersiveMapEndureController();
+    const frame = makeFayetteFrameInput(1);
+    const subsystem = new EndureWorldSubsystem(
+      sceneGpu,
+      endure,
+      () => ({ ...frame, shadowFrameState: undefined, resolvedShadowFrameState: undefined }),
+    );
+    await subsystem.whenEndurePipelinesReady();
+    engine.register(subsystem);
+
+    const runFrame = (frameNumber: number): void => {
+      const endurePost = subsystem.postProcessSetup(true);
+      engine.frame(
+        {
+          availability: {
+            renderSurfaceMode: "flat",
+            labelsEnabled: false,
+            pinsEnabled: false,
+            debugOverlayEnabled: false,
+            starfieldEnabled: false,
+            sceneModelsEnabled: false,
+            appLayersEnabled: false,
+            tileGridEnabled: false,
+          },
+          clearColor: { r: 0, g: 0, b: 0, a: 1 },
+          sampleCount: 1,
+          ...(endurePost === undefined ? {} : { endurePost }),
+        },
+        1600,
+        1200,
+        () => ({
+          frameNumber,
+          drawWidth: 1600,
+          drawHeight: 1200,
+          pixelsPerPoint: 2,
+          planningZoom: 16.5,
+          frameBindGroup: {} as GPUBindGroup,
+          paletteRevision: 1,
+          paletteColors: new Float32Array(4),
+          drawParameters: engine.drawParameters,
+          sceneDepth: engine.sceneDepth,
+        }),
+      );
+    };
+
+    // Baseline light mode: bloom off -> no bloom targets allocated.
+    endure.setEnvironment({ bloomStrength: 0, ssaoStrength: 0 });
+    runFrame(1);
+    const lightBaseline = subsystem.getGpuStats();
+    const lightBaselineLiveTex = mock.liveTextures.size;
+
+    // Toggle dark mode: bloom enabled -> allocates half-res bloomTexA + bloomTexB (800*600*4*2 = 3,840,000 bytes).
+    endure.setEnvironment({ bloomStrength: 0.5, ssaoStrength: 0 });
+    runFrame(2);
+    const darkStats = subsystem.getGpuStats();
+    const expectedBloomBytes = 800 * 600 * 4 * 2;
+    expect(darkStats.propsAndOtherBytes - lightBaseline.propsAndOtherBytes).toBe(expectedBloomBytes);
+    expect(darkStats.textureCount - lightBaseline.textureCount).toBe(2);
+    expect(mock.liveTextures.size).toBeGreaterThan(lightBaselineLiveTex);
+
+    // Toggle back to light mode: targets must be released and gpuBytes updated synchronously BEFORE next frame!
+    endure.setEnvironment({ bloomStrength: 0, ssaoStrength: 0 });
+    const immediateLightStats = subsystem.getGpuStats();
+    expect(immediateLightStats.propsAndOtherBytes).toBe(lightBaseline.propsAndOtherBytes);
+    expect(immediateLightStats.textureCount).toBe(lightBaseline.textureCount);
+    expect(subsystem.postProcessSetup(true)).toBeUndefined();
+
+    // Render light frame so FrameEngine also frees its offscreen post-processing input texture.
+    runFrame(3);
+    expect(subsystem.getGpuStats().propsAndOtherBytes).toBe(lightBaseline.propsAndOtherBytes);
+    expect(mock.liveTextures.size).toBe(lightBaselineLiveTex);
+
+    // Toggle dark mode ON again: bloom targets cleanly reallocate.
+    endure.setEnvironment({ bloomStrength: 0.4, ssaoStrength: 0 });
+    runFrame(4);
+    expect(subsystem.getGpuStats().propsAndOtherBytes - lightBaseline.propsAndOtherBytes).toBe(expectedBloomBytes);
+
+    subsystem.destroy();
+    engine.destroy();
+    endure.destroy();
+    expect(mock.liveBuffers.size).toBe(0);
+    expect(mock.liveTextures.size).toBe(0);
   });
 });

@@ -33,6 +33,7 @@ export function makeFakeDevice(): { device: GPUDevice; buffers: FakeBuffer[]; wr
     createPipelineLayout: named,
     createShaderModule: named,
     createRenderPipeline: named,
+    createRenderPipelineAsync: async (descriptor: { label?: string }) => named(descriptor),
     createComputePipeline: named,
     queue: {
       writeBuffer(buffer: FakeBuffer, _offset: number, data: ArrayBuffer | ArrayBufferView, start = 0, count?: number) {

@@ -7,6 +7,8 @@ export {
   validateProceduralBuildingBuffer,
 } from "./endure-controller.ts";
 export type { EndureControllerRuntimeHost, StoredMvtRouteOverlay } from "./endure-controller.ts";
+export { EndurePipelines } from "./endure-pipelines.ts";
+export type { EndureBuiltPipelines } from "./endure-pipelines.ts";
 export { EndureWorldSubsystem } from "./endure-world-subsystem.ts";
 export type { EndureWorldFrameInput } from "./endure-world-subsystem.ts";
 export {
@@ -59,9 +61,23 @@ export type { ResolvedEndureEnvironment } from "./endure-uniform.ts";
 export {
   computeInstancedBatchBounds,
   ENDURE_DEFAULT_CULL_DISTANCE_METERS,
+  parseTilePropKey,
+  partitionAndSortTileQuarters,
   propDensityShare,
   propThinnedCount,
   reliefLiftWorldZ,
+  TILE_PROP_FULL_DENSITY_ZOOM,
+  TILE_PROP_GROUND_SCATTER_MIN_ZOOM,
+  TILE_PROP_MAXIMUM_PER_TILE,
+  TILE_PROP_MINIMUM_ZOOM,
+  TILE_PROP_NEAR_DETAIL_ZOOM,
+  tileCenterGeo,
+  tilePropDensityShare,
+  tilePropDetailLevel,
+  tilePropQuarter,
+  tilePropQuarterDrawnCount,
+  treeInstancePriority,
+  treePriorityHash,
 } from "./endure-math.ts";
 export type { InstancedBatchBounds } from "./endure-math.ts";
 export {

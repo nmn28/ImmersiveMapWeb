@@ -232,6 +232,264 @@ export function propThinnedCount(instanceCount: number, share: number): number {
   return Math.max(1, Math.min(instanceCount, Math.ceil(instanceCount * share)));
 }
 
+/** Upstream `TreeSettings` defaults across all 4 engines. */
+export const TILE_PROP_MINIMUM_ZOOM = 14.0;
+export const TILE_PROP_GROUND_SCATTER_MIN_ZOOM = 15.2;
+export const TILE_PROP_FULL_DENSITY_ZOOM = 18.2;
+export const TILE_PROP_NEAR_DETAIL_ZOOM = 16.5;
+export const TILE_PROP_MAXIMUM_PER_TILE = 4000;
+
+/** Exact upstream `tile-parse/src/trees/scatter.rs::hash(cell_x, cell_y, salt)`. */
+export function treePriorityHash(x: number, y: number, salt: number): number {
+  let h = Math.imul(x >>> 0, 0x8da6b343) >>> 0;
+  h = (h ^ Math.imul(y >>> 0, 0xd8163841)) >>> 0;
+  h = (h ^ Math.imul(salt >>> 0, 0xcb1ab31f)) >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  h = Math.imul(h, 0x7feb352d) >>> 0;
+  h = (h ^ (h >>> 15)) >>> 0;
+  h = Math.imul(h, 0x846ca68b) >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h >>> 0;
+}
+
+/** Deterministic priority key from quantized Web Mercator `(lng, lat)` at LATTICE_ZOOM=16, TILE_EXTENT=4096. */
+export function treeInstancePriority(lng: number, lat: number): readonly [number, number, number] {
+  const LATTICE_SCALE = 4096 * 65536;
+  const MAPPED_SALT = 0x7ee50001;
+  const [nx, ny] = ImmersiveMapProjection.worldMercator(lat * DEG2RAD, lng * DEG2RAD);
+  const cx = Math.floor(nx * LATTICE_SCALE) >>> 0;
+  const cy = Math.floor(ny * LATTICE_SCALE) >>> 0;
+  const h = treePriorityHash(cx, cy, MAPPED_SALT);
+  const prio = treePriorityHash(h, 0x9e3779b9, MAPPED_SALT);
+  return [prio, cx, cy];
+}
+
+/** Parses `z/x/y` tile coordinates from any `:`-separated segment of `batchKey`. */
+export function parseTilePropKey(batchKey: string): { readonly z: number; readonly x: number; readonly y: number } | null {
+  for (const part of batchKey.split(":")) {
+    const segs = part.trim().split("/");
+    if (segs.length !== 3) continue;
+    const z = Number(segs[0]);
+    const x = Number(segs[1]);
+    const y = Number(segs[2]);
+    if (!Number.isInteger(z) || !Number.isInteger(x) || !Number.isInteger(y)) continue;
+    if (z < 0 || z > 22) continue;
+    const n = 1 << z;
+    if (x >= 0 && x < n && y >= 0 && y < n) {
+      return { z, x, y };
+    }
+  }
+  return null;
+}
+
+/** Center `{ lat, lng }` in degrees of slippy-map tile `(z, x, y)`. */
+export function tileCenterGeo(z: number, x: number, y: number): { readonly lat: number; readonly lng: number } {
+  const n = 1 << Math.max(0, Math.min(22, z));
+  const nx = (x + 0.5) / n;
+  const ny = (y + 0.5) / n;
+  const lng = ImmersiveMapProjection.longitudeFromNormalizedWorldX(nx) * RAD2DEG;
+  const lat = ImmersiveMapProjection.latitudeFromNormalizedWorldY(ny) * RAD2DEG;
+  return { lat, lng };
+}
+
+/** Upstream `TileQuarters` quadrant (`0=NW, 1=NE, 2=SW, 3=SE`) relative to tile `(z, x, y)` Mercator midpoint. */
+export function tilePropQuarter(z: number, x: number, y: number, lng: number, lat: number): number {
+  const n = 1 << Math.max(0, Math.min(22, z));
+  const midNx = (x + 0.5) / n;
+  const midNy = (y + 0.5) / n;
+  const [nx, ny] = ImmersiveMapProjection.worldMercator(lat * DEG2RAD, lng * DEG2RAD);
+  const qx = nx >= midNx ? 1 : 0;
+  const qy = ny >= midNy ? 1 : 0;
+  return qx | (qy << 1);
+}
+
+/** Upstream smooth zoom thinning: `share = min(1, 2^(zoom - fullDensityZoom))` (`minimumZoom = 14.0`, `fullDensityZoom = 18.2`). */
+export function tilePropDensityShare(maxDrawDistanceMeters: number, zoom: number): number {
+  if (maxDrawDistanceMeters > 700) return 1;
+  const minZoom = maxDrawDistanceMeters <= 160 ? TILE_PROP_GROUND_SCATTER_MIN_ZOOM : TILE_PROP_MINIMUM_ZOOM;
+  if (zoom < minZoom) return 0;
+  return Math.min(1, Math.pow(2, zoom - TILE_PROP_FULL_DENSITY_ZOOM));
+}
+
+/** Upstream `TreeDrawer.Item.instanceRanges` per-quarter drawn count: `min(len, max(ceil(len * share), 1))`. */
+export function tilePropQuarterDrawnCount(quarterLen: number, share: number): number {
+  if (quarterLen <= 0 || share <= 0) return 0;
+  if (share >= 1) return quarterLen;
+  return Math.max(1, Math.min(quarterLen, Math.ceil(quarterLen * share)));
+}
+
+/** Upstream `TreeRenderSubsystem`: `detail 0` at `zoom >= 16.5`, `detail 1` below `16.5`. */
+export function tilePropDetailLevel(zoom: number): 0 | 1 {
+  return zoom >= TILE_PROP_NEAR_DETAIL_ZOOM ? 0 : 1;
+}
+
+/**
+ * Returns `true` when the closest XY point on the tile-local AABB `[minX..maxX, minY..maxY]`
+ * to `eyeLocal` lies within `maxDrawDistanceMeters` metres.
+ */
+export function tileAabbWithinXyDistance(
+  eyeLocalX: number,
+  eyeLocalY: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+  maxDrawDistanceMeters: number,
+): boolean {
+  const cx = eyeLocalX < minX ? minX : eyeLocalX > maxX ? maxX : eyeLocalX;
+  const cy = eyeLocalY < minY ? minY : eyeLocalY > maxY ? maxY : eyeLocalY;
+  return Math.hypot(cx - eyeLocalX, cy - eyeLocalY) <= maxDrawDistanceMeters;
+}
+
+/**
+ * Exact 8-corner clip-space AABB frustum test against a column-major `pvTile` matrix
+ * using `[0, 1]` clip Z (WebGPU / Metal / Vulkan).
+ * Returns `false` (culled) if all 8 corners fail any single frustum plane:
+ * `cx < -cw`, `cx > cw`, `cy < -cw`, `cy > cw`, `cz < 0`, `cz > cw`, or `cw <= 0`.
+ */
+export function isTileAabbVisibleInClip(
+  pvTile: Mat4,
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+  zPadMeters = 0,
+): boolean {
+  const m0 = pvTile[0]!, m1 = pvTile[1]!, m2 = pvTile[2]!, m3 = pvTile[3]!;
+  const m4 = pvTile[4]!, m5 = pvTile[5]!, m6 = pvTile[6]!, m7 = pvTile[7]!;
+  const m8 = pvTile[8]!, m9 = pvTile[9]!, m10 = pvTile[10]!, m11 = pvTile[11]!;
+  const m12 = pvTile[12]!, m13 = pvTile[13]!, m14 = pvTile[14]!, m15 = pvTile[15]!;
+  const z0 = minZ - zPadMeters;
+  const z1 = maxZ + zPadMeters;
+
+  let allLeft = true;
+  let allRight = true;
+  let allBottom = true;
+  let allTop = true;
+  let allNear = true;
+  let allFar = true;
+  let allBehind = true;
+
+  for (let ix = 0; ix < 2; ix++) {
+    const x = ix === 0 ? minX : maxX;
+    const m0x = m0 * x + m12;
+    const m1x = m1 * x + m13;
+    const m2x = m2 * x + m14;
+    const m3x = m3 * x + m15;
+    for (let iy = 0; iy < 2; iy++) {
+      const y = iy === 0 ? minY : maxY;
+      const m0xy = m0x + m4 * y;
+      const m1xy = m1x + m5 * y;
+      const m2xy = m2x + m6 * y;
+      const m3xy = m3x + m7 * y;
+      for (let iz = 0; iz < 2; iz++) {
+        const z = iz === 0 ? z0 : z1;
+        const cx = m0xy + m8 * z;
+        const cy = m1xy + m9 * z;
+        const cz = m2xy + m10 * z;
+        const cw = m3xy + m11 * z;
+        if (cx >= -cw) allLeft = false;
+        if (cx <= cw) allRight = false;
+        if (cy >= -cw) allBottom = false;
+        if (cy <= cw) allTop = false;
+        if (cz >= 0) allNear = false;
+        if (cz <= cw) allFar = false;
+        if (cw > 0) allBehind = false;
+      }
+    }
+  }
+  return !(allLeft || allRight || allBottom || allTop || allNear || allFar || allBehind);
+}
+
+/** Partitions instances into 4 geographic quarters, sorts each by `scatter.rs::hash` priority, and enforces `cap <= 4000`. */
+export function partitionAndSortTileQuarters(
+  tile: { readonly z: number; readonly x: number; readonly y: number },
+  instances: readonly EndureInstanceInput[],
+  cap = TILE_PROP_MAXIMUM_PER_TILE,
+): {
+  readonly quarters: readonly [EndureInstanceInput[], EndureInstanceInput[], EndureInstanceInput[], EndureInstanceInput[]];
+  readonly quarterStarts: readonly [number, number, number, number, number];
+} {
+  type Entry = { readonly prio: number; readonly cx: number; readonly cy: number; readonly idx: number; readonly inst: EndureInstanceInput };
+  const buckets: [Entry[], Entry[], Entry[], Entry[]] = [[], [], [], []];
+  for (let i = 0; i < instances.length; i++) {
+    const inst = instances[i]!;
+    const q = tilePropQuarter(tile.z, tile.x, tile.y, inst.lng, inst.lat);
+    const [prio, cx, cy] = treeInstancePriority(inst.lng, inst.lat);
+    buckets[q]!.push({ prio, cx, cy, idx: i, inst });
+  }
+  for (let q = 0; q < 4; q++) {
+    buckets[q]!.sort((a, b) => a.prio - b.prio || a.cx - b.cx || a.cy - b.cy || a.idx - b.idx);
+  }
+  const total = buckets[0].length + buckets[1].length + buckets[2].length + buckets[3].length;
+  const maxTotal = Math.min(cap, TILE_PROP_MAXIMUM_PER_TILE);
+  if (total > maxTotal) {
+    const keep = [0, 0, 0, 0];
+    let kept = 0;
+    for (let q = 0; q < 4; q++) {
+      keep[q] = Math.floor((buckets[q]!.length * maxTotal) / total);
+      kept += keep[q]!;
+    }
+    let rem = Math.max(0, maxTotal - kept);
+    for (let q = 0; q < 4 && rem > 0; q++) {
+      if (keep[q]! < buckets[q]!.length) {
+        keep[q] = keep[q]! + 1;
+        rem -= 1;
+      }
+    }
+    for (let q = 0; q < 4; q++) {
+      buckets[q]!.length = keep[q]!;
+    }
+  }
+  const q0 = buckets[0].map((e) => e.inst);
+  const q1 = buckets[1].map((e) => e.inst);
+  const q2 = buckets[2].map((e) => e.inst);
+  const q3 = buckets[3].map((e) => e.inst);
+  const s0 = 0;
+  const s1 = q0.length;
+  const s2 = s1 + q1.length;
+  const s3 = s2 + q2.length;
+  const s4 = s3 + q3.length;
+  return { quarters: [q0, q1, q2, q3], quarterStarts: [s0, s1, s2, s3, s4] };
+}
+
+/**
+ * Writes a camera-independent tile-local Z-up metres `EndureInstance` (80 bytes / 20 floats)
+ * relative to `(tileLng, tileLat, 0)`. Premultiplying `EndureKitCamera` by `T_tile` reproduces
+ * `writeEndureInstanceRecord` with zero per-frame GPU buffer rebuilds.
+ */
+export function writeTileLocalInstanceRecord(
+  out: Float32Array,
+  floatOffset: number,
+  tileLat: number,
+  tileLng: number,
+  inst: EndureInstanceInput,
+  groundM = 0,
+  reliefStrength = 0,
+): void {
+  const tileLatRad = tileLat * DEG2RAD;
+  const instLatRad = inst.lat * DEG2RAD;
+  const [tileNx, tileNy] = ImmersiveMapProjection.worldMercator(tileLatRad, tileLng * DEG2RAD);
+  const [instNx, instNy] = ImmersiveMapProjection.worldMercator(instLatRad, inst.lng * DEG2RAD);
+  const tileCos = Math.max(1e-6, Math.abs(Math.cos(tileLatRad)));
+  const instCos = Math.max(1e-6, Math.abs(Math.cos(instLatRad)));
+  const tileMPerNorm = 40_075_016.686 * tileCos;
+  let dnx = instNx - tileNx;
+  if (dnx > 0.5) dnx -= 1;
+  else if (dnx < -0.5) dnx += 1;
+  const eastM = dnx * tileMPerNorm;
+  const northM = (tileNy - instNy) * tileMPerNorm;
+  const scaleRatio = tileCos / instCos;
+  const altM = inst.clampSeaLevel === true ? Math.max(0, inst.altitudeMeters ?? 0) : (inst.altitudeMeters ?? 0);
+  const localZM =
+    reliefStrength > 0 && (inst.relativeToGround === true || inst.altitudeMeters === undefined)
+      ? groundM * reliefStrength + altM * scaleRatio
+      : altM * scaleRatio;
+  writeEndureInstanceRecord(out, floatOffset, eastM, northM, localZM, scaleRatio, inst);
+}
+
 /** Precomputed geographic bounding sphere & LOD metadata for an instanced batch. */
 export interface InstancedBatchBounds {
   readonly centerLng: number;

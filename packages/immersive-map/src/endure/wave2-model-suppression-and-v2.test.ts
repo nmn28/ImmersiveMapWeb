@@ -107,6 +107,7 @@ function makeFakeDevice(): { readonly device: GPUDevice; readonly createdBuffers
     createPipelineLayout: () => ({}) as GPUPipelineLayout,
     createShaderModule: () => ({}) as GPUShaderModule,
     createRenderPipeline: () => ({}) as GPURenderPipeline,
+    createRenderPipelineAsync: async () => ({}) as GPURenderPipeline,
     createCommandEncoder: () =>
       ({
         beginRenderPass: () => ({
@@ -797,6 +798,129 @@ describe("Wave 2: London Stadium tree/prop suppression, strict v2 building layou
       expect(lmkHit.landmarkSlug).toBe("lmk_span_fallback");
       expect(lmkHit.osmId).toBe(246813579);
     }
+
+    subsystem.destroy();
+  });
+
+  test("Step 2B tile-prop static quarters: smooth z15.9->z16.1, LOD0/LOD1 switch at z16.5, 0 rebuilds/frame, palette dedup", () => {
+    const controller = new ImmersiveMapEndureController();
+    const { device } = makeFakeDevice();
+
+    // Register 48 assets sharing just 2 palette textures -> must deduplicate to 2 GPU textures!
+    const palA = new Uint8Array(16 * 16 * 4).fill(120);
+    const palB = new Uint8Array(16 * 16 * 4).fill(200);
+    const baseMesh = makeSimpleCubeMesh(4, 10);
+    const lod1Mesh = {
+      vertices: baseMesh.vertices,
+      indices: new Uint32Array([0, 1, 2]), // 1 triangle vs cube's 12 triangles
+      texture: { rgba: palA, width: 16, height: 16 },
+    };
+    for (let i = 0; i < 48; i++) {
+      controller.registerInstancedAsset(`kit_${i}`, {
+        ...baseMesh,
+        texture: { rgba: i % 2 === 0 ? palA : palB, width: 16, height: 16 },
+      });
+    }
+    controller.registerInstancedAsset("oak", { ...baseMesh, texture: { rgba: palA, width: 16, height: 16 } });
+    controller.registerInstancedAsset("oak_lod1", lod1Mesh);
+
+    const tileZ = 15;
+    const tileX = 5268;
+    const tileY = 12708;
+    const focusLat = 37.396;
+    const focusLng = -122.09;
+    const instances = Array.from({ length: 80 }, (_, i) => ({
+      id: `t_${i}`,
+      lng: focusLng + ((i & 1) === 0 ? -0.0002 : 0.0002) + Math.floor(i / 4) * 1e-6,
+      lat: focusLat + ((i & 2) === 0 ? 0.0002 : -0.0002) + Math.floor(i / 4) * 1e-6,
+      maxDistanceMeters: 250,
+    }));
+    controller.setInstancedBatch(`tile_props:${tileZ}/${tileX}/${tileY}:oak`, "oak", instances);
+
+    let zoom = 13.8;
+    let camLat = focusLat;
+    let camLng = focusLng;
+    const makeInput = (): EndureWorldFrameInput => {
+      const cam = makeCameraFrame({ focusLng: camLng, focusLat: camLat, zoom, distanceMeters: 160, pitchDeg: 35 });
+      return {
+        renderSurfaceMode: "flat",
+        flatRenderState: cam.flatRenderState,
+        presentation: makeFakePresentation(cam.flatRenderState),
+        projectionView: cam.camera.cameraMatrix!,
+        view: cam.camera.view!,
+        cameraEye: cam.camera.eye,
+        cameraBearing: 0,
+        centerWorldMercator: cam.centerWorldMercator,
+        drawWidth: cam.cssWidth,
+        drawHeight: cam.cssHeight,
+        cssWidth: cam.cssWidth,
+        cssHeight: cam.cssHeight,
+        pixelsPerPoint: 1,
+        planningZoom: zoom,
+        visibleTiles: [],
+        timeSeconds: 1,
+        tileZoomLevel: 15,
+        relief: undefined,
+        shadowFrameState: undefined,
+        resolvedShadowFrameState: undefined,
+        elevation: () => 0,
+        sceneModelsPickData: () => null,
+        modelTilesPickData: () => null,
+        modelFootprints: [],
+      };
+    };
+
+    const subsystem = new EndureWorldSubsystem(
+      { device, colorFormat: "bgra8unorm", depthStencilFormat: "depth24plus-stencil8", sampleCount: 1 },
+      controller,
+      makeInput,
+    );
+    const runFrame = () => subsystem.update({ planningZoom: zoom, drawWidth: 800, drawHeight: 600 } as never);
+
+    // Run enough frames so progressive asset upload finishes all 50 assets
+    for (let f = 0; f < 30; f++) runFrame();
+    expect(subsystem.sharedInstancedTextureCount()).toBe(2);
+
+    // Below minimumZoom (14.0) -> 0 drawn
+    zoom = 13.8;
+    runFrame();
+    const rebuildsAfterInit = subsystem.instancedBatchRebuildsTotal();
+    expect(rebuildsAfterInit).toBe(1);
+    expect(subsystem.drawnInstancedPropCount()).toBe(0);
+    expect(subsystem.drawnInstancedTriangleCount()).toBe(0);
+
+    // z15.9 -> detail 1 (_lod1: 1 tri/instance)
+    zoom = 15.9;
+    runFrame();
+    const drawn159 = subsystem.drawnInstancedPropCount();
+    expect(drawn159).toBeGreaterThan(0);
+    expect(drawn159).toBeLessThan(80);
+    expect(subsystem.drawnInstancedTriangleCount()).toBe(drawn159);
+
+    // z16.1 -> detail 1 (_lod1), smoothly higher than z15.9
+    zoom = 16.1;
+    runFrame();
+    const drawn161 = subsystem.drawnInstancedPropCount();
+    expect(drawn161).toBeGreaterThan(drawn159);
+    expect(drawn161).toBeLessThan(80);
+    expect(subsystem.drawnInstancedTriangleCount()).toBe(drawn161);
+
+    // z16.6 -> detail 0 (baseMesh tris/instance > lod1 1 tri/instance)
+    zoom = 16.6;
+    runFrame();
+    const drawn166 = subsystem.drawnInstancedPropCount();
+    expect(drawn166).toBeGreaterThan(0);
+    const lod0Tris = baseMesh.indices.length / 3;
+    expect(lod0Tris).toBeGreaterThan(1);
+    expect(subsystem.drawnInstancedTriangleCount()).toBe(drawn166 * lod0Tris);
+
+    // Pan across 5 frames -> ZERO rebuilds!
+    for (let s = 0; s < 5; s++) {
+      camLat = focusLat + s * 1e-5;
+      camLng = focusLng + s * 1e-5;
+      runFrame();
+    }
+    expect(subsystem.instancedBatchRebuildsTotal()).toBe(rebuildsAfterInit);
 
     subsystem.destroy();
   });

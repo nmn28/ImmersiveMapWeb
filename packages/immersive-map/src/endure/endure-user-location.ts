@@ -34,10 +34,14 @@ export class EndureUserLocationRenderer {
   private readonly uniformStaging = new Float32Array(PINS_2D_UNIFORM_BYTES / 4);
   private readonly instanceStaging = new Float32Array(MAX_USER_LOCATION_INSTANCES * PIN_2D_INSTANCE_FLOATS);
   private pipeline: GPURenderPipeline | undefined;
+  private prewarmPromise: Promise<void> | undefined;
   private activeInstances = 0;
   private destroyed = false;
 
-  constructor(context: TilePipelineContext) {
+  constructor(
+    context: TilePipelineContext,
+    private readonly onReady: () => void = () => undefined,
+  ) {
     this.device = context.device;
     this.colorFormat = context.colorFormat;
 
@@ -75,22 +79,40 @@ export class EndureUserLocationRenderer {
         { binding: 1, resource: { buffer: this.instanceBuffer } },
       ],
     });
+
+    void this.prewarm();
   }
 
-  private getPipeline(): GPURenderPipeline {
-    if (this.pipeline !== undefined) return this.pipeline;
+  get isPipelineReady(): boolean {
+    return this.pipeline !== undefined;
+  }
+
+  prewarm(): Promise<void> {
+    if (this.pipeline !== undefined) return Promise.resolve();
+    if (this.prewarmPromise !== undefined) return this.prewarmPromise;
     const mod = this.device.createShaderModule({ label: "endure pins 2d", code: pins2dSource });
     const layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.bindGroupLayout] });
     // Overlay pass in FrameEngine uses single-sample drawable + depth32float overlay depth.
-    this.pipeline = this.device.createRenderPipeline({
-      label: "endure user location pins 2d",
-      layout,
-      vertex: { module: mod, entryPoint: "vs_pins_2d" },
-      fragment: { module: mod, entryPoint: "fs_pins_2d", targets: [{ format: this.colorFormat, blend: alphaBlend }] },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "always" },
-    });
-    return this.pipeline;
+    this.prewarmPromise = this.device
+      .createRenderPipelineAsync({
+        label: "endure user location pins 2d",
+        layout,
+        vertex: { module: mod, entryPoint: "vs_pins_2d" },
+        fragment: { module: mod, entryPoint: "fs_pins_2d", targets: [{ format: this.colorFormat, blend: alphaBlend }] },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+        depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "always" },
+      })
+      .then((pipeline) => {
+        if (this.destroyed) return;
+        this.pipeline = pipeline;
+        this.onReady();
+      })
+      .catch((error: unknown) => {
+        if (!this.destroyed) {
+          console.error(`ImmersiveMap Endure user location pipeline could not compile: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      });
+    return this.prewarmPromise;
   }
 
   get hasContent(): boolean {
@@ -198,8 +220,8 @@ export class EndureUserLocationRenderer {
   }
 
   encode(pass: GPURenderPassEncoder): void {
-    if (this.activeInstances === 0) return;
-    pass.setPipeline(this.getPipeline());
+    if (this.pipeline === undefined || this.activeInstances === 0) return;
+    pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, this.bindGroup);
     pass.draw(6, this.activeInstances);
   }
