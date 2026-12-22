@@ -3,12 +3,17 @@
 
 import type { EndureStylePreset } from "../style-file/presets/endure.ts";
 import {
+  archiveModelFootprintsEqual,
+  type ArchiveModelFootprint,
+} from "../render/core/scene-model-frame-state.ts";
+import {
   clusterPoints as runClusterPoints,
   ENDURE_DEFAULT_CLUSTER_MAX_ZOOM,
   ENDURE_DEFAULT_CLUSTER_RADIUS_PX,
   type EndureClusterInputPoint,
   type EndureClusterItem,
 } from "./endure-cluster.ts";
+import { buildEndureTreeSuppression, isEndureTreeAssetId } from "./endure-math.ts";
 import {
   defaultEndureEnvironment,
   mergeEndureEnvironment,
@@ -193,6 +198,10 @@ export interface EndureControllerRuntimeHost {
   readonly requestFrame: () => void;
   readonly syncEngineEnvironment: (env: ResolvedEndureEnvironment) => void;
   readonly syncHiddenBuildings: (hiddenIds: ReadonlySet<bigint | number>, coveredTiles: ReadonlySet<string>) => void;
+  readonly syncEndureTreeSuppression?: (
+    coveredZ15Tiles: ReadonlySet<string>,
+    sparseFootprints: readonly ArchiveModelFootprint[],
+  ) => void;
   readonly syncContinuousRendering: (active: boolean) => void;
   readonly syncAmbientRendering?: (active: boolean) => void;
   readonly pick: (screenX: number, screenY: number) => EndurePickResult | null;
@@ -244,6 +253,9 @@ export class ImmersiveMapEndureController {
   private highlightSeedValue = 0;
   private hiddenBuildingIdsSet: ReadonlySet<bigint | number> = new Set();
   private proceduralCoveredTilesSet: ReadonlySet<string> = new Set();
+  private endureTreeCoveredZ15Set: ReadonlySet<string> = new Set();
+  private endureTreeSparseFootprintsList: readonly ArchiveModelFootprint[] = [];
+  private endureTreeSuppressionVersionCounter = 0;
   private modelArchiveReplacedIds: number[] = [];
   private readonly replacedListeners = new Set<(ids: readonly number[]) => void>();
   private readonly beforeFrameListeners = new Set<(dtSec: number, nowSec: number) => void>();
@@ -265,6 +277,7 @@ export class ImmersiveMapEndureController {
       this.beforeFrameHostUnsubs.set(listener, host.onBeforeFrame(listener));
     }
     host.syncHiddenBuildings(this.hiddenBuildingIdsSet, this.proceduralCoveredTilesSet);
+    host.syncEndureTreeSuppression?.(this.endureTreeCoveredZ15Set, this.endureTreeSparseFootprintsList);
     host.syncContinuousRendering(this.needsContinuousRendering);
     host.syncAmbientRendering?.(this.needsAmbientRendering);
     host.requestFrame();
@@ -598,8 +611,52 @@ export class ImmersiveMapEndureController {
     return true;
   }
 
+  /** Dense CHM-covered `z15` tile keys (`"15/x/y"`, `>= 30` Endure trees) suppressing upstream trees at `z >= 15`. */
+  get endureTreeCoveredZ15Tiles(): ReadonlySet<string> {
+    return this.endureTreeCoveredZ15Set;
+  }
+
+  /** `8.0 m` normalized Mercator clearance boxes for sparse Endure trees (`1..29` per z15 tile), applied at `z >= 15`. */
+  get endureTreeSparseFootprints(): readonly ArchiveModelFootprint[] {
+    return this.endureTreeSparseFootprintsList;
+  }
+
+  /** Monotonic revision bumped ONLY when an Endure tree prop batch is added, updated, or removed. */
+  get endureTreeSuppressionVersion(): number {
+    return this.endureTreeSuppressionVersionCounter;
+  }
+
+  private rebuildEndureTreeSuppression(): void {
+    const treeBatches: (readonly EndureInstanceInput[])[] = [];
+    for (const batch of this.instancedBatchesMap.values()) {
+      if (isEndureTreeAssetId(batch.assetId)) {
+        treeBatches.push(batch.instances);
+      }
+    }
+    const { coveredZ15Tiles, sparseFootprints } = buildEndureTreeSuppression(treeBatches);
+    let coveredSame = this.endureTreeCoveredZ15Set.size === coveredZ15Tiles.size;
+    if (coveredSame) {
+      for (const k of coveredZ15Tiles) {
+        if (!this.endureTreeCoveredZ15Set.has(k)) {
+          coveredSame = false;
+          break;
+        }
+      }
+    }
+    if (coveredSame && archiveModelFootprintsEqual(this.endureTreeSparseFootprintsList, sparseFootprints)) {
+      return;
+    }
+    this.endureTreeCoveredZ15Set = coveredZ15Tiles;
+    this.endureTreeSparseFootprintsList = sparseFootprints;
+    this.endureTreeSuppressionVersionCounter += 1;
+    this.host?.syncEndureTreeSuppression?.(this.endureTreeCoveredZ15Set, this.endureTreeSparseFootprintsList);
+  }
+
   /** Sets or replaces an instanced placement batch for `assetId`. */
   setInstancedBatch(batchKey: string, assetId: string, instances: readonly EndureInstanceInput[]): void {
+    const prev = this.instancedBatchesMap.get(batchKey);
+    const oldWasTree = prev !== undefined && isEndureTreeAssetId(prev.assetId);
+    const newIsTree = isEndureTreeAssetId(assetId);
     const hasWindEnabled = instances.some((inst) => inst.windEnabled === true);
     this.instancedBatchesMap.set(batchKey, {
       batchKey,
@@ -608,13 +665,21 @@ export class ImmersiveMapEndureController {
       hasWindEnabled,
       revision: ++this.revisionCounter,
     });
+    if (oldWasTree || newIsTree) {
+      this.rebuildEndureTreeSuppression();
+    }
     this.syncContinuousState();
     this.host?.requestFrame();
   }
 
   /** Removes an instanced batch and frees its GPU instance buffer. */
   removeInstancedBatch(batchKey: string): void {
-    if (!this.instancedBatchesMap.delete(batchKey)) return;
+    const prev = this.instancedBatchesMap.get(batchKey);
+    if (prev === undefined) return;
+    this.instancedBatchesMap.delete(batchKey);
+    if (isEndureTreeAssetId(prev.assetId)) {
+      this.rebuildEndureTreeSuppression();
+    }
     this.syncContinuousState();
     this.host?.requestFrame();
   }
@@ -984,6 +1049,7 @@ export class ImmersiveMapEndureController {
     this.pendingDynamicWaterBytesMap.clear();
     this.instancedAssetsMap.clear();
     this.instancedBatchesMap.clear();
+    this.rebuildEndureTreeSuppression();
     this.kitTileState.destroy();
     this.weatherConfig = {};
     this.drapedRoutesList = [];

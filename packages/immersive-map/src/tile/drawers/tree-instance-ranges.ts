@@ -83,6 +83,25 @@ export function filterTreeInstancesAgainstFootprints(
   }
   if (overlapping.length === 0) return null;
 
+  // 16x16 tile-local spatial grid so checking sparse Endure tree footprints & archive models
+  // stays O(1) per upstream tree even on full 4000-tree tiles.
+  const GRID_DIM = 16;
+  const grid: number[][] = Array.from({ length: GRID_DIM * GRID_DIM }, () => []);
+  const invTileSpan = tilesPerAxis;
+  for (let fpIdx = 0; fpIdx < overlapping.length; fpIdx++) {
+    const fp = overlapping[fpIdx]!;
+    const cMinX = Math.max(0, Math.min(GRID_DIM - 1, Math.floor((fp.minX - tileMinX) * invTileSpan * GRID_DIM)));
+    const cMaxX = Math.max(0, Math.min(GRID_DIM - 1, Math.floor((fp.maxX - tileMinX) * invTileSpan * GRID_DIM)));
+    const cMinY = Math.max(0, Math.min(GRID_DIM - 1, Math.floor((fp.minY - tileMinY) * invTileSpan * GRID_DIM)));
+    const cMaxY = Math.max(0, Math.min(GRID_DIM - 1, Math.floor((fp.maxY - tileMinY) * invTileSpan * GRID_DIM)));
+    for (let cy = cMinY; cy <= cMaxY; cy++) {
+      const row = cy * GRID_DIM;
+      for (let cx = cMinX; cx <= cMaxX; cx++) {
+        grid[row + cx]!.push(fpIdx);
+      }
+    }
+  }
+
   const view = new DataView(instanceBytes.buffer, instanceBytes.byteOffset, instanceBytes.byteLength);
   const isSuppressed = (idx: number): boolean => {
     const base = idx * stride;
@@ -90,8 +109,11 @@ export function filterTreeInstancesAgainstFootprints(
     const ty = view.getFloat32(base + 4, true);
     const nx = (tileX + tx / 4096) / tilesPerAxis;
     const ny = (tileY + 1 - ty / 4096) / tilesPerAxis;
-    for (const fp of overlapping) {
-      if (footprintContainsMercatorXY(fp, nx, ny)) return true;
+    const cx = Math.max(0, Math.min(GRID_DIM - 1, Math.floor((nx - tileMinX) * invTileSpan * GRID_DIM)));
+    const cy = Math.max(0, Math.min(GRID_DIM - 1, Math.floor((ny - tileMinY) * invTileSpan * GRID_DIM)));
+    const cell = grid[cy * GRID_DIM + cx]!;
+    for (let i = 0; i < cell.length; i++) {
+      if (footprintContainsMercatorXY(overlapping[cell[i]!]!, nx, ny)) return true;
     }
     return false;
   };
@@ -139,4 +161,67 @@ export function filterTreeInstancesAgainstFootprints(
     count: keptCount,
     quarterStarts: outQuarters,
   };
+}
+
+/**
+ * Applies both archive-model footprint suppression (all zooms) and G3 selective Endure-tree
+ * suppression (`tileZ >= 15` only: O(1) whole-tile suppression for dense CHM-covered z15 tiles,
+ * plus `8.0 m` 16x16-grid spatial suppression for sparse Endure tree placements).
+ *
+ * Returns `null` when zero trees are suppressed (fast path: draw directly from the tile arena).
+ */
+export function filterTreeInstancesWithEndureSuppression(
+  tileZ: number,
+  tileX: number,
+  tileY: number,
+  instanceBytes: Uint8Array,
+  count: number,
+  quarterStarts: readonly number[],
+  archiveFootprints: readonly ArchiveModelFootprint[],
+  endureCoveredZ15Tiles: ReadonlySet<string>,
+  endureSparseFootprints: readonly ArchiveModelFootprint[],
+): FilteredTreeInstances | null {
+  if (count <= 0 || tileZ < 0 || tileZ > 24 || tileX < 0 || tileY < 0) return null;
+  if (tileZ >= 15 && endureCoveredZ15Tiles.size > 0) {
+    const shift = tileZ - 15;
+    if (shift < 31 && endureCoveredZ15Tiles.has(`15/${tileX >>> shift}/${tileY >>> shift}`)) {
+      return {
+        bytes: new Uint8Array(new ArrayBuffer(0)),
+        count: 0,
+        quarterStarts: quarterStarts.length === quarterCount + 1 ? [0, 0, 0, 0, 0] : [],
+      };
+    }
+  }
+  const applySparse = tileZ >= 15 && endureSparseFootprints.length > 0;
+  if (!applySparse) {
+    return filterTreeInstancesAgainstFootprints(
+      tileZ,
+      tileX,
+      tileY,
+      instanceBytes,
+      count,
+      quarterStarts,
+      archiveFootprints,
+    );
+  }
+  if (archiveFootprints.length === 0) {
+    return filterTreeInstancesAgainstFootprints(
+      tileZ,
+      tileX,
+      tileY,
+      instanceBytes,
+      count,
+      quarterStarts,
+      endureSparseFootprints,
+    );
+  }
+  return filterTreeInstancesAgainstFootprints(
+    tileZ,
+    tileX,
+    tileY,
+    instanceBytes,
+    count,
+    quarterStarts,
+    [...archiveFootprints, ...endureSparseFootprints],
+  );
 }

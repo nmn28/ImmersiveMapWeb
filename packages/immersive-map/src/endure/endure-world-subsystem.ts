@@ -60,6 +60,7 @@ import {
   computeVertexAabb,
   flatWorldToGeo,
   geoToFlatWorld,
+  isLowGroundcoverAssetId,
   isTileAabbVisibleInClip,
   parseTilePropKey,
   partitionAndSortTileQuarters,
@@ -73,10 +74,13 @@ import {
   resolveInstanceMaxDistance,
   screenPointToWorldRay,
   TILE_PROP_MAXIMUM_PER_TILE,
+  tileAabbCenterXyDistance,
   tileAabbWithinXyDistance,
+  tileAabbXyDistance,
   tileCenterGeo,
   tilePropDensityShare,
   tilePropDetailLevel,
+  tilePropQuarterDetailLevel,
   tilePropQuarterDrawnCount,
   writeEndureInstanceRecord,
   writeTileLocalInstanceRecord,
@@ -2326,12 +2330,27 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     }
   }
 
-  private resolveInstancedAssetForDetail(batch: GpuInstancedBatch): GpuInstancedAsset | undefined {
-    if (batch.activeDetailLevel >= 1) {
+  private resolveInstancedAssetForDetail(batch: GpuInstancedBatch, detailLevel = batch.activeDetailLevel): GpuInstancedAsset | undefined {
+    if (detailLevel >= 1) {
       const lod1 = this.instancedAssets.get(batch.lod1AssetId);
       if (lod1 !== undefined && lod1.indexCount > 0) return lod1;
     }
     return this.instancedAssets.get(batch.assetId);
+  }
+
+  /** Dense CHM-covered `z15` tile keys (`"15/x/y"`, `>= 30` Endure trees) suppressing upstream trees at `z >= 15`. */
+  get endureTreeCoveredZ15Tiles(): ReadonlySet<string> {
+    return this.controller.endureTreeCoveredZ15Tiles;
+  }
+
+  /** `8.0 m` normalized Mercator clearance boxes for sparse Endure trees (`1..29` per z15 tile), applied at `z >= 15`. */
+  get endureTreeSparseFootprints(): readonly ArchiveModelFootprint[] {
+    return this.controller.endureTreeSparseFootprints;
+  }
+
+  /** Monotonic revision bumped ONLY when an Endure tree prop batch is added, updated, or removed. */
+  get endureTreeSuppressionVersion(): number {
+    return this.controller.endureTreeSuppressionVersion;
   }
 
   private computeBuildingsFootprintsKeyForTile(tile: { readonly z: number; readonly x: number; readonly y: number }): string {
@@ -2690,7 +2709,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     for (const [batchKey, stored] of desired) {
       const gpuBatch = this.instancedBatches.get(batchKey);
       if (gpuBatch === undefined) continue;
-      const asset = this.resolveInstancedAssetForDetail(gpuBatch);
+      const lod0Asset = this.resolveInstancedAssetForDetail(gpuBatch, 0);
+      const lod1Asset = this.resolveInstancedAssetForDetail(gpuBatch, 1) ?? lod0Asset;
+      const asset = gpuBatch.activeDetailLevel >= 1 ? (lod1Asset ?? lod0Asset) : (lod0Asset ?? lod1Asset);
+      const shadowAsset = lod1Asset ?? lod0Asset;
       if (asset === undefined || stored.instances.length === 0) {
         gpuBatch.visibleCount = 0;
         gpuBatch.casterCount = 0;
@@ -2706,7 +2728,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         const effectiveShare = rawShare * capScale;
 
         let batchVisible = 0;
-        let batchCasters = 0;
+        let batchVisibleTris = 0;
+        let batchNearCasters = 0;
+        const castsNearShadow = hasShadows && !isLowGroundcoverAssetId(stored.assetId);
         if (effectiveShare > 0) {
           // Shared per-tile camera uniform: compute `pvTile`, `eyeLocal`, `lightPvTile`
           // AT MOST ONCE per active tile per frame (<= 4 tiles instead of 91 batches!).
@@ -2757,19 +2781,28 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           for (let q = 0; q < 4; q++) {
             const quarter = tp.quarters[q];
             if (quarter === null || quarter === undefined || quarter.count === 0) continue;
-            if (
-              !tileAabbWithinXyDistance(
-                eyeLocalX,
-                eyeLocalY,
-                quarter.aabbMinX,
-                quarter.aabbMinY,
-                quarter.aabbMaxX,
-                quarter.aabbMaxY,
-                gpuBatch.bounds.maxDrawDistanceMeters,
-              )
-            ) {
+            const quarterDistM = tileAabbXyDistance(
+              eyeLocalX,
+              eyeLocalY,
+              quarter.aabbMinX,
+              quarter.aabbMinY,
+              quarter.aabbMaxX,
+              quarter.aabbMaxY,
+            );
+            if (quarterDistM > gpuBatch.bounds.maxDrawDistanceMeters) {
               continue;
             }
+            const quarterCenterDistM = tileAabbCenterXyDistance(
+              eyeLocalX,
+              eyeLocalY,
+              quarter.aabbMinX,
+              quarter.aabbMinY,
+              quarter.aabbMaxX,
+              quarter.aabbMaxY,
+            );
+            const qDetail = tilePropQuarterDetailLevel(frame.planningZoom, quarterCenterDistM);
+            const qAsset = qDetail >= 1 ? (lod1Asset ?? lod0Asset) : (lod0Asset ?? lod1Asset);
+            if (qAsset === undefined) continue;
             const inView = isTileAabbVisibleInClip(
               camSlot.pvTile,
               quarter.aabbMinX,
@@ -2780,8 +2813,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
               quarter.aabbMaxZ,
               reliefPadM,
             );
+            // Static tile props (<= 700 m) cast NEAR shadows only (never FarShadowCasters),
+            // and low groundcover (grass/flower/bush) skips shadow-map rendering.
             const inNearShadow =
-              hasShadows &&
+              castsNearShadow &&
               camSlot.hasNearLightPv &&
               isTileAabbVisibleInClip(
                 camSlot.nearLightPvTile,
@@ -2793,51 +2828,27 @@ export class EndureWorldSubsystem implements RenderSubsystem {
                 quarter.aabbMaxZ,
                 reliefPadM,
               );
-            const inFarShadow =
-              hasShadows &&
-              camSlot.hasFarLightPv &&
-              isTileAabbVisibleInClip(
-                camSlot.farLightPvTile,
-                quarter.aabbMinX,
-                quarter.aabbMinY,
-                quarter.aabbMinZ,
-                quarter.aabbMaxX,
-                quarter.aabbMaxY,
-                quarter.aabbMaxZ,
-                reliefPadM,
-              );
             const drawn = tilePropQuarterDrawnCount(quarter.count, effectiveShare);
             if (inView && drawn > 0) {
               batchVisible += drawn;
+              batchVisibleTris += Math.floor(qAsset.indexCount / 3) * drawn;
               this.pushSortedPropDraw(
                 this.sortedPropWorldDraws,
-                asset,
+                qAsset,
                 camSlot.id,
                 camSlot.camWorldGroup,
                 quarter.group,
                 drawn,
               );
             }
-            if (inNearShadow && drawn > 0) {
-              batchCasters += drawn;
+            if (inNearShadow && drawn > 0 && shadowAsset !== undefined) {
+              batchNearCasters += drawn;
               this.activeHasShadowCasters = true;
               this.pushSortedPropDraw(
                 this.sortedPropNearShadowDraws,
-                asset,
+                shadowAsset,
                 camSlot.id,
                 camSlot.camNearGroup,
-                quarter.group,
-                drawn,
-              );
-            }
-            if (inFarShadow && drawn > 0) {
-              batchCasters += drawn;
-              this.activeHasShadowCasters = true;
-              this.pushSortedPropDraw(
-                this.sortedPropFarShadowDraws,
-                asset,
-                camSlot.id,
-                camSlot.camFarGroup,
                 quarter.group,
                 drawn,
               );
@@ -2854,24 +2865,21 @@ export class EndureWorldSubsystem implements RenderSubsystem {
             );
             camSlot.lastWorldUploadedFrame = this.frameCounter;
           }
-          if (batchCasters > 0 && camSlot.lastShadowUploadedFrame !== this.frameCounter) {
+          if (batchNearCasters > 0 && camSlot.lastShadowUploadedFrame !== this.frameCounter) {
             if (camSlot.hasNearLightPv) {
               this.writeBuildingKitCamera(camSlot.camNearBuffer, camSlot.pvTile, camSlot.eyeLocal, 1.0, camSlot.nearLightPvTile);
-            }
-            if (camSlot.hasFarLightPv) {
-              this.writeBuildingKitCamera(camSlot.camFarBuffer, camSlot.pvTile, camSlot.eyeLocal, 1.0, camSlot.farLightPvTile);
             }
             camSlot.lastShadowUploadedFrame = this.frameCounter;
           }
         }
 
-        if (gpuBatch.casterCount !== batchCasters) {
+        if (gpuBatch.casterCount !== batchNearCasters) {
           batchTopologyChanged = true;
         }
         gpuBatch.visibleCount = batchVisible;
-        gpuBatch.casterCount = batchCasters;
+        gpuBatch.casterCount = batchNearCasters;
         totalDrawnProps += batchVisible;
-        totalDrawnTris += Math.floor(asset.indexCount / 3) * batchVisible;
+        totalDrawnTris += batchVisibleTris;
         continue;
       }
 
@@ -2987,7 +2995,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           const offset = casterCount * INSTANCE_FLOATS;
           writeEndureInstanceRecord(this.casterStaging, offset, x, y, z, unitsPerMeter, inst);
           casterCount += 1;
-          if (inst.windEnabled) this.activeHasDynamicShadowCasters = true;
+          if (inst.windEnabled && this.controller.environment.windSpeed > 0.1) {
+            this.activeHasDynamicShadowCasters = true;
+          }
         }
       }
 
@@ -3023,9 +3033,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       if (visibleCount > 0) {
         this.pushSortedPropDraw(this.sortedPropWorldDraws, asset, 0, this.kitWorldGroup, gpuBatch.group, visibleCount);
       }
-      if (casterCount > 0) {
-        this.pushSortedPropDraw(this.sortedPropNearShadowDraws, asset, 0, this.kitNearShadowGroup, gpuBatch.casterGroup, casterCount);
-        this.pushSortedPropDraw(this.sortedPropFarShadowDraws, asset, 0, this.kitFarShadowGroup, gpuBatch.casterGroup, casterCount);
+      if (casterCount > 0 && shadowAsset !== undefined) {
+        this.pushSortedPropDraw(this.sortedPropNearShadowDraws, shadowAsset, 0, this.kitNearShadowGroup, gpuBatch.casterGroup, casterCount);
+        this.pushSortedPropDraw(this.sortedPropFarShadowDraws, shadowAsset, 0, this.kitFarShadowGroup, gpuBatch.casterGroup, casterCount);
       }
       totalDrawnProps += visibleCount;
       totalDrawnTris += Math.floor(asset.indexCount / 3) * visibleCount;

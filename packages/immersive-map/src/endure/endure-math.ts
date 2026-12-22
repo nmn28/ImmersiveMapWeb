@@ -5,6 +5,7 @@ import { ImmersiveMapProjection } from "../geo/immersive-map-projection.ts";
 import { mat4Invert } from "../math/mat4-invert.ts";
 import type { Mat4 } from "../math/matrix.ts";
 import type { Vec2, Vec3 } from "../math/vec.ts";
+import type { ArchiveModelFootprint } from "../render/core/scene-model-frame-state.ts";
 import type {
   EndureDrapedRoute,
   EndureInstanceCategory,
@@ -235,9 +236,93 @@ export function propThinnedCount(instanceCount: number, share: number): number {
 /** Upstream `TreeSettings` defaults across all 4 engines. */
 export const TILE_PROP_MINIMUM_ZOOM = 14.0;
 export const TILE_PROP_GROUND_SCATTER_MIN_ZOOM = 15.2;
-export const TILE_PROP_FULL_DENSITY_ZOOM = 18.2;
+export const TILE_PROP_FULL_DENSITY_ZOOM = 18.4;
 export const TILE_PROP_NEAR_DETAIL_ZOOM = 16.5;
+export const TILE_PROP_FULL_DETAIL_ZOOM = 17.5;
+export const TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M = 180.0;
 export const TILE_PROP_MAXIMUM_PER_TILE = 4000;
+
+/** G3 Selective Upstream-Tree Suppression constants across all 4 engines. */
+export const ENDURE_TREE_SUPPRESSION_MIN_ZOOM = 15;
+export const ENDURE_TREE_CHM_TILE_THRESHOLD = 30;
+export const ENDURE_TREE_SUPPRESSION_RADIUS_M = 8.0;
+
+/**
+ * Returns `true` when `assetId` identifies an Endure tree prop (`tree_*`, `h4bp_tree_*`,
+ * `tp_tree_*`) and NOT bushes, grass tufts, flowers, benches, tables, chairs, umbrellas, or playgrounds.
+ */
+export function isEndureTreeAssetId(assetId: string): boolean {
+  const lower = assetId.toLowerCase();
+  return lower.startsWith("tree_") || lower.startsWith("h4bp_tree_") || lower.startsWith("tp_tree_");
+}
+
+/**
+ * Returns `true` when `assetId` identifies low groundcover (`grass`, `flower`, `bush`)
+ * that skips shadow-map rendering. Trees, landmarks, benches, lamps, tables, and structures
+ * return `false` and keep casting shadows.
+ */
+export function isLowGroundcoverAssetId(assetId: string): boolean {
+  const lower = assetId.toLowerCase();
+  return lower.includes("grass") || lower.includes("flower") || lower.includes("bush");
+}
+
+/**
+ * Computes G3 selective upstream-tree suppression sets from all resident Endure tree prop batches:
+ * - `z15` tiles with `>= 30` Endure trees -> `"15/x/y"` in `coveredZ15Tiles` (O(1) whole-tile skip at `z >= 15`).
+ * - `z15` tiles with `1..29` Endure trees -> `8.0 m` normalized Mercator clearance boxes in `sparseFootprints`.
+ * - Uncovered `z15` tiles (`0` Endure trees) -> nothing suppressed.
+ */
+export function buildEndureTreeSuppression(
+  treeBatches: Iterable<readonly EndureInstanceInput[]>,
+): { readonly coveredZ15Tiles: ReadonlySet<string>; readonly sparseFootprints: readonly ArchiveModelFootprint[] } {
+  const Z15_TILES_PER_AXIS = 32768;
+  const byZ15 = new Map<string, { readonly tx: number; readonly ty: number; readonly points: [number, number, number][] }>();
+  for (const instances of treeBatches) {
+    for (let i = 0; i < instances.length; i++) {
+      const inst = instances[i]!;
+      if (!Number.isFinite(inst.lat) || !Number.isFinite(inst.lng)) continue;
+      const latRad = inst.lat * DEG2RAD;
+      const lngRad = inst.lng * DEG2RAD;
+      const [nx, ny] = ImmersiveMapProjection.worldMercator(latRad, lngRad);
+      const tx = Math.max(0, Math.min(Z15_TILES_PER_AXIS - 1, Math.floor(nx * Z15_TILES_PER_AXIS)));
+      const ty = Math.max(0, Math.min(Z15_TILES_PER_AXIS - 1, Math.floor(ny * Z15_TILES_PER_AXIS)));
+      const key = `15/${tx}/${ty}`;
+      let entry = byZ15.get(key);
+      if (entry === undefined) {
+        entry = { tx, ty, points: [] };
+        byZ15.set(key, entry);
+      }
+      entry.points.push([nx, ny, latRad]);
+    }
+  }
+  const coveredZ15Tiles = new Set<string>();
+  const sparseEntries: { readonly tx: number; readonly ty: number; readonly points: [number, number, number][] }[] = [];
+  for (const [key, entry] of byZ15) {
+    if (entry.points.length >= ENDURE_TREE_CHM_TILE_THRESHOLD) {
+      coveredZ15Tiles.add(key);
+    } else {
+      sparseEntries.push(entry);
+    }
+  }
+  sparseEntries.sort((a, b) => (a.tx !== b.tx ? a.tx - b.tx : a.ty - b.ty));
+  const sparseFootprints: ArchiveModelFootprint[] = [];
+  for (const entry of sparseEntries) {
+    for (const [nx, ny, latRad] of entry.points) {
+      const halfN = ENDURE_TREE_SUPPRESSION_RADIUS_M * ImmersiveMapProjection.worldUnitsPerMeter(latRad, 1.0);
+      if (halfN > 0 && Number.isFinite(halfN)) {
+        sparseFootprints.push({
+          minX: nx - halfN,
+          minY: ny - halfN,
+          maxX: nx + halfN,
+          maxY: ny + halfN,
+          minZM: 0,
+          maxZM: 1000,
+        });
+      }
+    }
+  }
+  return { coveredZ15Tiles, sparseFootprints };
+}
 
 /** Exact upstream `tile-parse/src/trees/scatter.rs::hash(cell_x, cell_y, salt)`. */
 export function treePriorityHash(x: number, y: number, salt: number): number {
@@ -303,7 +388,7 @@ export function tilePropQuarter(z: number, x: number, y: number, lng: number, la
   return qx | (qy << 1);
 }
 
-/** Upstream smooth zoom thinning: `share = min(1, 2^(zoom - fullDensityZoom))` (`minimumZoom = 14.0`, `fullDensityZoom = 18.2`). */
+/** Upstream smooth zoom thinning: `share = min(1, 2^(zoom - fullDensityZoom))` (`minimumZoom = 14.0`, `fullDensityZoom = 18.4`). */
 export function tilePropDensityShare(maxDrawDistanceMeters: number, zoom: number): number {
   if (maxDrawDistanceMeters > 700) return 1;
   const minZoom = maxDrawDistanceMeters <= 160 ? TILE_PROP_GROUND_SCATTER_MIN_ZOOM : TILE_PROP_MINIMUM_ZOOM;
@@ -324,6 +409,50 @@ export function tilePropDetailLevel(zoom: number): 0 | 1 {
 }
 
 /**
+ * G2 Per-Quarter Distance-Aware LOD:
+ * - `zoom < 16.5`: detail `1` (`_lod1`).
+ * - `zoom >= 17.5`: detail `0` (`d0`, full detail out to full draw distance).
+ * - `16.5 <= zoom < 17.5`: detail `0` when `quarterCenterDistMeters <= 180.0 m`, else detail `1` (`_lod1`).
+ */
+export function tilePropQuarterDetailLevel(zoom: number, quarterCenterDistMeters: number): 0 | 1 {
+  if (zoom < TILE_PROP_NEAR_DETAIL_ZOOM) return 1;
+  if (zoom >= TILE_PROP_FULL_DETAIL_ZOOM) return 0;
+  return quarterCenterDistMeters <= TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M ? 0 : 1;
+}
+
+/**
+ * Returns the closest XY distance (metres) from `eyeLocal` to the tile-local AABB `[minX..maxX, minY..maxY]`.
+ */
+export function tileAabbXyDistance(
+  eyeLocalX: number,
+  eyeLocalY: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+): number {
+  const cx = eyeLocalX < minX ? minX : eyeLocalX > maxX ? maxX : eyeLocalX;
+  const cy = eyeLocalY < minY ? minY : eyeLocalY > maxY ? maxY : eyeLocalY;
+  return Math.hypot(cx - eyeLocalX, cy - eyeLocalY);
+}
+
+/**
+ * Returns the XY distance (metres) from `eyeLocal` to the center of the tile-local AABB `[minX..maxX, minY..maxY]`.
+ */
+export function tileAabbCenterXyDistance(
+  eyeLocalX: number,
+  eyeLocalY: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+): number {
+  const cx = 0.5 * (minX + maxX);
+  const cy = 0.5 * (minY + maxY);
+  return Math.hypot(cx - eyeLocalX, cy - eyeLocalY);
+}
+
+/**
  * Returns `true` when the closest XY point on the tile-local AABB `[minX..maxX, minY..maxY]`
  * to `eyeLocal` lies within `maxDrawDistanceMeters` metres.
  */
@@ -336,9 +465,7 @@ export function tileAabbWithinXyDistance(
   maxY: number,
   maxDrawDistanceMeters: number,
 ): boolean {
-  const cx = eyeLocalX < minX ? minX : eyeLocalX > maxX ? maxX : eyeLocalX;
-  const cy = eyeLocalY < minY ? minY : eyeLocalY > maxY ? maxY : eyeLocalY;
-  return Math.hypot(cx - eyeLocalX, cy - eyeLocalY) <= maxDrawDistanceMeters;
+  return tileAabbXyDistance(eyeLocalX, eyeLocalY, minX, minY, maxX, maxY) <= maxDrawDistanceMeters;
 }
 
 /**

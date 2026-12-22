@@ -4,7 +4,9 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
 import { planSettingsApplication } from "../configuration/settings-application-planner.ts";
+import { ImmersiveMapProjection } from "../geo/immersive-map-projection.ts";
 import { ReplacedBuildings, SceneModelFrameState } from "../render/core/scene-model-frame-state.ts";
+import { filterTreeInstancesWithEndureSuppression } from "../tile/drawers/tree-instance-ranges.ts";
 import { ImmersiveMapSceneModel } from "../scene-models/immersive-map-scene-model.ts";
 import { ImmersiveMapSceneModelsController } from "../scene-models/immersive-map-scene-models-controller.ts";
 import { SceneModelPresentationStateStore } from "../scene-models/presentation/scene-model-presentation-state-store.ts";
@@ -14,6 +16,7 @@ import { ImmersiveMapEndureController } from "./endure-controller.ts";
 import {
   buildCloudDomeMesh,
   buildDrapedRouteMesh,
+  buildEndureTreeSuppression,
   buildLightningBoltVertices,
   buildOverlayVolumesMesh,
   computeInstancedBatchBounds,
@@ -21,6 +24,8 @@ import {
   ENDURE_DEFAULT_CULL_DISTANCE_METERS,
   flatWorldToGeo,
   geoToFlatWorld,
+  isEndureTreeAssetId,
+  isLowGroundcoverAssetId,
   isTileAabbVisibleInClip,
   parseTilePropKey,
   partitionAndSortTileQuarters,
@@ -34,13 +39,18 @@ import {
   reliefZFromMetres,
   resolveInstanceMaxDistance,
   TILE_PROP_FULL_DENSITY_ZOOM,
+  TILE_PROP_FULL_DETAIL_ZOOM,
   TILE_PROP_MAXIMUM_PER_TILE,
   TILE_PROP_MINIMUM_ZOOM,
   TILE_PROP_NEAR_DETAIL_ZOOM,
+  TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M,
+  tileAabbCenterXyDistance,
   tileAabbWithinXyDistance,
+  tileAabbXyDistance,
   tileCenterGeo,
   tilePropDensityShare,
   tilePropDetailLevel,
+  tilePropQuarterDetailLevel,
   tilePropQuarterDrawnCount,
   treeInstancePriority,
   writeEndureInstanceRecord,
@@ -569,28 +579,28 @@ describe("Endure 3D night shaders, sRGB prop upload, and relief datum grounding"
 
   test("Step 2B upstream tree quarter runs, smooth 2^(z-fullDensityZoom) share, detail 0/1 & maximumPerTile=4000", () => {
     expect(TILE_PROP_MINIMUM_ZOOM).toBe(14.0);
-    expect(TILE_PROP_FULL_DENSITY_ZOOM).toBe(18.2);
+    expect(TILE_PROP_FULL_DENSITY_ZOOM).toBe(18.4);
     expect(TILE_PROP_NEAR_DETAIL_ZOOM).toBe(16.5);
     expect(TILE_PROP_MAXIMUM_PER_TILE).toBe(4000);
 
     expect(tilePropDensityShare(250, 13.99)).toBe(0);
     const share159 = tilePropDensityShare(250, 15.9);
     const share161 = tilePropDensityShare(250, 16.1);
-    const share162 = tilePropDensityShare(250, 16.2);
-    const share172 = tilePropDensityShare(250, 17.2);
-    const share182 = tilePropDensityShare(250, 18.2);
-    expect(share159).toBeCloseTo(Math.pow(2, 15.9 - 18.2), 5);
-    expect(share161).toBeCloseTo(Math.pow(2, 16.1 - 18.2), 5);
-    expect(share162).toBeCloseTo(0.25, 5);
-    expect(share172).toBeCloseTo(0.5, 5);
-    expect(share182).toBe(1.0);
+    const share164 = tilePropDensityShare(250, 16.4);
+    const share174 = tilePropDensityShare(250, 17.4);
+    const share184 = tilePropDensityShare(250, 18.4);
+    expect(share159).toBeCloseTo(Math.pow(2, 15.9 - 18.4), 5);
+    expect(share161).toBeCloseTo(Math.pow(2, 16.1 - 18.4), 5);
+    expect(share164).toBeCloseTo(0.25, 5);
+    expect(share174).toBeCloseTo(0.5, 5);
+    expect(share184).toBe(1.0);
     expect(share161).toBeGreaterThan(share159);
     expect(share161 - share159).toBeLessThan(0.12);
 
     expect(tilePropDetailLevel(16.49)).toBe(1);
     expect(tilePropDetailLevel(16.5)).toBe(0);
-    expect(tilePropQuarterDrawnCount(100, share162)).toBe(25);
-    expect(tilePropQuarterDrawnCount(100, share172)).toBe(50);
+    expect(tilePropQuarterDrawnCount(100, share164)).toBe(25);
+    expect(tilePropQuarterDrawnCount(100, share174)).toBe(50);
     expect(tilePropQuarterDrawnCount(100, 0.001)).toBe(1);
     expect(tilePropQuarterDrawnCount(0, 1.0)).toBe(0);
 
@@ -633,5 +643,152 @@ describe("Endure 3D night shaders, sRGB prop upload, and relief datum grounding"
     // Distant beyond 600 m XY distance.
     expect(tileAabbWithinXyDistance(0, 0, 700, -20, 900, 40, 600)).toBe(false);
     expect(tileAabbWithinXyDistance(200, 0, 700, -20, 900, 40, 600)).toBe(true);
+  });
+
+  test("G2 per-quarter distance-aware LOD selects d0 vs d1 by zoom and quarter-center XY distance", () => {
+    expect(TILE_PROP_FULL_DETAIL_ZOOM).toBe(17.5);
+    expect(TILE_PROP_QUARTER_LOD0_MAX_DISTANCE_M).toBe(180.0);
+
+    // z < 16.5 -> always d1
+    expect(tilePropQuarterDetailLevel(14.0, 0)).toBe(1);
+    expect(tilePropQuarterDetailLevel(16.49, 10)).toBe(1);
+    expect(tilePropQuarterDetailLevel(16.49, 400)).toBe(1);
+
+    // 16.5 <= z < 17.5 -> d0 for <= 180 m center distance, d1 for > 180 m
+    expect(tilePropQuarterDetailLevel(16.5, 0)).toBe(0);
+    expect(tilePropQuarterDetailLevel(17.0, 120)).toBe(0);
+    expect(tilePropQuarterDetailLevel(17.0, 180.0)).toBe(0);
+    expect(tilePropQuarterDetailLevel(17.0, 180.01)).toBe(1);
+    expect(tilePropQuarterDetailLevel(17.49, 250)).toBe(1);
+
+    // z >= 17.5 -> always d0 out to full draw distance
+    expect(tilePropQuarterDetailLevel(17.5, 0)).toBe(0);
+    expect(tilePropQuarterDetailLevel(17.5, 500)).toBe(0);
+    expect(tilePropQuarterDetailLevel(18.5, 600)).toBe(0);
+
+    expect(tileAabbXyDistance(0, 0, -10, -10, 10, 10)).toBe(0);
+    expect(tileAabbXyDistance(0, 0, 180, 0, 220, 40)).toBeCloseTo(180, 6);
+    expect(tileAabbXyDistance(0, 0, 150, 0, 220, 40)).toBeCloseTo(150, 6);
+    expect(tileAabbXyDistance(0, 0, 0, 0, 486, 486)).toBe(0);
+    const centerDist = tileAabbCenterXyDistance(0, 0, 0, 0, 486, 486);
+    expect(centerDist).toBeCloseTo(Math.hypot(243, 243), 6);
+    expect(tilePropQuarterDetailLevel(17.0, centerDist)).toBe(1);
+
+    // Fix C1 low-groundcover shadow skip filter.
+    expect(isLowGroundcoverAssetId("bush_01")).toBe(true);
+    expect(isLowGroundcoverAssetId("h4bp_bush_m_flat")).toBe(true);
+    expect(isLowGroundcoverAssetId("itc1_Bush_01")).toBe(true);
+    expect(isLowGroundcoverAssetId("h4bp_grass_s_flat")).toBe(true);
+    expect(isLowGroundcoverAssetId("h4bp_flowers_01")).toBe(true);
+    expect(isLowGroundcoverAssetId("tree_oak")).toBe(false);
+    expect(isLowGroundcoverAssetId("h4bp_tree_oak_m_flat")).toBe(false);
+    expect(isLowGroundcoverAssetId("tp_tree_pine_l")).toBe(false);
+    expect(isLowGroundcoverAssetId("bench_park")).toBe(false);
+    expect(isLowGroundcoverAssetId("lamp_street")).toBe(false);
+    expect(isLowGroundcoverAssetId("table_picnic")).toBe(false);
+  });
+
+  test("G3 selective upstream-tree suppression handles uncovered, sparse (8 m), and CHM-covered (>= 30) z15 tiles", () => {
+    expect(isEndureTreeAssetId("tree_oak")).toBe(true);
+    expect(isEndureTreeAssetId("h4bp_tree_oak_m_flat")).toBe(true);
+    expect(isEndureTreeAssetId("tp_tree_pine_l")).toBe(true);
+    expect(isEndureTreeAssetId("h4bp_bush_boxwood")).toBe(false);
+    expect(isEndureTreeAssetId("grass_tuft_a")).toBe(false);
+    expect(isEndureTreeAssetId("flower_bed")).toBe(false);
+    expect(isEndureTreeAssetId("bench_park")).toBe(false);
+    expect(isEndureTreeAssetId("table_picnic")).toBe(false);
+    expect(isEndureTreeAssetId("chair_cafe")).toBe(false);
+    expect(isEndureTreeAssetId("umbrella_patio")).toBe(false);
+    expect(isEndureTreeAssetId("playground_slide")).toBe(false);
+
+    const tilePointGeo = (z: number, x: number, y: number, tx: number, ty: number) => {
+      const n = 2 ** z;
+      const nx = (x + tx / 4096) / n;
+      const ny = (y + 1 - ty / 4096) / n;
+      return {
+        lng: (ImmersiveMapProjection.longitudeFromNormalizedWorldX(nx) * 180) / Math.PI,
+        lat: (ImmersiveMapProjection.latitudeFromNormalizedWorldY(ny) * 180) / Math.PI,
+      };
+    };
+
+    const pSparse1 = tilePointGeo(15, 5268, 12708, 2048, 2048);
+    const pSparse2 = tilePointGeo(15, 5268, 12708, 3000, 3000);
+    const chmBatch = Array.from({ length: 35 }, (_, i) => tilePointGeo(15, 5269, 12708, 500 + i * 80, 1500));
+
+    // Verify controller updates suppression only for tree batches (NOT benches/bushes)
+    const ctrl = new ImmersiveMapEndureController();
+    const state = new SceneModelFrameState();
+    ctrl.attachHost({
+      requestFrame: () => {},
+      syncEngineEnvironment: () => {},
+      syncHiddenBuildings: () => {},
+      syncEndureTreeSuppression: (covered, sparse) => state.setEndureTreeSuppression(covered, sparse),
+      syncContinuousRendering: () => {},
+      pick: () => null,
+      getGpuBytes: () => 0,
+      onBeforeFrame: () => () => {},
+    });
+    const v0 = ctrl.endureTreeSuppressionVersion;
+    ctrl.setInstancedBatch("tile_props:15/5267/12710:bench_park", "bench_park", [tilePointGeo(15, 5267, 12710, 2048, 2048)]);
+    expect(ctrl.endureTreeSuppressionVersion).toBe(v0);
+
+    ctrl.setInstancedBatch("tile_props:15/5268/12708:h4bp_tree_oak", "h4bp_tree_oak", [pSparse1, pSparse2]);
+    ctrl.setInstancedBatch("tile_props:15/5269/12708:tp_tree_pine", "tp_tree_pine", chmBatch);
+    expect(ctrl.endureTreeCoveredZ15Tiles.has("15/5269/12708")).toBe(true);
+    expect(ctrl.endureTreeCoveredZ15Tiles.has("15/5268/12708")).toBe(false);
+    expect(ctrl.endureTreeSparseFootprints.length).toBe(2);
+    expect(state.isEndureTreeTileCovered(15, 5269, 12708)).toBe(true);
+    expect(state.isEndureTreeTileCovered(16, 5269 * 2, 12708 * 2)).toBe(true);
+    expect(state.isEndureTreeTileCovered(14, 2634, 6354)).toBe(false);
+
+    // Pack 3 upstream trees: 0 m, ~3.8 m (< 8 m), ~107 m (> 8 m).
+    const buf = new ArrayBuffer(3 * 16);
+    const dv = new DataView(buf);
+    const trees = [
+      [2048, 2048, 1],
+      [2064, 2048, 2],
+      [2500, 2048, 3],
+    ] as const;
+    trees.forEach(([tx, ty, tag], idx) => {
+      dv.setFloat32(idx * 16, tx, true);
+      dv.setFloat32(idx * 16 + 4, ty, true);
+      dv.setFloat32(idx * 16 + 8, 15, true);
+      dv.setUint32(idx * 16 + 12, tag, true);
+    });
+    const rawBytes = new Uint8Array(buf);
+    const qstarts = [0, 0, 1, 1, 3];
+    const { coveredZ15Tiles, sparseFootprints } = buildEndureTreeSuppression([[pSparse1, pSparse2], chmBatch]);
+
+    // Case 1: Uncovered tile (Rancho San Antonio, 0 Endure trees) -> 0 upstream trees suppressed!
+    expect(
+      filterTreeInstancesWithEndureSuppression(15, 5267, 12710, rawBytes, 3, qstarts, [], coveredZ15Tiles, sparseFootprints),
+    ).toBeNull();
+
+    // Case 2: Sparse tile (2 Endure trees) -> only colliding trees within 8 m suppressed!
+    const sparseFiltered = filterTreeInstancesWithEndureSuppression(
+      15, 5268, 12708, rawBytes, 3, qstarts, [], coveredZ15Tiles, sparseFootprints,
+    );
+    expect(sparseFiltered).not.toBeNull();
+    expect(sparseFiltered!.count).toBe(1);
+    expect(new DataView(sparseFiltered!.bytes.buffer, sparseFiltered!.bytes.byteOffset).getUint32(12, true)).toBe(3);
+    // Untouched at z14!
+    expect(
+      filterTreeInstancesWithEndureSuppression(14, 2634, 6354, rawBytes, 3, qstarts, [], coveredZ15Tiles, sparseFootprints),
+    ).toBeNull();
+
+    // Case 3: CHM-covered z15 tile (SA, >= 30 Endure trees) -> suppressed at z >= 15, untouched at z14!
+    const chmZ15 = filterTreeInstancesWithEndureSuppression(
+      15, 5269, 12708, rawBytes, 3, qstarts, [], coveredZ15Tiles, sparseFootprints,
+    );
+    expect(chmZ15).not.toBeNull();
+    expect(chmZ15!.count).toBe(0);
+    const chmZ16 = filterTreeInstancesWithEndureSuppression(
+      16, 5269 * 2, 12708 * 2, rawBytes, 3, qstarts, [], coveredZ15Tiles, sparseFootprints,
+    );
+    expect(chmZ16).not.toBeNull();
+    expect(chmZ16!.count).toBe(0);
+    expect(
+      filterTreeInstancesWithEndureSuppression(14, 2634, 6354, rawBytes, 3, qstarts, [], coveredZ15Tiles, sparseFootprints),
+    ).toBeNull();
   });
 });

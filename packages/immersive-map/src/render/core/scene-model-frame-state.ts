@@ -268,6 +268,9 @@ export class SceneModelFrameState {
    */
   private modelFootprintsList: readonly ArchiveModelFootprint[] = [];
   private footprintsVersionCounter = 0;
+  private endureTreeCoveredZ15Set: ReadonlySet<string> = new Set();
+  private endureTreeSparseFootprintsList: readonly ArchiveModelFootprint[] = [];
+  private endureTreeSuppressionVersionCounter = 0;
   private cachedCoveredTilesRef: ReadonlySet<string> | null = null;
   private cachedParsedCoveredTiles: readonly Tile[] = [];
 
@@ -279,6 +282,54 @@ export class SceneModelFrameState {
   /** Monotonic revision bumped whenever `modelFootprints` changes. */
   get footprintsVersion(): number {
     return this.footprintsVersionCounter;
+  }
+
+  /** Dense CHM-covered `z15` tile keys (`"15/x/y"`, `>= 30` Endure trees) suppressing upstream trees at `z >= 15`. */
+  get endureTreeCoveredZ15Tiles(): ReadonlySet<string> {
+    return this.endureTreeCoveredZ15Set;
+  }
+
+  /** `8.0 m` normalized Mercator clearance boxes for sparse Endure trees (`1..29` per z15 tile), applied at `z >= 15`. */
+  get endureTreeSparseFootprints(): readonly ArchiveModelFootprint[] {
+    return this.endureTreeSparseFootprintsList;
+  }
+
+  /** Monotonic revision bumped ONLY when Endure tree suppression state changes (never per-frame). */
+  get endureTreeSuppressionVersion(): number {
+    return this.endureTreeSuppressionVersionCounter;
+  }
+
+  /** Replaces Endure tree suppression state, bumping `endureTreeSuppressionVersion` only when changed. */
+  setEndureTreeSuppression(
+    coveredZ15Tiles: ReadonlySet<string>,
+    sparseFootprints: readonly ArchiveModelFootprint[],
+  ): void {
+    let coveredSame = this.endureTreeCoveredZ15Set.size === coveredZ15Tiles.size;
+    if (coveredSame) {
+      for (const k of coveredZ15Tiles) {
+        if (!this.endureTreeCoveredZ15Set.has(k)) {
+          coveredSame = false;
+          break;
+        }
+      }
+    }
+    if (coveredSame && archiveModelFootprintsEqual(this.endureTreeSparseFootprintsList, sparseFootprints)) {
+      return;
+    }
+    this.endureTreeCoveredZ15Set = coveredZ15Tiles.size === 0 ? new Set() : new Set(coveredZ15Tiles);
+    this.endureTreeSparseFootprintsList = sparseFootprints.length === 0 ? [] : [...sparseFootprints];
+    this.endureTreeSuppressionVersionCounter += 1;
+  }
+
+  /**
+   * Returns `true` if upstream basemap trees for tile `(z, x, y)` are wholly suppressed
+   * by a dense Endure CHM-covered z15 tile. Always `false` for `z < 15` (`z14` stays intact).
+   */
+  isEndureTreeTileCovered(z: number, x: number, y: number): boolean {
+    if (z < 15 || x < 0 || y < 0 || this.endureTreeCoveredZ15Set.size === 0) return false;
+    const shift = z - 15;
+    if (shift >= 31) return false;
+    return this.endureTreeCoveredZ15Set.has(`15/${x >>> shift}/${y >>> shift}`);
   }
 
   /**

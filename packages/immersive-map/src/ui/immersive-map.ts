@@ -1007,6 +1007,9 @@ export class ImmersiveMapRenderer {
         this.models.state.appHiddenOsmIds = hiddenIds;
         this.models.state.proceduralCoveredTiles = coveredTiles;
       },
+      syncEndureTreeSuppression: (coveredZ15Tiles, sparseFootprints) => {
+        this.models.state.setEndureTreeSuppression(coveredZ15Tiles, sparseFootprints);
+      },
       syncContinuousRendering: (active) => {
         if (!this.destroyed) this.loop.setContinuousRendering(active);
       },

@@ -32,12 +32,15 @@ import type { BuildingRoofCoverage } from "../../buildings/building-coverage.ts"
 import type { SceneLightSettings, TreeSettings } from "../../configuration/scene-settings.ts";
 import { ImmersiveMapProjection } from "../../geo/immersive-map-projection.ts";
 import type { RenderLayer } from "../../render/core/render-layer.ts";
-import type { SceneModelFrameState } from "../../render/core/scene-model-frame-state.ts";
+import type { ArchiveModelFootprint, SceneModelFrameState } from "../../render/core/scene-model-frame-state.ts";
+
+const EMPTY_COVERED_TILES: ReadonlySet<string> = new Set();
+const EMPTY_FOOTPRINTS: readonly ArchiveModelFootprint[] = [];
 import type { FrameContext, RenderSubsystem } from "../../render/frame-engine.ts";
 import type { ImmersiveMapTreePalette, TreeKind } from "../../style/theme.ts";
 import { ExtrusionRise } from "../../utils/extrusion-rise.ts";
 import { TileSourceStencilPriority } from "../drawers/depth-rank.ts";
-import { filterTreeInstancesAgainstFootprints, treeInstanceRanges } from "../drawers/tree-instance-ranges.ts";
+import { filterTreeInstancesWithEndureSuppression, treeInstanceRanges } from "../drawers/tree-instance-ranges.ts";
 import { visibleTileKey, type VisibleTile } from "../placement/place-tile.ts";
 import { type StandingPipelines, TREE_INSTANCE_STRIDE, TREE_TILE_SLOT_BYTES, TreeFrameUniformLayout, TreeTileUniformLayout, writeTreeFrameUniform, writeTreeTileUniform } from "../pipelines/standing-pipelines.ts";
 import type { GpuTile } from "../store/tile-gpu.ts";
@@ -85,6 +88,7 @@ export class TreeSubsystem implements RenderSubsystem {
   private readonly frameStaging = new Float32Array(TreeFrameUniformLayout.byteLength / 4);
   private readonly filteredTrees = new Map<GpuTile, CachedFilteredTrees>();
   private filteredTreesVersion = -1;
+  private filteredTreesEndureVersion = -1;
 
   constructor(
     private readonly device: GPUDevice,
@@ -144,10 +148,14 @@ export class TreeSubsystem implements RenderSubsystem {
     this.items = [];
     const footprints = this.modelState?.modelFootprints ?? [];
     const footprintsVersion = this.modelState?.footprintsVersion ?? 0;
-    if (footprintsVersion !== this.filteredTreesVersion) {
+    const endureCoveredZ15 = this.modelState?.endureTreeCoveredZ15Tiles ?? EMPTY_COVERED_TILES;
+    const endureSparseFootprints = this.modelState?.endureTreeSparseFootprints ?? EMPTY_FOOTPRINTS;
+    const endureTreeVersion = this.modelState?.endureTreeSuppressionVersion ?? 0;
+    if (footprintsVersion !== this.filteredTreesVersion || endureTreeVersion !== this.filteredTreesEndureVersion) {
       this.clearFilteredTrees();
       this.clearance.destroy();
       this.filteredTreesVersion = footprintsVersion;
+      this.filteredTreesEndureVersion = endureTreeVersion;
     } else if (this.isTileLive !== undefined && this.filteredTrees.size > 0) {
       for (const [gpu, entry] of this.filteredTrees) {
         if (!this.isTileLive(gpu)) {
@@ -164,6 +172,8 @@ export class TreeSubsystem implements RenderSubsystem {
       const riseScale = this.rise.heightScale(placement.placeIn, timeSeconds);
       if (riseScale <= 0) continue;
       const { tile, gpu } = placement.resident;
+      // G3 O(1) fast path: skip whole z >= 15 tile covered by dense Endure CHM trees (`>= 30` trees).
+      if (this.modelState?.isEndureTreeTileCovered(tile.z, tile.x, tile.y) === true) continue;
       // The kinds whose models have landed. A kind without its model is not drawn, and the others are.
       const stands = treeStands(zones, tile).filter((stand) => meshes.has(stand.kind));
       if (stands.length === 0) continue;
@@ -171,10 +181,11 @@ export class TreeSubsystem implements RenderSubsystem {
       const rawTrees = treeInstances(gpu)!;
       let clearanceInput = { tile, buffer: gpu.buffer, trees: rawTrees, treeBytes: gpu.treeBytes };
       const instanceBytes = rawTrees.instanceBytes ?? (gpu.treeBytes.byteLength > 0 ? gpu.treeBytes : undefined);
-      if (footprints.length > 0 && instanceBytes !== undefined) {
+      const needsFilter = footprints.length > 0 || (tile.z >= 15 && endureSparseFootprints.length > 0);
+      if (needsFilter && instanceBytes !== undefined) {
         let cached = this.filteredTrees.get(gpu);
         if (cached === undefined) {
-          const result = filterTreeInstancesAgainstFootprints(
+          const result = filterTreeInstancesWithEndureSuppression(
             tile.z,
             tile.x,
             tile.y,
@@ -182,6 +193,8 @@ export class TreeSubsystem implements RenderSubsystem {
             rawTrees.count,
             rawTrees.quarterStarts,
             footprints,
+            endureCoveredZ15,
+            endureSparseFootprints,
           );
           if (result !== null) {
             let buffer: GPUBuffer | null = null;
