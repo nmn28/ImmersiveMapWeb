@@ -86,6 +86,27 @@ export function footprintContainsMercatorXYZ(fp: ArchiveModelFootprint, nx: numb
   return footprintContainsMercatorXY(fp, nx, ny) && elevM <= fp.maxZM;
 }
 
+/**
+ * Returns `true` if normalized Web Mercator `(nx, ny)` expanded horizontally by `padNorm`
+ * lies inside this footprint's XY bounds and at or below its 3D AABB top (`maxZM`).
+ */
+export function footprintContainsMercatorXYZExpanded(
+  fp: ArchiveModelFootprint,
+  nx: number,
+  ny: number,
+  elevM: number,
+  padNorm: number,
+): boolean {
+  const pad = padNorm > 0 ? padNorm : 0;
+  return (
+    nx >= fp.minX - pad &&
+    nx <= fp.maxX + pad &&
+    ny >= fp.minY - pad &&
+    ny <= fp.maxY + pad &&
+    elevM <= fp.maxZM
+  );
+}
+
 /** Returns `true` if this footprint's XY bounds intersect the given normalized Mercator rect. */
 export function footprintOverlapsMercatorRect(fp: ArchiveModelFootprint, minX: number, minY: number, maxX: number, maxY: number): boolean {
   return fp.maxX >= minX && fp.minX <= maxX && fp.maxY >= minY && fp.minY <= maxY;

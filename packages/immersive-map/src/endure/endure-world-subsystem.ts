@@ -14,6 +14,7 @@ import type { RenderLayer, RenderPassAvailability } from "../render/core/render-
 import {
   type ArchiveModelFootprint,
   footprintContainsMercatorXYZ,
+  footprintContainsMercatorXYZExpanded,
 } from "../render/core/scene-model-frame-state.ts";
 import type { FrameContext, FrameSetup, RenderSubsystem } from "../render/frame-engine.ts";
 import { decodePngRgba } from "../scene-models/model-wasm.ts";
@@ -56,14 +57,19 @@ import {
   buildDrapedRouteMesh,
   buildLightningBoltVertices,
   buildOverlayVolumesMesh,
+  buildingSpansHitExpanded,
+  computeBuildingSpanBounds,
   computeInstancedBatchBounds,
   computeVertexAabb,
+  computeVertexHorizontalRadiusXY,
   flatWorldToGeo,
   geoToFlatWorld,
+  isEndureFoliageAssetId,
   isLowGroundcoverAssetId,
   isTileAabbVisibleInClip,
   parseTilePropKey,
   partitionAndSortTileQuarters,
+  propBuildingClearanceRadiusMeters,
   propDensityShare,
   propThinnedCount,
   rayIntersectAabb,
@@ -85,6 +91,7 @@ import {
   writeEndureInstanceRecord,
   writeTileLocalInstanceRecord,
   writeTileModelUniform,
+  type BuildingSpanBounds,
   type InstancedBatchBounds,
   type LocalAabb,
 } from "./endure-math.ts";
@@ -187,6 +194,7 @@ interface GpuBuildingTile {
   lastLiftMaxWorldZ: number;
   readonly aabb: LocalAabb;
   readonly buildingSpans: readonly EndureBuildingPickSpan[];
+  readonly spanBounds: BuildingSpanBounds | null;
   gpuBytes: number;
   lastOriginX: number;
   lastOriginY: number;
@@ -245,6 +253,8 @@ interface GpuInstancedAsset {
   readonly sharedTexture: SharedInstancedTexture | null;
   readonly textureGroup: GPUBindGroup;
   readonly aabb: LocalAabb;
+  /** Horizontal local half-extent `max_i hypot(v.x, v.y)` in metres (Z-up mesh space). */
+  readonly localRadiusXZ: number;
   readonly boundingRadiusMeters: number;
   readonly maxDrawDistanceMeters: number | undefined;
   readonly gpuBytes: number;
@@ -316,6 +326,7 @@ interface TilePropBatchGpu {
   builtFootprintsKey: string;
   builtBuildingsKey: string;
   builtReliefKey: string;
+  builtLocalRadiusXZ: number;
   quarterGpuBytes: number;
 }
 
@@ -336,6 +347,11 @@ interface GpuInstancedBatch {
   casterGroup: GPUBindGroup;
   casterCount: number;
   tileProp: TilePropBatchGpu | null;
+  suppressedMask: Uint8Array | null;
+  suppressedFootprintsKey: string;
+  suppressedBuildingsKey: string;
+  suppressedLocalRadiusXZ: number;
+  rejectedByBuildingClearance: number;
   gpuBytes: number;
 }
 
@@ -461,6 +477,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
   // Dynamic GPU collections
   private readonly buildingTiles = new Map<string, GpuBuildingTile>();
+  private readonly kitSpanBoundsCache = new WeakMap<object, BuildingSpanBounds | null>();
   private readonly waterTiles = new Map<string, GpuWaterTile>();
   private readonly dynamicWaterTiles = new Map<string, GpuWaterTile>();
   private readonly sharedInstancedTextures = new Map<string, SharedInstancedTexture>();
@@ -855,6 +872,18 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   /** Number of unique deduplicated GPU textures shared by registered instanced prop assets. */
   sharedInstancedTextureCount(): number {
     return this.sharedInstancedTextures.size;
+  }
+
+  /**
+   * Total instanced prop/tree instances currently suppressed by procedural, kit, or archive
+   * building clearance across all resident batches (static tile-prop + non-tile).
+   */
+  rejectedByBuildingClearanceCount(): number {
+    let total = 0;
+    for (const batch of this.instancedBatches.values()) {
+      total += batch.rejectedByBuildingClearance;
+    }
+    return total;
   }
 
   /** Screen-space hit-test against visible filtered secondary MVT routes. */
@@ -1983,6 +2012,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       const gpuBytes =
         vertexBuffer.size + (opaqueIndexBuffer?.size ?? 0) + (contactIndexBuffer?.size ?? 0) + uniformBuffer.size + reliefUniformBuffer.size;
       const spans = input.buildingSpans ?? [];
+      const spanBounds = computeBuildingSpanBounds(input.tileLat, input.tileLng, spans);
       const aabb = spans.length > 0 ? computeBuildingSpansAabb(spans) : computeVertexAabb(input.vertices, ENDURE_BUILDING_VERTEX_FLOATS);
       this.buildingTiles.set(key, {
         key,
@@ -2011,6 +2041,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         lastLiftMaxWorldZ: 0,
         aabb,
         buildingSpans: spans,
+        spanBounds,
         gpuBytes,
         lastOriginX: 0,
         lastOriginY: 0,
@@ -2244,6 +2275,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         });
       }
       const aabb = computeVertexAabb(mesh.vertices, 9);
+      const localRadiusXZ = computeVertexHorizontalRadiusXY(mesh.vertices, 9);
       const meshId = this.nextInstancedMeshId++;
       const texSortId =
         sharedTexture !== null ? sharedTexture.id : texture !== null ? (0x80000000 | meshId) >>> 0 : 0;
@@ -2259,6 +2291,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         sharedTexture,
         textureGroup,
         aabb,
+        localRadiusXZ,
         boundingRadiusMeters: mesh.boundingRadiusMeters ?? Math.max(0.5, aabb.radius),
         maxDrawDistanceMeters: mesh.maxDrawDistanceMeters,
         gpuBytes: vertexBuffer.size + indexBuffer.size + unsharedTexBytes,
@@ -2353,56 +2386,65 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     return this.controller.endureTreeSuppressionVersion;
   }
 
-  private computeBuildingsFootprintsKeyForTile(tile: { readonly z: number; readonly x: number; readonly y: number }): string {
+  private computeGlobalBuildingsFootprintsKey(): string {
     const parts: string[] = [];
     for (const bt of this.buildingTiles.values()) {
-      if (bt.tile.z === tile.z && bt.tile.x === tile.x && bt.tile.y === tile.y && bt.buildingSpans.length > 0) {
+      if (bt.buildingSpans.length > 0) {
         parts.push(`b:${bt.key}:${bt.revision}`);
       }
     }
     for (const [k, kt] of this.controller.kitTiles.tiles) {
-      const parsed = parseTilePropKey(k);
-      if (parsed !== null && parsed.z === tile.z && parsed.x === tile.x && parsed.y === tile.y && kt.buildingSpans.length > 0) {
+      if (kt.buildingSpans.length > 0) {
         parts.push(`k:${k}:${kt.revision}`);
       }
     }
     return parts.join("|");
   }
 
-  private isSuppressedByTileBuildings(
-    tile: { readonly z: number; readonly x: number; readonly y: number },
+  private getKitTileSpanBounds(kt: { readonly tileLat: number; readonly tileLng: number; readonly buildingSpans: readonly EndureBuildingPickSpan[] }): BuildingSpanBounds | null {
+    const cached = this.kitSpanBoundsCache.get(kt);
+    if (cached !== undefined) return cached;
+    const computed = computeBuildingSpanBounds(kt.tileLat, kt.tileLng, kt.buildingSpans);
+    this.kitSpanBoundsCache.set(kt, computed);
+    return computed;
+  }
+
+  private isSuppressedByBuildingClearance(
+    assetId: string,
+    localRadiusXZ: number,
     inst: EndureInstanceInput,
+    isStaticTileProp: boolean,
+    modelFootprints: readonly ArchiveModelFootprint[],
   ): boolean {
     if (inst.landmark === true || inst.category === "landmark") return false;
-    const [instNx, instNy] = ImmersiveMapProjection.worldMercator(inst.lat * DEG2RAD, inst.lng * DEG2RAD);
-    const hitsSpans = (originLat: number, originLng: number, spans: readonly EndureBuildingPickSpan[]): boolean => {
-      if (spans.length === 0) return false;
-      const oLatRad = originLat * DEG2RAD;
-      const [oNx, oNy] = ImmersiveMapProjection.worldMercator(oLatRad, originLng * DEG2RAD);
-      const mPerNorm = 40_075_016.686 * Math.max(1e-6, Math.abs(Math.cos(oLatRad)));
-      let dnx = instNx - oNx;
-      if (dnx > 0.5) dnx -= 1;
-      else if (dnx < -0.5) dnx += 1;
-      const eastM = dnx * mPerNorm;
-      const northM = (oNy - instNy) * mPerNorm;
-      for (const s of spans) {
-        const minX = Math.min(s.minX, s.maxX);
-        const maxX = Math.max(s.minX, s.maxX);
-        const minY = Math.min(s.minY, s.maxY);
-        const maxY = Math.max(s.minY, s.maxY);
-        if (eastM >= minX && eastM <= maxX && northM >= minY && northM <= maxY) return true;
-      }
-      return false;
-    };
-    for (const bt of this.buildingTiles.values()) {
-      if (bt.tile.z === tile.z && bt.tile.x === tile.x && bt.tile.y === tile.y) {
-        if (hitsSpans(bt.tileLat, bt.tileLng, bt.buildingSpans)) return true;
+    const isFoliage = isEndureFoliageAssetId(assetId);
+    const crownRM = propBuildingClearanceRadiusMeters(assetId, localRadiusXZ, inst.scale);
+    const instLatRad = inst.lat * DEG2RAD;
+    const [instNx, instNy] = ImmersiveMapProjection.worldMercator(instLatRad, inst.lng * DEG2RAD);
+
+    if (modelFootprints.length > 0) {
+      const elevM = inst.altitudeMeters ?? 0;
+      const padNorm =
+        crownRM > 0 ? crownRM / (40_075_016.686 * Math.max(1e-6, Math.abs(Math.cos(instLatRad)))) : 0;
+      for (let i = 0; i < modelFootprints.length; i++) {
+        if (footprintContainsMercatorXYZExpanded(modelFootprints[i]!, instNx, instNy, elevM, padNorm)) {
+          return true;
+        }
       }
     }
-    for (const [k, kt] of this.controller.kitTiles.tiles) {
-      const parsed = parseTilePropKey(k);
-      if (parsed !== null && parsed.z === tile.z && parsed.x === tile.x && parsed.y === tile.y) {
-        if (hitsSpans(kt.tileLat, kt.tileLng, kt.buildingSpans)) return true;
+
+    if (isStaticTileProp || isFoliage) {
+      for (const bt of this.buildingTiles.values()) {
+        if (bt.spanBounds !== null && buildingSpansHitExpanded(instNx, instNy, crownRM, bt.spanBounds, bt.buildingSpans)) {
+          return true;
+        }
+      }
+      for (const kt of this.controller.kitTiles.tiles.values()) {
+        if (kt.buildingSpans.length === 0) continue;
+        const bounds = this.getKitTileSpanBounds(kt);
+        if (bounds !== null && buildingSpansHitExpanded(instNx, instNy, crownRM, bounds, kt.buildingSpans)) {
+          return true;
+        }
       }
     }
     return false;
@@ -2473,6 +2515,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
   private buildTilePropQuartersGpu(
     batchKey: string,
+    assetId: string,
+    localRadiusXZ: number,
     tile: { readonly z: number; readonly x: number; readonly y: number },
     tileLat: number,
     tileLng: number,
@@ -2483,6 +2527,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     readonly quarters: [TilePropQuarterGpu | null, TilePropQuarterGpu | null, TilePropQuarterGpu | null, TilePropQuarterGpu | null];
     readonly quarterStarts: readonly [number, number, number, number, number];
     readonly gpuBytes: number;
+    readonly rejectedCount: number;
   } {
     const { quarters: sortedQ, quarterStarts } = partitionAndSortTileQuarters(tile, rawInstances, TILE_PROP_MAXIMUM_PER_TILE);
     const outQuarters: [TilePropQuarterGpu | null, TilePropQuarterGpu | null, TilePropQuarterGpu | null, TilePropQuarterGpu | null] = [
@@ -2492,6 +2537,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       null,
     ];
     let totalBytes = 0;
+    let rejectedCount = 0;
     const reliefStrength = frame.relief?.isActive === true ? frame.relief.strength : 0;
 
     for (let q = 0; q < 4; q++) {
@@ -2500,8 +2546,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       const kept: EndureInstanceInput[] = [];
       for (let i = 0; i < src.length; i++) {
         const inst = src[i]!;
-        if (isInstanceSuppressedByFootprints(inst, modelFootprints)) continue;
-        if (this.isSuppressedByTileBuildings(tile, inst)) continue;
+        if (this.isSuppressedByBuildingClearance(assetId, localRadiusXZ, inst, true, modelFootprints)) {
+          rejectedCount += 1;
+          continue;
+        }
         kept.push(inst);
       }
       if (kept.length === 0) continue;
@@ -2565,7 +2613,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         instances: kept,
       };
     }
-    return { quarters: outQuarters, quarterStarts, gpuBytes: totalBytes };
+    return { quarters: outQuarters, quarterStarts, gpuBytes: totalBytes, rejectedCount };
   }
 
   private updateInstancedBatches(frame: EndureWorldFrameInput, camMetersPerUnit: number, hasShadows: boolean): void {
@@ -2587,6 +2635,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     const { flatRenderState, cameraEye } = frame;
     const modelFootprints = resolveModelFootprints(frame.modelFootprints);
     const footprintsKey = computeModelFootprintsKey(modelFootprints);
+    const globalBuildingsKey = this.computeGlobalBuildingsFootprintsKey();
     const detailLevel = tilePropDetailLevel(frame.planningZoom);
     const reliefKey =
       frame.relief?.isActive === true
@@ -2635,7 +2684,6 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       const parsedTile = parseTilePropKey(batchKey);
       const isStaticTileProp = parsedTile !== null && gpuBatch.bounds.maxDrawDistanceMeters <= 700;
       if (isStaticTileProp && parsedTile !== null) {
-        const buildingsKey = this.computeBuildingsFootprintsKeyForTile(parsedTile);
         const batchReliefKey = gpuBatch.bounds.hasRelativeToGround ? reliefKey : "0";
         const camKey = `${parsedTile.z}/${parsedTile.x}/${parsedTile.y}:${gpuBatch.bounds.hasRelativeToGround ? 1 : 0}`;
         activeCamKeys.add(camKey);
@@ -2655,6 +2703,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
             builtFootprintsKey: "\u0000",
             builtBuildingsKey: "\u0000",
             builtReliefKey: "\u0000",
+            builtLocalRadiusXZ: -1,
             quarterGpuBytes: 0,
           };
           gpuBatch.tileProp = tp;
@@ -2663,12 +2712,15 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         const needsRebuild =
           boundsDirty ||
           tp.builtFootprintsKey !== footprintsKey ||
-          tp.builtBuildingsKey !== buildingsKey ||
-          tp.builtReliefKey !== batchReliefKey;
+          tp.builtBuildingsKey !== globalBuildingsKey ||
+          tp.builtReliefKey !== batchReliefKey ||
+          tp.builtLocalRadiusXZ !== asset.localRadiusXZ;
         if (needsRebuild) {
           for (const q of tp.quarters) q?.buffer.destroy();
           const built = this.buildTilePropQuartersGpu(
             batchKey,
+            stored.assetId,
+            asset.localRadiusXZ,
             parsedTile,
             tp.tileLat,
             tp.tileLng,
@@ -2679,10 +2731,12 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           tp.quarters = built.quarters;
           (tp as { quarterStarts: readonly [number, number, number, number, number] }).quarterStarts = built.quarterStarts;
           tp.builtFootprintsKey = footprintsKey;
-          tp.builtBuildingsKey = buildingsKey;
+          tp.builtBuildingsKey = globalBuildingsKey;
           tp.builtReliefKey = batchReliefKey;
+          tp.builtLocalRadiusXZ = asset.localRadiusXZ;
           tp.quarterGpuBytes = built.gpuBytes;
           gpuBatch.gpuBytes = built.gpuBytes;
+          gpuBatch.rejectedByBuildingClearance = built.rejectedCount;
           this.instancedBatchRebuildsTotalCount += 1;
           batchTopologyChanged = true;
         }
@@ -2690,6 +2744,39 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         let c = 0;
         for (const q of tp.quarters) if (q !== null) c += q.count;
         tileTotals.set(tKey, (tileTotals.get(tKey) ?? 0) + c);
+      } else {
+        // Non-tile prop batch: cache per-instance building-clearance suppression mask and recompute
+        // ONLY when batch/footprints/buildings/mesh-radius versions change (0 per-frame allocation churn).
+        const maskDirty =
+          boundsDirty ||
+          gpuBatch.suppressedMask === null ||
+          gpuBatch.suppressedMask.length !== stored.instances.length ||
+          gpuBatch.suppressedFootprintsKey !== footprintsKey ||
+          gpuBatch.suppressedBuildingsKey !== globalBuildingsKey ||
+          gpuBatch.suppressedLocalRadiusXZ !== asset.localRadiusXZ;
+        if (maskDirty) {
+          let mask = gpuBatch.suppressedMask;
+          if (mask === null || mask.length !== stored.instances.length) {
+            mask = new Uint8Array(stored.instances.length);
+            gpuBatch.suppressedMask = mask;
+          }
+          let rejected = 0;
+          for (let i = 0; i < stored.instances.length; i++) {
+            const sup = this.isSuppressedByBuildingClearance(
+              stored.assetId,
+              asset.localRadiusXZ,
+              stored.instances[i]!,
+              false,
+              modelFootprints,
+            );
+            mask[i] = sup ? 1 : 0;
+            if (sup) rejected += 1;
+          }
+          gpuBatch.suppressedFootprintsKey = footprintsKey;
+          gpuBatch.suppressedBuildingsKey = globalBuildingsKey;
+          gpuBatch.suppressedLocalRadiusXZ = asset.localRadiusXZ;
+          gpuBatch.rejectedByBuildingClearance = rejected;
+        }
       }
     }
 
@@ -2941,10 +3028,11 @@ export class EndureWorldSubsystem implements RenderSubsystem {
 
       let visibleCount = 0;
       let casterCount = 0;
+      const suppressedMask = gpuBatch.suppressedMask;
 
       for (let i = 0; i < prefixCount; i++) {
+        if (suppressedMask !== null && suppressedMask[i] === 1) continue;
         const inst = stored.instances[i]!;
-        if (isInstanceSuppressedByFootprints(inst, modelFootprints)) continue;
         const { x, y, unitsPerMeter } = geoToFlatWorld(inst.lng, inst.lat, flatRenderState.pan, flatRenderState.renderMapSize);
         let z: number;
         if (inst.relativeToGround === true || inst.altitudeMeters === undefined) {
@@ -3805,6 +3893,11 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       casterGroup: this.makeKitInstanceGroup(casterBuffer),
       casterCount: 0,
       tileProp: null,
+      suppressedMask: null,
+      suppressedFootprintsKey: "\u0000",
+      suppressedBuildingsKey: "\u0000",
+      suppressedLocalRadiusXZ: -1,
+      rejectedByBuildingClearance: 0,
       gpuBytes: buffer.size + casterBuffer.size,
     };
   }

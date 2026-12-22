@@ -60,15 +60,21 @@ export {
 export type { ResolvedEndureEnvironment } from "./endure-uniform.ts";
 export {
   buildEndureTreeSuppression,
+  buildingSpansHitExpanded,
+  computeBuildingSpanBounds,
   computeInstancedBatchBounds,
+  computeVertexHorizontalRadiusXY,
   ENDURE_DEFAULT_CULL_DISTANCE_METERS,
   ENDURE_TREE_CHM_TILE_THRESHOLD,
   ENDURE_TREE_SUPPRESSION_MIN_ZOOM,
   ENDURE_TREE_SUPPRESSION_RADIUS_M,
+  isEndureFoliageAssetId,
   isEndureTreeAssetId,
+  isInstanceSuppressedByBuildingClearance,
   isLowGroundcoverAssetId,
   parseTilePropKey,
   partitionAndSortTileQuarters,
+  propBuildingClearanceRadiusMeters,
   propDensityShare,
   propThinnedCount,
   reliefLiftWorldZ,
@@ -91,7 +97,7 @@ export {
   treeInstancePriority,
   treePriorityHash,
 } from "./endure-math.ts";
-export type { InstancedBatchBounds } from "./endure-math.ts";
+export type { BuildingSpanBounds, InstancedBatchBounds } from "./endure-math.ts";
 export {
   ENDURE_RELIEF_UNIFORM_BYTES,
   EndureBuildingReliefLifts,

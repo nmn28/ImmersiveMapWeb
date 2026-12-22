@@ -5,7 +5,11 @@ import { ImmersiveMapProjection } from "../geo/immersive-map-projection.ts";
 import { mat4Invert } from "../math/mat4-invert.ts";
 import type { Mat4 } from "../math/matrix.ts";
 import type { Vec2, Vec3 } from "../math/vec.ts";
-import type { ArchiveModelFootprint } from "../render/core/scene-model-frame-state.ts";
+import {
+  type ArchiveModelFootprint,
+  footprintContainsMercatorXYZExpanded,
+} from "../render/core/scene-model-frame-state.ts";
+import type { EndureBuildingPickSpan } from "./endure-types.ts";
 import type {
   EndureDrapedRoute,
   EndureInstanceCategory,
@@ -264,6 +268,183 @@ export function isEndureTreeAssetId(assetId: string): boolean {
 export function isLowGroundcoverAssetId(assetId: string): boolean {
   const lower = assetId.toLowerCase();
   return lower.includes("grass") || lower.includes("flower") || lower.includes("bush");
+}
+
+/**
+ * Returns `true` when `assetId` identifies foliage (trees, palms, bushes, shrubs, cacti,
+ * grass, flowers) that enforces horizontal crown-radius clearance against every building
+ * footprint (procedural, kit, and archive/landmark). Street furniture (benches, lamps,
+ * café tables, umbrellas) returns `false` so props placed near building walls stay visible.
+ */
+export function isEndureFoliageAssetId(assetId: string): boolean {
+  if (isEndureTreeAssetId(assetId) || isLowGroundcoverAssetId(assetId)) return true;
+  const lower = assetId.toLowerCase();
+  return (
+    lower.includes("tree") ||
+    lower.includes("palm") ||
+    lower.includes("bush") ||
+    lower.includes("shrub") ||
+    lower.includes("cactus") ||
+    lower.includes("saguaro") ||
+    lower.includes("grass") ||
+    lower.includes("flower")
+  );
+}
+
+/**
+ * Computes horizontal local half-extent `max_i hypot(v.x, v.y)` (metres) over a Z-up
+ * interleaved instanced mesh vertex buffer (`pos3` at offsets `0..3` where X=east, Y=north, Z=up).
+ */
+export function computeVertexHorizontalRadiusXY(vertices: Float32Array, stride = 9): number {
+  if (stride < 3 || vertices.length < stride) return 0;
+  let maxR2 = 0;
+  for (let i = 0; i + 2 < vertices.length; i += stride) {
+    const x = vertices[i]!;
+    const y = vertices[i + 1]!;
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      const r2 = x * x + y * y;
+      if (r2 > maxR2) maxR2 = r2;
+    }
+  }
+  return Math.sqrt(maxR2);
+}
+
+/**
+ * Computes the horizontal building-clearance radius in metres for an instanced prop:
+ * - Foliage (`isEndureFoliageAssetId(assetId)`): `max(localRadiusXZ * max(|sx|, |sy|), 0.5)`.
+ * - Non-foliage street furniture: `0` (exact origin-only test; preserves café tables near walls).
+ */
+export function propBuildingClearanceRadiusMeters(
+  assetId: string,
+  localRadiusXZ: number,
+  scale: EndureInstanceInput["scale"],
+): number {
+  if (!isEndureFoliageAssetId(assetId)) return 0;
+  let horizScale = 1;
+  if (typeof scale === "number") {
+    horizScale = Math.abs(scale);
+  } else if (scale !== undefined) {
+    horizScale = Math.max(Math.abs(scale[0]), Math.abs(scale[1]));
+  }
+  if (!Number.isFinite(horizScale)) horizScale = 1;
+  const safeRadius = Number.isFinite(localRadiusXZ) && localRadiusXZ > 0 ? localRadiusXZ : 0;
+  return Math.max(0.5, safeRadius * horizScale);
+}
+
+/** Precomputed tile-origin Mercator projection & local span envelope for O(1) cross-tile prechecks. */
+export interface BuildingSpanBounds {
+  readonly oNx: number;
+  readonly oNy: number;
+  readonly mPerNorm: number;
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+}
+
+export function computeBuildingSpanBounds(
+  tileLat: number,
+  tileLng: number,
+  spans: readonly EndureBuildingPickSpan[],
+): BuildingSpanBounds | null {
+  if (spans.length === 0) return null;
+  const oLatRad = tileLat * DEG2RAD;
+  const [oNx, oNy] = ImmersiveMapProjection.worldMercator(oLatRad, tileLng * DEG2RAD);
+  const mPerNorm = 40_075_016.686 * Math.max(1e-6, Math.abs(Math.cos(oLatRad)));
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < spans.length; i++) {
+    const s = spans[i]!;
+    const loX = Math.min(s.minX, s.maxX);
+    const hiX = Math.max(s.minX, s.maxX);
+    const loY = Math.min(s.minY, s.maxY);
+    const hiY = Math.max(s.minY, s.maxY);
+    if (loX < minX) minX = loX;
+    if (hiX > maxX) maxX = hiX;
+    if (loY < minY) minY = loY;
+    if (hiY > maxY) maxY = hiY;
+  }
+  if (!(Number.isFinite(minX) && Number.isFinite(maxX) && Number.isFinite(minY) && Number.isFinite(maxY))) {
+    return null;
+  }
+  return { oNx, oNy, mPerNorm, minX, maxX, minY, maxY };
+}
+
+export function buildingSpansHitExpanded(
+  instNx: number,
+  instNy: number,
+  crownRM: number,
+  bounds: BuildingSpanBounds,
+  spans: readonly EndureBuildingPickSpan[],
+): boolean {
+  let dnx = instNx - bounds.oNx;
+  if (dnx > 0.5) dnx -= 1;
+  else if (dnx < -0.5) dnx += 1;
+  const eastM = dnx * bounds.mPerNorm;
+  const northM = (bounds.oNy - instNy) * bounds.mPerNorm;
+  const r = crownRM > 0 ? crownRM : 0;
+  if (
+    eastM < bounds.minX - r ||
+    eastM > bounds.maxX + r ||
+    northM < bounds.minY - r ||
+    northM > bounds.maxY + r
+  ) {
+    return false;
+  }
+  for (let i = 0; i < spans.length; i++) {
+    const s = spans[i]!;
+    const minX = Math.min(s.minX, s.maxX) - r;
+    const maxX = Math.max(s.minX, s.maxX) + r;
+    const minY = Math.min(s.minY, s.maxY) - r;
+    const maxY = Math.max(s.minY, s.maxY) + r;
+    if (eastM >= minX && eastM <= maxX && northM >= minY && northM <= maxY) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure building-clearance predicate across archive/landmark footprints and arbitrary
+ * procedural/kit building span sources (cross-tile, crown-radius expanded for foliage).
+ * Landmarks (`landmark === true || category === "landmark"`) are never suppressed.
+ */
+export function isInstanceSuppressedByBuildingClearance(
+  assetId: string,
+  localRadiusXZ: number,
+  inst: EndureInstanceInput,
+  isStaticTileProp: boolean,
+  modelFootprints: readonly ArchiveModelFootprint[],
+  buildingSpanSources: readonly { readonly bounds: BuildingSpanBounds | null; readonly spans: readonly EndureBuildingPickSpan[] }[],
+): boolean {
+  if (inst.landmark === true || inst.category === "landmark") return false;
+  const isFoliage = isEndureFoliageAssetId(assetId);
+  const crownRM = propBuildingClearanceRadiusMeters(assetId, localRadiusXZ, inst.scale);
+  const instLatRad = inst.lat * DEG2RAD;
+  const [instNx, instNy] = ImmersiveMapProjection.worldMercator(instLatRad, inst.lng * DEG2RAD);
+
+  if (modelFootprints.length > 0) {
+    const elevM = inst.altitudeMeters ?? 0;
+    const padNorm =
+      crownRM > 0 ? crownRM / (40_075_016.686 * Math.max(1e-6, Math.abs(Math.cos(instLatRad)))) : 0;
+    for (let i = 0; i < modelFootprints.length; i++) {
+      if (footprintContainsMercatorXYZExpanded(modelFootprints[i]!, instNx, instNy, elevM, padNorm)) {
+        return true;
+      }
+    }
+  }
+
+  if ((isStaticTileProp || isFoliage) && buildingSpanSources.length > 0) {
+    for (let i = 0; i < buildingSpanSources.length; i++) {
+      const src = buildingSpanSources[i]!;
+      if (src.bounds !== null && buildingSpansHitExpanded(instNx, instNy, crownRM, src.bounds, src.spans)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
