@@ -546,11 +546,15 @@ export class TileWorkingSet<R extends WorkingSetTile> {
     const request = this.requestScratch;
     request.length = 0;
     let ready = 0;
+    let visibleRequested = 0;
     const seen = new Set<string>();
     for (const tile of tiles) {
       seen.add(tileKey(tile));
       if (this.store.contains(tile)) ready += 1;
-      else request.push(tile);
+      else {
+        request.push(tile);
+        visibleRequested += 1;
+      }
     }
     for (const tile of prefetch) {
       const k = tileKey(tile);
@@ -559,7 +563,7 @@ export class TileWorkingSet<R extends WorkingSetTile> {
       request.push(tile);
     }
     this.loader.request(request);
-    return { ready, requested: request.length };
+    return { ready, requested: visibleRequested };
   }
 
   /** The content tiles of the targets, first occurrence first. */

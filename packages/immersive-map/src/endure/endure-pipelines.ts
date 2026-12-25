@@ -405,7 +405,7 @@ export class EndurePipelines {
       label: "endure lamp lights",
       entries: [
         { binding: 0, visibility: both, buffer: { minBindingSize: ENDURE_LIGHT_CAMERA_BYTES } },
-        { binding: 1, visibility: frag, texture: { sampleType: "depth", viewDimension: "2d" } },
+        { binding: 1, visibility: frag, texture: { sampleType: "unfilterable-float", viewDimension: "2d" } },
       ],
     });
 

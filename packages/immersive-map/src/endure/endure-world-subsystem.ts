@@ -273,7 +273,7 @@ interface TilePropCameraSlot {
   readonly key: string;
   readonly id: number;
   readonly camWorldBuffer: GPUBuffer;
-  readonly camWorldGroup: GPUBindGroup;
+  camWorldGroup: GPUBindGroup;
   readonly camNearBuffer: GPUBuffer;
   readonly camNearGroup: GPUBindGroup;
   readonly camFarBuffer: GPUBuffer;
@@ -505,8 +505,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private readonly device: GPUDevice;
   private readonly colorFormat: GPUTextureFormat;
   private readonly pipelines: EndurePipelines;
+  private readonly shadowResources: ShadowGpuResources | undefined;
+  private shadowMapGeneration = -1;
   private readonly shadowUniformBuffer: GPUBuffer;
-  private readonly shadowMapWorldView: GPUTextureView;
+  private shadowMapWorldView: GPUTextureView;
   private readonly shadowMapFallbackTex: GPUTexture;
   private readonly shadowMapFallbackView: GPUTextureView;
   private readonly shadowComparisonSampler: GPUSampler;
@@ -616,7 +618,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private readonly pipelinesReadyPromise: Promise<void>;
   private frameCounter = 0;
 
-  private readonly kitWorldGroup: GPUBindGroup;
+  private kitWorldGroup: GPUBindGroup;
   private readonly kitNearShadowGroup: GPUBindGroup;
   private readonly kitFarShadowGroup: GPUBindGroup;
   private readonly waterFrameGroup: GPUBindGroup;
@@ -694,9 +696,11 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
     });
     this.shadowMapFallbackView = this.shadowMapFallbackTex.createView({ dimension: "2d-array", baseArrayLayer: 0, arrayLayerCount: 2 });
+    this.shadowResources = shadowResources;
     if (shadowResources !== undefined) {
       this.shadowUniformBuffer = shadowResources.shadowUniformBuffer;
       this.shadowMapWorldView = shadowResources.shadowMapView;
+      this.shadowMapGeneration = shadowResources.generation;
       this.shadowComparisonSampler = shadowResources.comparisonSampler;
       this.ownsFallbackShadowUniform = false;
     } else {
@@ -1631,6 +1635,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     }
 
     if (!this.isFlatThisFrame || !this.pipelines.isReady) return;
+    this.refreshShadowBindGroups();
 
     const shadowSlot = ShadowCascadeAtlas.slotOfCasterLayer(layer);
     if (shadowSlot !== undefined) {
@@ -4436,6 +4441,19 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           console.error(`ImmersiveMap Endure sRGB mip pipeline could not compile: ${error instanceof Error ? error.message : String(error)}`);
         }
       });
+  }
+
+  private refreshShadowBindGroups(): void {
+    if (this.shadowResources === undefined) return;
+    const gen = this.shadowResources.generation;
+    if (gen === this.shadowMapGeneration) return;
+    this.shadowMapGeneration = gen;
+    this.shadowMapWorldView = this.shadowResources.shadowMapView;
+    this.buildingWorldGroup = this.makeBuildingFrameGroup(this.buildingWorldCameraBuffer, true);
+    this.kitWorldGroup = this.makeKitFrameGroup(this.kitWorldCameraBuffer, true);
+    for (const slot of this.tilePropCameras.values()) {
+      slot.camWorldGroup = this.makeKitFrameGroup(slot.camWorldBuffer, true);
+    }
   }
 
   private makeKitFrameGroup(cameraBuffer: GPUBuffer, samplesShadowMap: boolean): GPUBindGroup {
