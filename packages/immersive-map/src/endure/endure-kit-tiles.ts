@@ -998,14 +998,14 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     return tilesChanged;
   }
 
-  encodeWorld(pass: GPURenderPassEncoder, frameGroup: GPUBindGroup): void {
+  encodeWorld(pass: GPURenderPassEncoder, frameGroup: GPUBindGroup, isReflection = false): void {
     if (this.scheduled.length === 0) return;
     const p = this.pipelines.pipelines;
     if (p === undefined) return;
-    pass.setStencilReference(TileSourceStencilPriority.surfaceMaskBit);
+    if (!isReflection) pass.setStencilReference(TileSourceStencilPriority.surfaceMaskBit);
 
     // Pass 1: standard lit submeshes (`kForceNightLit = false`)
-    pass.setPipeline(p.kitTileStd);
+    pass.setPipeline(isReflection ? p.kitTileStdRefl : p.kitTileStd);
     pass.setBindGroup(0, frameGroup);
     for (const item of this.scheduled) {
       pass.setBindGroup(1, this.tileUniformGroup, [item.slotIndex * ENDURE_KIT_TILE_SLOT_BYTES]);
@@ -1033,7 +1033,7 @@ export class EndureKitTileRenderer implements KitTileGpuSink {
     }
     if (!hasNight) return;
 
-    pass.setPipeline(p.kitTileNight);
+    pass.setPipeline(isReflection ? p.kitTileNightRefl : p.kitTileNight);
     pass.setBindGroup(0, frameGroup);
     for (const item of this.scheduled) {
       pass.setBindGroup(1, this.tileUniformGroup, [item.slotIndex * ENDURE_KIT_TILE_SLOT_BYTES]);

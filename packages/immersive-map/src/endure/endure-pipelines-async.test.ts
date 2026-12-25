@@ -326,14 +326,22 @@ function populateAllEndureFeatures(endure: ImmersiveMapEndureController): void {
 }
 
 const EXPECTED_ENDURE_PIPELINE_LABELS = [
-  // 17 main Endure world pipelines
-  "endure building opaque",
+  // 26 main Endure world pipelines
+  "endure building opaque dusk",
+  "endure building opaque day",
+  "endure building opaque night",
+  "endure building opaque refl dusk",
+  "endure building opaque refl day",
+  "endure building opaque refl night",
   "endure building contact AO",
   "endure building shadow",
   "endure kit opaque",
+  "endure kit opaque refl",
   "endure kit shadow",
   "endure kit tile std",
   "endure kit tile night",
+  "endure kit tile std refl",
+  "endure kit tile night refl",
   "endure kit tile shadow",
   "endure water",
   "endure weather precip",
@@ -344,6 +352,7 @@ const EXPECTED_ENDURE_PIPELINE_LABELS = [
   "endure post ssao",
   "endure post bloom blur",
   "endure post bloom composite",
+  "endure night lamp lights",
   // + sRGB mip generator + raster overlay + MVT routes + user location
   "endure srgb mip",
   "endure raster overlay",
@@ -416,7 +425,7 @@ describe("Endure async pipeline prewarming (F6 Step 2)", () => {
       subsystem.encode(layer, readyPass.pass, frameCtx);
     }
     expect(readyPass.drawCalls).toBeGreaterThan(0);
-    expect(readyPass.pipelines).toContain("endure building opaque");
+    expect(readyPass.pipelines).toContain("endure building opaque day");
     expect(readyPass.pipelines).toContain("endure building contact AO");
     expect(readyPass.pipelines).toContain("endure building shadow");
     expect(readyPass.pipelines).toContain("endure kit opaque");

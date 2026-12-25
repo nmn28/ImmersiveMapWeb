@@ -8,6 +8,8 @@ import { TreeCoveragePlanner, type TreeSourceTile } from "../placement/tree-cove
 import { inOwnSlot, makePlaceTile, type PlaceTile, type ResidentTile, type TileDrawRules, type VisibleTile, visibleTileKey } from "../placement/place-tile.ts";
 import { PlaceTilesContext } from "../placement/place-tiles-context.ts";
 import { buildPlacements } from "../placement/tile-placement-planner.ts";
+import { aroundTiles, predictedTiles } from "../loading/around.ts";
+import { type PredictorCamera, TilePredictor } from "../loading/predictor.ts";
 import { type Tile, tileKey } from "../tile.ts";
 import type { TileDiagnostics } from "../visibility/tile-diagnostics.ts";
 import { TileDemandPriorityMath } from "../visibility/tile-demand-priority-math.ts";
@@ -31,6 +33,8 @@ export interface TileDemandLoader {
   request(tiles: readonly Tile[]): void;
   /** Stops every load, for a memory warning and an eviction. */
   cancelAll(): void;
+  /** Optional adaptive link pacing state (`TileLoader.pace`). */
+  readonly pace?: { readonly roomy: boolean } | undefined;
 }
 
 /** What the terrain demand is told once a frame (`GroundReliefTerrainDemand.request`). */
@@ -84,6 +88,8 @@ export interface TileWorkingSetFrame {
   readonly presentation: PresentationSettings;
   /** Whether the ground relief draws this frame (`GroundReliefFrame.isActive`), false without one. */
   readonly reliefActive: boolean;
+  /** Optional camera pose for request-only predictive & around prefetching. */
+  readonly cameraPose?: PredictorCamera | undefined;
   readonly frameIndex?: number;
   readonly diagnostics?: TileDiagnostics | undefined;
 }
@@ -204,6 +210,9 @@ export class TileWorkingSet<R extends WorkingSetTile> {
   /** Scratch kept across frames, so the steady state allocates no collection for them. */
   private readonly shownScratch = new Set<string>();
   private readonly requestScratch: Tile[] = [];
+  private readonly predictor = new TilePredictor();
+  private lastCameraPose: PredictorCamera | undefined;
+  private lastPrefetchKey = "";
 
   constructor(options: TileWorkingSetOptions<R>) {
     this.store = options.store;
@@ -349,7 +358,8 @@ export class TileWorkingSet<R extends WorkingSetTile> {
     // A frame with the backdrop asks for the world tile too, last
     // (`horizonBackdrops`), pinned once it lands.
     if (drawsBackdrop && !demand.some((tile) => tileKey(tile) === horizonBackdropKey)) demand.push(horizonBackdropTile);
-    const request = this.requestTiles(demand, shown);
+    const prefetch = this.computePrefetchTiles(frame, demand, onFlatMap);
+    const request = this.requestTiles(demand, shown, prefetch);
     const contentVersion = this.store.contentVersion;
 
     // The placement is a function of the targets and of what is resident
@@ -496,14 +506,57 @@ export class TileWorkingSet<R extends WorkingSetTile> {
    * shown and releases the rest, and every demanded tile not resident goes
    * to the loader, in the demand's order.
    */
-  private requestTiles(tiles: readonly Tile[], shown: ReadonlySet<string>): { ready: number; requested: number } {
+  private computePrefetchTiles(frame: TileWorkingSetFrame, visible: readonly Tile[], onFlatMap: boolean): readonly Tile[] {
+    const pose = frame.cameraPose;
+    if (!onFlatMap || pose === undefined || visible.length === 0) return [];
+    const prev = this.lastCameraPose;
+    const moving =
+      prev !== undefined &&
+      (Math.abs(pose.centerMercator[0] - prev.centerMercator[0]) > 1e-8 ||
+        Math.abs(pose.centerMercator[1] - prev.centerMercator[1]) > 1e-8 ||
+        Math.abs(pose.zoom - prev.zoom) > 1e-5 ||
+        Math.abs(pose.bearing - prev.bearing) > 1e-5 ||
+        Math.abs(pose.pitch - prev.pitch) > 1e-5);
+    this.lastCameraPose = pose;
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const lead = this.predictor.lead(pose, moving, nowMs, 1.0);
+    let maxZ = 0;
+    for (const tile of visible) if (tile.z > maxZ) maxZ = tile.z;
+    const roomy = this.loader.pace?.roomy ?? false;
+    const allVisibleResident = visible.every((tile) => this.store.contains(tile));
+    if (lead !== undefined) {
+      return predictedTiles(visible, lead, maxZ, roomy ? 16 : 8);
+    }
+    if (!moving && (roomy || allVisibleResident)) {
+      const key = `${maxZ}:${Math.round(pose.centerMercator[0] * 1e5)}:${Math.round(pose.centerMercator[1] * 1e5)}`;
+      if (key !== this.lastPrefetchKey || allVisibleResident) {
+        this.lastPrefetchKey = key;
+        return aroundTiles(visible, pose, maxZ, 16);
+      }
+    }
+    return [];
+  }
+
+  private requestTiles(
+    tiles: readonly Tile[],
+    shown: ReadonlySet<string>,
+    prefetch: readonly Tile[] = [],
+  ): { ready: number; requested: number } {
     this.store.updateDemandedTiles(tiles, shown);
     const request = this.requestScratch;
     request.length = 0;
     let ready = 0;
+    const seen = new Set<string>();
     for (const tile of tiles) {
+      seen.add(tileKey(tile));
       if (this.store.contains(tile)) ready += 1;
       else request.push(tile);
+    }
+    for (const tile of prefetch) {
+      const k = tileKey(tile);
+      if (seen.has(k) || this.store.contains(tile)) continue;
+      seen.add(k);
+      request.push(tile);
     }
     this.loader.request(request);
     return { ready, requested: request.length };

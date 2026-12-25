@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 import { ShadowCascadeAtlas } from "../shadows/shadow-cascade-atlas.ts";
+import { ShadowUniformLayout } from "../shadows/shadow-uniform.ts";
+import shadowLibrary from "../shadows/shaders/shadow.wgsl?raw";
 import { TileSourceStencilPriority } from "../tile/drawers/depth-rank.ts";
 import type { TilePipelineContext } from "../tile/pipelines/tile-pipeline.ts";
 import commonSource from "./endure-common.wgsl?raw";
@@ -12,21 +14,22 @@ import waterSource from "./endure-water.wgsl?raw";
 import weatherSource from "./endure-weather.wgsl?raw";
 import overlaysSource from "./endure-overlays.wgsl?raw";
 import postSource from "./endure-post.wgsl?raw";
+import lightsSource from "./endure-lights.wgsl?raw";
 import { ENDURE_RELIEF_UNIFORM_BYTES } from "./endure-relief-lifts.ts";
 import { ENDURE_ENVIRONMENT_UNIFORM_BYTES } from "./endure-uniform.ts";
 
 /** Byte lengths of uniform & storage structures matching the synced Core WGSL shaders. */
-export const ENDURE_BUILDING_CAMERA_BYTES = 144;
+export const ENDURE_BUILDING_CAMERA_BYTES = 160;
 export const ENDURE_BUILDING_TILE_BYTES = 80;
 export const ENDURE_BUILDING_VERTEX_STRIDE = 56;
 export const ENDURE_BUILDING_LIFT_PAIR_BYTES = 8;
 export const ENDURE_BUILDING_RELIEF_UNIFORM_BYTES = ENDURE_RELIEF_UNIFORM_BYTES;
 
-export const ENDURE_KIT_CAMERA_BYTES = 144;
+export const ENDURE_KIT_CAMERA_BYTES = 160;
 export const ENDURE_KIT_INSTANCE_BYTES = 80;
 export const ENDURE_KIT_VERTEX_STRIDE = 36;
 
-export const ENDURE_WATER_CAMERA_BYTES = 80;
+export const ENDURE_WATER_CAMERA_BYTES = 96;
 export const ENDURE_WATER_TILE_BYTES = 80;
 export const ENDURE_WATER_VERTEX_STRIDE = 40;
 
@@ -35,6 +38,8 @@ export const ENDURE_OVERLAY_CAMERA_BYTES = 96;
 export const ENDURE_ROUTE_VERTEX_STRIDE = 36;
 export const ENDURE_VOLUME_VERTEX_STRIDE = 44;
 export const ENDURE_POST_UNIFORM_BYTES = 48;
+export const ENDURE_LIGHT_CAMERA_BYTES = 144;
+export const ENDURE_LIGHT_INSTANCE_STRIDE = 32;
 
 const alphaBlend: GPUBlendState = {
   color: { operation: "add", srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" },
@@ -196,14 +201,42 @@ const volumeVertexLayout: GPUVertexBufferLayout = {
   ],
 };
 
+const lightAdditiveBlend: GPUBlendState = {
+  color: { operation: "add", srcFactor: "src-alpha", dstFactor: "one" },
+  alpha: { operation: "add", srcFactor: "one", dstFactor: "one" },
+};
+
+const lightInstanceLayout: GPUVertexBufferLayout = {
+  arrayStride: ENDURE_LIGHT_INSTANCE_STRIDE,
+  stepMode: "instance",
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "float32x4" },
+    { shaderLocation: 1, offset: 16, format: "float32x4" },
+  ],
+};
+
+const reflectionDepthStencil: GPUDepthStencilState = {
+  format: "depth32float",
+  depthWriteEnabled: true,
+  depthCompare: "less-equal",
+};
+
 export interface EndureBuiltPipelines {
   readonly buildingOpaque: GPURenderPipeline;
+  readonly buildingOpaqueDay: GPURenderPipeline;
+  readonly buildingOpaqueNight: GPURenderPipeline;
+  readonly buildingOpaqueRefl: GPURenderPipeline;
+  readonly buildingOpaqueDayRefl: GPURenderPipeline;
+  readonly buildingOpaqueNightRefl: GPURenderPipeline;
   readonly buildingContact: GPURenderPipeline;
   readonly buildingShadow: GPURenderPipeline;
   readonly kitOpaque: GPURenderPipeline;
+  readonly kitOpaqueRefl: GPURenderPipeline;
   readonly kitShadow: GPURenderPipeline;
   readonly kitTileStd: GPURenderPipeline;
   readonly kitTileNight: GPURenderPipeline;
+  readonly kitTileStdRefl: GPURenderPipeline;
+  readonly kitTileNightRefl: GPURenderPipeline;
   readonly kitTileShadow: GPURenderPipeline;
   readonly water: GPURenderPipeline;
   readonly weatherPrecip: GPURenderPipeline;
@@ -214,6 +247,7 @@ export interface EndureBuiltPipelines {
   readonly postSsao: GPURenderPipeline;
   readonly postBloomBlur: GPURenderPipeline;
   readonly postBloomComposite: GPURenderPipeline;
+  readonly lights: GPURenderPipeline;
 }
 
 /**
@@ -237,6 +271,7 @@ export class EndurePipelines {
   readonly overlayFrameLayout: GPUBindGroupLayout;
   readonly postSsaoLayout: GPUBindGroupLayout;
   readonly postBloomLayout: GPUBindGroupLayout;
+  readonly lightLayout: GPUBindGroupLayout;
   readonly linearSampler: GPUSampler;
   readonly nearestSampler: GPUSampler;
   readonly repeatSampler: GPUSampler;
@@ -259,6 +294,9 @@ export class EndurePipelines {
         { binding: 3, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
         { binding: 4, visibility: frag, sampler: { type: "filtering" } },
         { binding: 5, visibility: frag, sampler: { type: "filtering" } },
+        { binding: 6, visibility: frag, buffer: { minBindingSize: ShadowUniformLayout.byteLength } },
+        { binding: 7, visibility: frag, texture: { sampleType: "depth", viewDimension: "2d-array" } },
+        { binding: 8, visibility: frag, sampler: { type: "comparison" } },
       ],
     });
     this.buildingTileLayout = device.createBindGroupLayout({
@@ -290,6 +328,9 @@ export class EndurePipelines {
       entries: [
         { binding: 0, visibility: both, buffer: { minBindingSize: ENDURE_KIT_CAMERA_BYTES } },
         { binding: 1, visibility: both, buffer: { minBindingSize: ENDURE_ENVIRONMENT_UNIFORM_BYTES } },
+        { binding: 2, visibility: frag, buffer: { minBindingSize: ShadowUniformLayout.byteLength } },
+        { binding: 3, visibility: frag, texture: { sampleType: "depth", viewDimension: "2d-array" } },
+        { binding: 4, visibility: frag, sampler: { type: "comparison" } },
       ],
     });
     this.kitInstanceLayout = device.createBindGroupLayout({
@@ -313,6 +354,8 @@ export class EndurePipelines {
       entries: [
         { binding: 0, visibility: both, buffer: { minBindingSize: ENDURE_WATER_CAMERA_BYTES } },
         { binding: 1, visibility: both, buffer: { minBindingSize: ENDURE_ENVIRONMENT_UNIFORM_BYTES } },
+        { binding: 2, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 3, visibility: frag, sampler: { type: "filtering" } },
       ],
     });
     this.waterTileLayout = device.createBindGroupLayout({
@@ -355,6 +398,14 @@ export class EndurePipelines {
         { binding: 2, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
         { binding: 3, visibility: frag, texture: { sampleType: "float", viewDimension: "2d" } },
         { binding: 4, visibility: frag, sampler: { type: "filtering" } },
+      ],
+    });
+
+    this.lightLayout = device.createBindGroupLayout({
+      label: "endure lamp lights",
+      entries: [
+        { binding: 0, visibility: both, buffer: { minBindingSize: ENDURE_LIGHT_CAMERA_BYTES } },
+        { binding: 1, visibility: frag, texture: { sampleType: "depth", viewDimension: "2d" } },
       ],
     });
 
@@ -433,13 +484,14 @@ export class EndurePipelines {
     const multisample: GPUMultisampleState = { count: sampleCount };
     const noCull: GPUPrimitiveState = { topology: "triangle-list", cullMode: "none" };
 
-    const buildingsMod = device.createShaderModule({ label: "endure buildings", code: `${commonSource}\n${buildingsSource}` });
-    const kitsMod = device.createShaderModule({ label: "endure kits", code: `${commonSource}\n${kitsSource}` });
-    const kitTilesMod = device.createShaderModule({ label: "endure kit tiles", code: `${commonSource}\n${kitTilesSource}` });
+    const buildingsMod = device.createShaderModule({ label: "endure buildings", code: `${commonSource}\n${shadowLibrary}\n${buildingsSource}` });
+    const kitsMod = device.createShaderModule({ label: "endure kits", code: `${commonSource}\n${shadowLibrary}\n${kitsSource}` });
+    const kitTilesMod = device.createShaderModule({ label: "endure kit tiles", code: `${commonSource}\n${shadowLibrary}\n${kitTilesSource}` });
     const waterMod = device.createShaderModule({ label: "endure water", code: `${commonSource}\n${waterSource}` });
     const weatherMod = device.createShaderModule({ label: "endure weather", code: `${commonSource}\n${weatherSource}` });
     const overlaysMod = device.createShaderModule({ label: "endure overlays", code: `${commonSource}\n${overlaysSource}` });
     const postMod = device.createShaderModule({ label: "endure post", code: `${commonSource}\n${postSource}` });
+    const lightsMod = device.createShaderModule({ label: "endure lights", code: lightsSource });
 
     const buildingLayout = device.createPipelineLayout({ bindGroupLayouts: [this.buildingFrameLayout, this.buildingTileLayout, this.buildingReliefLayout] });
     const kitLayout = device.createPipelineLayout({ bindGroupLayouts: [this.kitFrameLayout, this.kitInstanceLayout, this.kitTextureLayout] });
@@ -451,16 +503,59 @@ export class EndurePipelines {
     const overlayLayout = device.createPipelineLayout({ bindGroupLayouts: [this.overlayFrameLayout] });
     const postSsaoPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [this.postSsaoLayout] });
     const postBloomPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [this.postBloomLayout] });
+    const lightPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [this.lightLayout] });
 
     return {
       buildingOpaque: {
-        label: "endure building opaque",
+        label: "endure building opaque dusk",
         layout: buildingLayout,
         vertex: { module: buildingsMod, entryPoint: "vs_main", buffers: [buildingVertexLayout] },
         fragment: { module: buildingsMod, entryPoint: "fs_main", targets: [{ format: colorFormat }] },
         primitive: noCull,
         depthStencil: surfaceMaskDepthStencil(depthStencilFormat),
         multisample,
+      },
+      buildingOpaqueDay: {
+        label: "endure building opaque day",
+        layout: buildingLayout,
+        vertex: { module: buildingsMod, entryPoint: "vs_main", buffers: [buildingVertexLayout] },
+        fragment: { module: buildingsMod, entryPoint: "fs_main", constants: { kDayOnly: 1 }, targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: surfaceMaskDepthStencil(depthStencilFormat),
+        multisample,
+      },
+      buildingOpaqueNight: {
+        label: "endure building opaque night",
+        layout: buildingLayout,
+        vertex: { module: buildingsMod, entryPoint: "vs_main", buffers: [buildingVertexLayout] },
+        fragment: { module: buildingsMod, entryPoint: "fs_main", constants: { kNightOnly: 1 }, targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: surfaceMaskDepthStencil(depthStencilFormat),
+        multisample,
+      },
+      buildingOpaqueRefl: {
+        label: "endure building opaque refl dusk",
+        layout: buildingLayout,
+        vertex: { module: buildingsMod, entryPoint: "vs_main", buffers: [buildingVertexLayout] },
+        fragment: { module: buildingsMod, entryPoint: "fs_main", targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: reflectionDepthStencil,
+      },
+      buildingOpaqueDayRefl: {
+        label: "endure building opaque refl day",
+        layout: buildingLayout,
+        vertex: { module: buildingsMod, entryPoint: "vs_main", buffers: [buildingVertexLayout] },
+        fragment: { module: buildingsMod, entryPoint: "fs_main", constants: { kDayOnly: 1 }, targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: reflectionDepthStencil,
+      },
+      buildingOpaqueNightRefl: {
+        label: "endure building opaque refl night",
+        layout: buildingLayout,
+        vertex: { module: buildingsMod, entryPoint: "vs_main", buffers: [buildingVertexLayout] },
+        fragment: { module: buildingsMod, entryPoint: "fs_main", constants: { kNightOnly: 1 }, targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: reflectionDepthStencil,
       },
       buildingContact: {
         label: "endure building contact AO",
@@ -487,6 +582,14 @@ export class EndurePipelines {
         depthStencil: surfaceMaskDepthStencil(depthStencilFormat),
         multisample,
       },
+      kitOpaqueRefl: {
+        label: "endure kit opaque refl",
+        layout: kitLayout,
+        vertex: { module: kitsMod, entryPoint: "vs_main", buffers: [kitVertexLayout] },
+        fragment: { module: kitsMod, entryPoint: "fs_main", targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: reflectionDepthStencil,
+      },
       kitShadow: {
         label: "endure kit shadow",
         layout: kitShadowLayout,
@@ -511,6 +614,22 @@ export class EndurePipelines {
         primitive: noCull,
         depthStencil: surfaceMaskDepthStencil(depthStencilFormat),
         multisample,
+      },
+      kitTileStdRefl: {
+        label: "endure kit tile std refl",
+        layout: kitTileLayout,
+        vertex: { module: kitTilesMod, entryPoint: "vs_main", buffers: [kitTileVertexLayout, kitTileInstanceLayout] },
+        fragment: { module: kitTilesMod, entryPoint: "fs_main", constants: { kForceNightLit: 0 }, targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: reflectionDepthStencil,
+      },
+      kitTileNightRefl: {
+        label: "endure kit tile night refl",
+        layout: kitTileLayout,
+        vertex: { module: kitTilesMod, entryPoint: "vs_main", buffers: [kitTileVertexLayout, kitTileInstanceLayout] },
+        fragment: { module: kitTilesMod, entryPoint: "fs_main", constants: { kForceNightLit: 1 }, targets: [{ format: colorFormat }] },
+        primitive: noCull,
+        depthStencil: reflectionDepthStencil,
       },
       kitTileShadow: {
         label: "endure kit tile shadow",
@@ -593,6 +712,13 @@ export class EndurePipelines {
         vertex: { module: postMod, entryPoint: "vs_fullscreen" },
         fragment: { module: postMod, entryPoint: "fs_bloom_composite", targets: [{ format: colorFormat }] },
         primitive: { topology: "triangle-list" },
+      },
+      lights: {
+        label: "endure night lamp lights",
+        layout: lightPipeLayout,
+        vertex: { module: lightsMod, entryPoint: "vs_main", buffers: [lightInstanceLayout] },
+        fragment: { module: lightsMod, entryPoint: "fs_main", targets: [{ format: colorFormat, blend: lightAdditiveBlend }] },
+        primitive: { topology: "triangle-strip", cullMode: "none" },
       },
     };
   }

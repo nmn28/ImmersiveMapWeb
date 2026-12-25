@@ -27,6 +27,7 @@
 
 import { type DownloadFailure, downloadFailureDescription, retryFailureDescription, type TileRetryFailureReason } from "./download-failure.ts";
 import { DeduplicatedTilesFIFO } from "./deduplicated-fifo.ts";
+import { TilePace } from "./pace.ts";
 import { defaultRetryPolicy, type RetryPolicy, TileRetryController } from "./retry-controller.ts";
 import { type Tile, tileKey } from "../tile.ts";
 
@@ -138,6 +139,8 @@ export const defaultStageDeadlines: Readonly<StageDeadlines> = { disk: 20, netwo
 
 export interface TileLoaderOptions {
   maxConcurrentFetches: number;
+  /** When true, dynamically scales network concurrency (`2..24`) via `TilePace`. */
+  adaptivePacing?: boolean;
   pendingRequestQueueCapacity: number;
   maxConcurrentPrepares: number;
   maxConcurrentDiskLoads: number;
@@ -212,6 +215,8 @@ export class TileLoader<Handle> {
   private cancelWake: (() => void) | undefined;
   private wakeDeadline: number | undefined;
   private readonly maxFetches: number;
+  private readonly adaptivePacing: boolean;
+  readonly pace = new TilePace();
   private readonly maxPrepares: number;
   private readonly maxDiskLoads: number;
   private readonly usesDiskStage: boolean;
@@ -221,6 +226,7 @@ export class TileLoader<Handle> {
     options: TileLoaderOptions,
   ) {
     this.maxFetches = Math.max(1, options.maxConcurrentFetches);
+    this.adaptivePacing = options.adaptivePacing === true;
     this.maxPrepares = Math.max(1, options.maxConcurrentPrepares);
     this.maxDiskLoads = Math.max(1, options.maxConcurrentDiskLoads);
     this.pending = new DeduplicatedTilesFIFO(options.pendingRequestQueueCapacity);
@@ -234,6 +240,10 @@ export class TileLoader<Handle> {
         return () => clearTimeout(id);
       });
     this.usesDiskStage = pipeline.hasPreparedDiskCache;
+  }
+
+  private get activeMaxFetches(): number {
+    return this.adaptivePacing ? this.pace.window : this.maxFetches;
   }
 
   /** Lanes in flight, for diagnostics and tests. */
@@ -331,7 +341,7 @@ export class TileLoader<Handle> {
       return;
     }
     const inFlight = this.usesDiskStage ? this.diskInFlight : this.networkInFlight;
-    const limit = this.usesDiskStage ? this.maxDiskLoads : this.maxFetches;
+    const limit = this.usesDiskStage ? this.maxDiskLoads : this.activeMaxFetches;
     if (inFlight >= limit) {
       this.pending.enqueue(tile);
       this.statusObserver?.recordSchedulerEnqueued?.(tile, inFlight);
@@ -442,7 +452,7 @@ export class TileLoader<Handle> {
       return;
     }
     this.enterStage(task, "networkQueued");
-    if (this.networkInFlight < this.maxFetches) this.startNetworkStage(task);
+    if (this.networkInFlight < this.activeMaxFetches) this.startNetworkStage(task);
     else this.queuedNetwork.push({ tile: task.tile, generation: task.generation });
   }
 
@@ -457,7 +467,7 @@ export class TileLoader<Handle> {
 
   /** Starts parked network work while slots remain, by current demand priority. */
   private startNextQueuedNetworkWork(): void {
-    while (this.networkInFlight < this.maxFetches && this.queuedNetwork.length > 0) {
+    while (this.networkInFlight < this.activeMaxFetches && this.queuedNetwork.length > 0) {
       this.queuedNetwork = this.queuedNetwork.filter((work) => {
         const task = this.ongoing.get(tileKey(work.tile));
         return task?.generation === work.generation && task.stage === "networkQueued";
@@ -477,6 +487,7 @@ export class TileLoader<Handle> {
       observer.recordLoadStarted(task.tile, !this.usesDiskStage);
       observer.recordNetworkStarted(task.tile);
     }
+    const startedSec = this.now();
     let outcome: DownloadOutcome<Handle> | undefined;
     try {
       outcome = await this.pipeline.download(task.tile, task.controller.signal);
@@ -487,9 +498,16 @@ export class TileLoader<Handle> {
       if (outcome?.ok) this.pipeline.releaseDownload(outcome.handle);
       return;
     }
-    if (this.statusObserver && outcome && !task.controller.signal.aborted) {
-      if (outcome.ok) this.statusObserver.recordNetworkSucceeded(task.tile, outcome.bytes ?? 0);
-      else this.statusObserver.recordNetworkFailed(task.tile, downloadFailureDescription(outcome.failure));
+    if (outcome && !task.controller.signal.aborted) {
+      if (outcome.ok) {
+        this.pace.arrived((this.now() - startedSec) * 1000, outcome.bytes ?? 0, "", false, this.now() * 1000);
+      } else if (outcome.failure.kind !== "notFound") {
+        this.pace.stalled();
+      }
+      if (this.statusObserver) {
+        if (outcome.ok) this.statusObserver.recordNetworkSucceeded(task.tile, outcome.bytes ?? 0);
+        else this.statusObserver.recordNetworkFailed(task.tile, downloadFailureDescription(outcome.failure));
+      }
     }
     this.networkInFlight = Math.max(0, this.networkInFlight - 1);
     this.enterStage(task, "cpuQueued");

@@ -821,6 +821,7 @@ export class ImmersiveMapRenderer {
       () => {
         if (!this.destroyed) this.loop.requestFrame("tileAvailable");
       },
+      this.shadows.resources,
     );
     this.engine.register(this.endureWorld);
     // The labels: the names painted on the map in the world pass, and the
@@ -1081,6 +1082,7 @@ export class ImmersiveMapRenderer {
     const network = this.settings.tiles.network;
     this.loader = new TileLoader<DownloadHandle>(workers, {
       maxConcurrentFetches: network.maxConcurrentFetches,
+      adaptivePacing: true,
       pendingRequestQueueCapacity: network.pendingRequestQueueCapacity,
       maxConcurrentPrepares: this.settings.tiles.parsing.maximumConcurrentParses,
       maxConcurrentDiskLoads: defaultMaxConcurrentDiskLoads,
@@ -1836,6 +1838,14 @@ export class ImmersiveMapRenderer {
       transition,
       presentation: settings.presentation,
       reliefActive: reliefFrame?.isActive ?? false,
+      cameraPose: {
+        centerMercator: center,
+        zoom: cameraFrame.mapCameraState.zoom,
+        bearing: cameraFrame.mapCameraState.bearing,
+        pitch: cameraFrame.mapCameraState.pitch,
+        width: Math.max(1, width / (this.offscreen?.pixelsPerPoint ?? devicePixelRatio)),
+        height: Math.max(1, height / (this.offscreen?.pixelsPerPoint ?? devicePixelRatio)),
+      },
       frameIndex: this.frameNumber,
     });
     // The tiles the frame shows, for the debug panel's tile list.
@@ -1913,6 +1923,7 @@ export class ImmersiveMapRenderer {
       view: cameraFrame.cameraMatrices.view,
       cameraEye: cameraFrame.cameraEye,
       cameraBearing: cameraFrame.mapCameraState.bearing,
+      cameraPitch: cameraFrame.mapCameraState.pitch,
       centerWorldMercator: visibleContent.centerWorldMercator,
       drawWidth: width,
       drawHeight: height,
@@ -1957,6 +1968,8 @@ export class ImmersiveMapRenderer {
       animatedZoom,
     };
     GroundFogUniform.write(this.groundFogStaging, 0, GroundFogUniform.resolveFrame(this.sceneState));
+    // Carry night factor in GroundFog.startSoftness.w (unused padding) for major-road night emissive.
+    this.groundFogStaging[15] = Math.max(0, Math.min(1, this.endure.environment.night));
     queue.writeBuffer(this.groundFogBuffer, 0, this.groundFogStaging);
     GroundFogUniform.write(this.buildingFogStaging, 0, GroundFogUniform.resolveFrame(this.sceneState, true));
     queue.writeBuffer(this.standingFrame.buildingFogBuffer, 0, this.buildingFogStaging);

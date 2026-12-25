@@ -25,7 +25,9 @@ import type { SceneModelSelectionSnapshot } from "../scene-models/selection/scen
 import mipSource from "../scene-models/shaders/scene-model-mip.wgsl?raw";
 import { ShadowCascadeAtlas, type ShadowCascadeSlot } from "../shadows/shadow-cascade-atlas.ts";
 import { ShadowFrameState } from "../shadows/shadow-frame-state.ts";
+import type { ShadowGpuResources } from "../shadows/shadow-gpu-resources.ts";
 import type { ShadowCasterKeyPlacement } from "../shadows/shadow-map-reuse-controller.ts";
+import { ShadowUniformLayout } from "../shadows/shadow-uniform.ts";
 import { TileSourceStencilPriority } from "../tile/drawers/depth-rank.ts";
 import type { PlaceTile, ResidentTile } from "../tile/placement/place-tile.ts";
 import type { TilePipelineContext } from "../tile/pipelines/tile-pipeline.ts";
@@ -102,6 +104,8 @@ import {
   ENDURE_BUILDING_TILE_BYTES,
   ENDURE_KIT_CAMERA_BYTES,
   ENDURE_KIT_INSTANCE_BYTES,
+  ENDURE_LIGHT_CAMERA_BYTES,
+  ENDURE_LIGHT_INSTANCE_STRIDE,
   ENDURE_OVERLAY_CAMERA_BYTES,
   ENDURE_POST_UNIFORM_BYTES,
   ENDURE_WATER_CAMERA_BYTES,
@@ -142,6 +146,7 @@ export interface EndureWorldFrameInput {
   readonly view: Mat4;
   readonly cameraEye: Vec3;
   readonly cameraBearing: number;
+  readonly cameraPitch?: number | undefined;
   readonly centerWorldMercator: Vec2;
   readonly drawWidth: number;
   readonly drawHeight: number;
@@ -224,6 +229,10 @@ interface GpuWaterTile {
   activeReliefGroup: GPUBindGroup;
   lastLiftWorldZ: number;
   readonly aabb: LocalAabb;
+  readonly hasAnimatedWater: boolean;
+  readonly waterAreaM2: number;
+  readonly waterCentroidLocal: readonly [number, number, number];
+  readonly waterRadiusM: number;
   readonly gpuBytes: number;
   lastOriginX: number;
   lastOriginY: number;
@@ -273,6 +282,7 @@ interface TilePropCameraSlot {
   lastWorldUploadedFrame: number;
   lastShadowUploadedFrame: number;
   readonly eyeLocal: [number, number, number];
+  readonly shadowOriginScale: [number, number, number, number];
   readonly pvTile: Mat4;
   readonly nearLightPvTile: Mat4;
   readonly farLightPvTile: Mat4;
@@ -381,12 +391,148 @@ const MAX_INSTANCED_ASSET_UPLOAD_MS = 5;
  * - Terrain-draped 3D mitered routes & extruded 3D overlay volumes
  * - Optional fullscreen depth SSAO + separable Gaussian emissive bloom post-processing
  */
+const MAX_LAMP_LIGHTS = 2048;
+
+type LampLightKind = "street" | "stadium";
+
+function classifyLampAssetId(assetId: string): LampLightKind | undefined {
+  const lower = assetId.toLowerCase();
+  if (lower.includes("stadium_lamp") || lower.includes("stadium-lamp") || lower.includes("floodlight")) {
+    return "stadium";
+  }
+  if ((lower.includes("lamp") || lower.includes("streetlight")) && !lower.includes("clamp")) {
+    return "street";
+  }
+  return undefined;
+}
+
+function reflectZProjectionView(out: Float32Array, pv: ArrayLike<number>, planeZ: number): void {
+  const twoZ = 2 * planeZ;
+  for (let i = 0; i < 16; i++) out[i] = pv[i]!;
+  for (let r = 0; r < 4; r++) {
+    const m2 = pv[8 + r]!;
+    out[8 + r] = -m2;
+    out[12 + r] = pv[12 + r]! + twoZ * m2;
+  }
+}
+
+function unprojectNdc(invPv: ArrayLike<number>, nx: number, ny: number, nz: number): [number, number, number] {
+  const x = invPv[0]! * nx + invPv[4]! * ny + invPv[8]! * nz + invPv[12]!;
+  const y = invPv[1]! * nx + invPv[5]! * ny + invPv[9]! * nz + invPv[13]!;
+  const z = invPv[2]! * nx + invPv[6]! * ny + invPv[10]! * nz + invPv[14]!;
+  const w = invPv[3]! * nx + invPv[7]! * ny + invPv[11]! * nz + invPv[15]!;
+  const invW = Math.abs(w) > 1e-12 ? 1 / w : 1;
+  return [x * invW, y * invW, z * invW];
+}
+
+function computeWaterSurfaceStats(
+  vertices: Float32Array,
+  indices: Uint32Array,
+): { hasAnimatedWater: boolean; waterAreaM2: number; waterCentroidLocal: [number, number, number]; waterRadiusM: number } {
+  const vertCount = Math.floor(vertices.length / 10);
+  let hasAnimatedWater = false;
+  let areaSum = 0;
+  let cxSum = 0;
+  let cySum = 0;
+  let czSum = 0;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let t = 0; t + 2 < indices.length; t += 3) {
+    const i0 = indices[t]!;
+    const i1 = indices[t + 1]!;
+    const i2 = indices[t + 2]!;
+    if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) continue;
+    const b0 = i0 * 10;
+    const matId = Math.floor(Math.max(vertices[b0 + 9]!, 0) + 0.5);
+    if (matId !== 16 && matId !== 17 && matId !== 39 && matId !== 40 && matId !== 41) continue;
+    hasAnimatedWater = true;
+    const b1 = i1 * 10;
+    const b2 = i2 * 10;
+    const x0 = vertices[b0]!;
+    const y0 = vertices[b0 + 1]!;
+    const z0 = vertices[b0 + 2]!;
+    const x1 = vertices[b1]!;
+    const y1 = vertices[b1 + 1]!;
+    const z1 = vertices[b1 + 2]!;
+    const x2 = vertices[b2]!;
+    const y2 = vertices[b2 + 1]!;
+    const z2 = vertices[b2 + 2]!;
+    const e1x = x1 - x0;
+    const e1y = y1 - y0;
+    const e1z = z1 - z0;
+    const e2x = x2 - x0;
+    const e2y = y2 - y0;
+    const e2z = z2 - z0;
+    const cx = e1y * e2z - e1z * e2y;
+    const cy = e1z * e2x - e1x * e2z;
+    const cz = e1x * e2y - e1y * e2x;
+    const area = 0.5 * Math.hypot(cx, cy, cz);
+    if (!(area > 1e-6) || !Number.isFinite(area)) continue;
+    areaSum += area;
+    cxSum += ((x0 + x1 + x2) / 3) * area;
+    cySum += ((y0 + y1 + y2) / 3) * area;
+    czSum += ((z0 + z1 + z2) / 3) * area;
+    if (x0 < minX) minX = x0;
+    if (x0 > maxX) maxX = x0;
+    if (x1 < minX) minX = x1;
+    if (x1 > maxX) maxX = x1;
+    if (x2 < minX) minX = x2;
+    if (x2 > maxX) maxX = x2;
+    if (y0 < minY) minY = y0;
+    if (y0 > maxY) maxY = y0;
+    if (y1 < minY) minY = y1;
+    if (y1 > maxY) maxY = y1;
+    if (y2 < minY) minY = y2;
+    if (y2 > maxY) maxY = y2;
+  }
+  if (!(areaSum > 1e-3)) {
+    return { hasAnimatedWater, waterAreaM2: 0, waterCentroidLocal: [0, 0, 0], waterRadiusM: 0 };
+  }
+  return {
+    hasAnimatedWater,
+    waterAreaM2: areaSum,
+    waterCentroidLocal: [cxSum / areaSum, cySum / areaSum, czSum / areaSum],
+    waterRadiusM: 0.5 * Math.hypot(maxX - minX, maxY - minY),
+  };
+}
+
 export class EndureWorldSubsystem implements RenderSubsystem {
   readonly name = "EndureWorld";
   readonly layers: readonly RenderLayer[] = ["buildingExtrusion", "sceneModels", "appLayers", "horizon", "pins", "shadowCasters", "farShadowCasters"];
 
   private readonly device: GPUDevice;
+  private readonly colorFormat: GPUTextureFormat;
   private readonly pipelines: EndurePipelines;
+  private readonly shadowUniformBuffer: GPUBuffer;
+  private readonly shadowMapWorldView: GPUTextureView;
+  private readonly shadowMapFallbackTex: GPUTexture;
+  private readonly shadowMapFallbackView: GPUTextureView;
+  private readonly shadowComparisonSampler: GPUSampler;
+  private readonly ownsFallbackShadowUniform: boolean;
+  private readonly waterReflFallbackTex: GPUTexture;
+  private readonly waterReflFallbackView: GPUTextureView;
+  private waterReflectionActive = false;
+  private waterReflColorTex: GPUTexture | null = null;
+  private waterReflDepthTex: GPUTexture | null = null;
+  private waterReflWidth = 0;
+  private waterReflHeight = 0;
+  private waterReflFrameGroup: GPUBindGroup | null = null;
+  private buildingReflCameraBuffer: GPUBuffer | null = null;
+  private buildingReflGroup: GPUBindGroup | null = null;
+  private kitReflCameraBuffer: GPUBuffer | null = null;
+  private kitReflGroup: GPUBindGroup | null = null;
+  private readonly mirrorPvScratch = new Float32Array(16);
+  private readonly invPvScratch = new Float64Array(16);
+
+  // Night lamp light pools (`endure-lights.wgsl`)
+  private readonly lightCameraBuffer: GPUBuffer;
+  private readonly lightCameraStaging = new Float32Array(ENDURE_LIGHT_CAMERA_BYTES / 4);
+  private lightInstanceBuffer: GPUBuffer | null = null;
+  private lightInstanceCapacity = 0;
+  private lightInstanceCount = 0;
+  private lightScratch = new Float32Array(0);
   private readonly rasterOverlays: EndureRasterOverlayRenderer;
   private readonly mvtRouteOverlays: EndureMvtRouteOverlayRenderer;
   private readonly userLocationOverlay: EndureUserLocationRenderer;
@@ -533,11 +679,40 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     private readonly controller: ImmersiveMapEndureController,
     private readonly input: () => EndureWorldFrameInput | undefined,
     onAsyncOverlayReady: () => void = () => undefined,
+    shadowResources?: ShadowGpuResources,
   ) {
     const { device } = context;
     this.device = device;
+    this.colorFormat = context.colorFormat;
     this.requestFrameCallback = onAsyncOverlayReady;
     this.pipelines = new EndurePipelines(context);
+
+    this.shadowMapFallbackTex = device.createTexture({
+      label: "endure shadow map fallback",
+      size: [1, 1, 2],
+      format: ShadowCascadeAtlas.depthFormat,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    this.shadowMapFallbackView = this.shadowMapFallbackTex.createView({ dimension: "2d-array", baseArrayLayer: 0, arrayLayerCount: 2 });
+    if (shadowResources !== undefined) {
+      this.shadowUniformBuffer = shadowResources.shadowUniformBuffer;
+      this.shadowMapWorldView = shadowResources.shadowMapView;
+      this.shadowComparisonSampler = shadowResources.comparisonSampler;
+      this.ownsFallbackShadowUniform = false;
+    } else {
+      this.shadowUniformBuffer = createUniform(device, "endure shadow fallback ubo", ShadowUniformLayout.byteLength);
+      this.shadowMapWorldView = this.shadowMapFallbackView;
+      this.shadowComparisonSampler = device.createSampler({
+        label: "endure shadow fallback cmp",
+        compare: "less-equal",
+        minFilter: "linear",
+        magFilter: "linear",
+      });
+      this.ownsFallbackShadowUniform = true;
+    }
+    this.waterReflFallbackTex = createSolidTexture(device, "endure water refl fallback 1x1", [0, 0, 0, 0]);
+    this.waterReflFallbackView = this.waterReflFallbackTex.createView();
+    this.lightCameraBuffer = createUniform(device, "endure light cam", ENDURE_LIGHT_CAMERA_BYTES);
     this.rasterOverlays = new EndureRasterOverlayRenderer(context, onAsyncOverlayReady);
     this.mvtRouteOverlays = new EndureMvtRouteOverlayRenderer(context, onAsyncOverlayReady);
     this.userLocationOverlay = new EndureUserLocationRenderer(context, onAsyncOverlayReady);
@@ -625,13 +800,13 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.cloudIndexBuffer = createDataBuffer(device, "endure cloud dome ib", dome.indices, GPUBufferUsage.INDEX);
     this.cloudIndexCount = dome.indices.length;
 
-    this.buildingWorldGroup = this.makeBuildingFrameGroup(this.buildingWorldCameraBuffer);
-    this.buildingNearShadowGroup = this.makeBuildingFrameGroup(this.buildingNearShadowCameraBuffer);
-    this.buildingFarShadowGroup = this.makeBuildingFrameGroup(this.buildingFarShadowCameraBuffer);
+    this.buildingWorldGroup = this.makeBuildingFrameGroup(this.buildingWorldCameraBuffer, true);
+    this.buildingNearShadowGroup = this.makeBuildingFrameGroup(this.buildingNearShadowCameraBuffer, false);
+    this.buildingFarShadowGroup = this.makeBuildingFrameGroup(this.buildingFarShadowCameraBuffer, false);
 
-    this.kitWorldGroup = this.makeKitFrameGroup(this.kitWorldCameraBuffer);
-    this.kitNearShadowGroup = this.makeKitFrameGroup(this.kitNearShadowCameraBuffer);
-    this.kitFarShadowGroup = this.makeKitFrameGroup(this.kitFarShadowCameraBuffer);
+    this.kitWorldGroup = this.makeKitFrameGroup(this.kitWorldCameraBuffer, true);
+    this.kitNearShadowGroup = this.makeKitFrameGroup(this.kitNearShadowCameraBuffer, false);
+    this.kitFarShadowGroup = this.makeKitFrameGroup(this.kitFarShadowCameraBuffer, false);
     const defaultWhiteKitGroup = device.createBindGroup({
       label: "endure kit white palette",
       layout: this.pipelines.kitTextureLayout,
@@ -660,6 +835,8 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       entries: [
         { binding: 0, resource: { buffer: this.waterCameraBuffer } },
         { binding: 1, resource: { buffer: this.envUniformBuffer } },
+        { binding: 2, resource: this.waterReflFallbackView },
+        { binding: 3, resource: this.pipelines.linearSampler },
       ],
     });
 
@@ -743,8 +920,17 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     const mvtCounts = this.mvtRouteOverlays.getGpuResourceCounts();
     const userLocCounts = this.userLocationOverlay.getGpuResourceCounts();
 
-    // 18 base buffers created in constructor (env + 3 bldg cam + 3 kit cam + water + weather + volume + 4 post + 2 relief fallback + 2 cloud dome)
-    let bufferCount = 18 + kitCounts.bufferCount + rasterCounts.bufferCount + mvtCounts.bufferCount + userLocCounts.bufferCount;
+    // 19 base buffers created in constructor (env + 3 bldg cam + 3 kit cam + water + weather + volume + 4 post + 2 relief fallback + 2 cloud dome + light cam) + optional fallback shadow ubo
+    let bufferCount =
+      19 +
+      (this.ownsFallbackShadowUniform ? 1 : 0) +
+      kitCounts.bufferCount +
+      rasterCounts.bufferCount +
+      mvtCounts.bufferCount +
+      userLocCounts.bufferCount;
+    if (this.lightInstanceBuffer !== null) bufferCount += 1;
+    if (this.buildingReflCameraBuffer !== null) bufferCount += 1;
+    if (this.kitReflCameraBuffer !== null) bufferCount += 1;
     if (this.lightningVertexBuffer !== null) bufferCount += 1;
     if (this.volumeVertexBuffer !== null) bufferCount += 1;
     if (this.volumeIndexBuffer !== null) bufferCount += 1;
@@ -769,8 +955,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       }
     }
 
-    // 3 fallback textures created in constructor (defaultWhiteTex + defaultBlackTex + fallbackReliefTex)
-    let textureCount = 3 + kitCounts.textureCount + rasterCounts.textureCount + mvtCounts.textureCount + userLocCounts.textureCount;
+    // 5 fallback textures created in constructor (defaultWhiteTex + defaultBlackTex + fallbackReliefTex + waterReflFallbackTex + shadowMapFallbackTex)
+    let textureCount = 5 + kitCounts.textureCount + rasterCounts.textureCount + mvtCounts.textureCount + userLocCounts.textureCount;
+    if (this.waterReflColorTex !== null) textureCount += 1;
+    if (this.waterReflDepthTex !== null) textureCount += 1;
     if (this.paletteTex !== null) textureCount += 1;
     if (this.facadeAtlasTex !== null) textureCount += 1;
     if (this.bloomTexA !== null) textureCount += 1;
@@ -918,18 +1106,19 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     return this.pipelines.isReady && this.activeHasDynamicShadowCasters;
   }
 
-  /** Returns the `FrameSetup.endurePost` hook when SSAO or emissive bloom is active, else `undefined`. */
+  /** Returns the `FrameSetup.endurePost` hook when SSAO, emissive bloom, or night lamp lights are active, else `undefined`. */
   postProcessSetup(isFlat = this.isFlatThisFrame): FrameSetup["endurePost"] {
     const env = this.controller.environment;
     const hasSsao = env.ssaoStrength > 0.001;
     const hasBloom = env.bloomStrength > 0.001;
-    if (!isFlat || (!hasSsao && !hasBloom) || !hasBloom) {
+    const hasLights = env.night > 0.02 && this.lightInstanceCount > 0;
+    if (!isFlat || (!hasSsao && !hasBloom && !hasLights) || !hasBloom) {
       this.releaseBloomTextures();
     }
     if (!isFlat || !this.pipelines.isReady) return undefined;
-    if (!hasSsao && !hasBloom) return undefined;
+    if (!hasSsao && !hasBloom && !hasLights) return undefined;
     return {
-      needsSceneDepth: hasSsao,
+      needsSceneDepth: hasSsao || hasLights,
       encode: (encoder, sceneColor, sceneDepth, target) => this.encodePostProcessing(encoder, sceneColor, sceneDepth, target),
     };
   }
@@ -1012,15 +1201,15 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     const farLightPv = resolvedShadows?.farLightProjectionView;
 
     // Building & Kit camera uniforms (world, near shadow, far shadow)
-    this.writeBuildingKitCamera(this.buildingWorldCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, nearLightPv);
-    this.writeBuildingKitCamera(this.kitWorldCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, nearLightPv);
+    this.writeBuildingKitCamera(this.buildingWorldCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, nearLightPv, [0, 0, 0, 0]);
+    this.writeBuildingKitCamera(this.kitWorldCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, nearLightPv, [0, 0, 0, 1]);
     if (nearLightPv !== undefined) {
-      this.writeBuildingKitCamera(this.buildingNearShadowCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, nearLightPv);
-      this.writeBuildingKitCamera(this.kitNearShadowCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, nearLightPv);
+      this.writeBuildingKitCamera(this.buildingNearShadowCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, nearLightPv, [0, 0, 0, 0]);
+      this.writeBuildingKitCamera(this.kitNearShadowCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, nearLightPv, [0, 0, 0, 1]);
     }
     if (farLightPv !== undefined) {
-      this.writeBuildingKitCamera(this.buildingFarShadowCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, farLightPv);
-      this.writeBuildingKitCamera(this.kitFarShadowCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, farLightPv);
+      this.writeBuildingKitCamera(this.buildingFarShadowCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, farLightPv, [0, 0, 0, 0]);
+      this.writeBuildingKitCamera(this.kitFarShadowCameraBuffer, this.gpuPvScratch, cameraEye, camMetersPerUnit, farLightPv, [0, 0, 0, 1]);
     }
 
     // 3. Update building tile transforms, GPU EndureReliefLifts, & LRU touch for on-screen tiles
@@ -1121,15 +1310,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     }
     this.evictProceduralBuildingTilesOverBudget();
 
-    // 4. Water camera & tile transforms
+    // 4. Water camera, tile transforms & gated half-res planar reflection
+    //    (MIT License, Copyright (c) 2026 Tiltshift contributors, reference: river() in src/gl/reflection.ts).
+    this.waterReflectionActive = false;
     if (this.waterTiles.size > 0 || this.dynamicWaterTiles.size > 0) {
-      for (let i = 0; i < 16; i++) this.waterCameraStaging[i] = this.gpuPvScratch[i]!;
-      this.waterCameraStaging[16] = cameraEye[0];
-      this.waterCameraStaging[17] = cameraEye[1];
-      this.waterCameraStaging[18] = cameraEye[2];
-      this.waterCameraStaging[19] = camMetersPerUnit;
-      this.device.queue.writeBuffer(this.waterCameraBuffer, 0, this.waterCameraStaging);
-
       if (this.waterAnchorMercator === null) {
         this.waterAnchorMercator = [
           Math.round(centerWorldMercator[0] * 4096) / 4096,
@@ -1138,6 +1322,101 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       }
       this.updateWaterTileUniforms(frame, this.waterTiles);
       this.updateWaterTileUniforms(frame, this.dynamicWaterTiles);
+
+      let reflStrength = 0;
+      let reflPlaneZWorld = 0;
+      const pitchDeg = ((frame.cameraPitch ?? 0) * 180) / Math.PI;
+      const zoom = frame.planningZoom;
+      const camLatRad = ImmersiveMapProjection.latitudeFromNormalizedWorldY(centerWorldMercator[1]);
+      const mpp = (156_543.03392 * Math.max(0.01, Math.cos(camLatRad))) / Math.pow(2, zoom);
+      const limit = 3.15;
+      if (pitchDeg >= 12 && mpp < limit && mat4Invert(this.invPvScratch, projectionView)) {
+        const nearC = unprojectNdc(this.invPvScratch, 0, 0, 0);
+        const farC = unprojectNdc(this.invPvScratch, 0, 0, 1);
+        const fdx = farC[0] - nearC[0];
+        const fdy = farC[1] - nearC[1];
+        const fdz = farC[2] - nearC[2];
+        const flen = Math.hypot(fdx, fdy, fdz) || 1;
+        const camFwd: [number, number, number] = [fdx / flen, fdy / flen, fdz / flen];
+        const midC = unprojectNdc(this.invPvScratch, 0, 0, 0.5);
+        const midT = unprojectNdc(this.invPvScratch, 0, 1, 0.5);
+        const midD = Math.max(1e-9, Math.hypot(midC[0] - cameraEye[0], midC[1] - cameraEye[1], midC[2] - cameraEye[2]));
+        const uLen = Math.hypot(midT[0] - midC[0], midT[1] - midC[1], midT[2] - midC[2]);
+        const tanFovY = Math.max(0.05, Math.min(4.0, uLen / midD));
+        const dw = Math.max(1, frame.drawWidth);
+        const dh = Math.max(1, frame.drawHeight);
+        const focalPx = (dh * 0.5) / tanFovY;
+        const screenPx2 = dw * dh;
+        const eyeZM = cameraEye[2] * camMetersPerUnit;
+
+        let totalArea = 0;
+        let bestScore = 0;
+        let bestLevelM = 0;
+        const levelVotes = new Map<number, number>();
+
+        for (const map of [this.waterTiles, this.dynamicWaterTiles]) {
+          for (const tile of map.values()) {
+            if (!tile.hasAnimatedWater || tile.waterAreaM2 <= 1) continue;
+            const wx = tile.lastOriginX + tile.waterCentroidLocal[0] * tile.lastUnitsPerMeter;
+            const wy = tile.lastOriginY + tile.waterCentroidLocal[1] * tile.lastUnitsPerMeter;
+            const wz = tile.lastOriginZ + tile.waterCentroidLocal[2] * tile.lastZScale + tile.lastLiftWorldZ;
+            const rx = wx - cameraEye[0];
+            const ry = wy - cameraEye[1];
+            const rz = wz - cameraEye[2];
+            const distM = Math.hypot(rx, ry, rz) * camMetersPerUnit;
+            if (distM > 900 + tile.waterRadiusM) continue;
+            const depthM = (rx * camFwd[0] + ry * camFwd[1] + rz * camFwd[2]) * camMetersPerUnit;
+            if (depthM + tile.waterRadiusM <= 1) continue;
+            const cx = projectionView[0]! * wx + projectionView[4]! * wy + projectionView[8]! * wz + projectionView[12]!;
+            const cy = projectionView[1]! * wx + projectionView[5]! * wy + projectionView[9]! * wz + projectionView[13]!;
+            const cw = projectionView[3]! * wx + projectionView[7]! * wy + projectionView[11]! * wz + projectionView[15]!;
+            if (cw <= 1e-6) continue;
+            const effDepthM = Math.max(10, depthM);
+            const scale = focalPx / effDepthM;
+            const ndcPad = Math.max(0.25, Math.min(2.0, (tile.waterRadiusM * scale) / (Math.min(dw, dh) * 0.5)));
+            if (Math.abs(cx / cw) > 1 + ndcPad || Math.abs(cy / cw) > 1 + ndcPad) continue;
+            const zM = wz * camMetersPerUnit;
+            const obliquity = Math.min(1, Math.abs(eyeZM - zM) / effDepthM);
+            const sizePx2 = tile.waterAreaM2 * scale * scale * obliquity;
+            totalArea += sizePx2;
+            const hBucket = Math.round(zM * 2);
+            const score = (levelVotes.get(hBucket) ?? 0) + sizePx2;
+            levelVotes.set(hBucket, score);
+            if (score > bestScore) {
+              bestScore = score;
+              bestLevelM = hBucket * 0.5;
+            }
+          }
+        }
+
+        const strength =
+          Math.max(0, Math.min(1, (totalArea / screenPx2 - 0.003) * 45)) *
+          Math.max(0, Math.min(1, (limit - mpp) * 1.4)) *
+          Math.max(0, Math.min(1, (pitchDeg - 12) / 18));
+        if (strength >= 0.025) {
+          reflStrength = strength;
+          const camUnitsPerM = camMetersPerUnit > 1e-12 ? 1 / camMetersPerUnit : 1;
+          reflPlaneZWorld = bestLevelM * camUnitsPerM;
+          this.ensureWaterReflectionTargets(frame.drawWidth, frame.drawHeight);
+          reflectZProjectionView(this.mirrorPvScratch, this.gpuPvScratch, reflPlaneZWorld);
+          const mirrorEye: Vec3 = [cameraEye[0], cameraEye[1], 2 * reflPlaneZWorld - cameraEye[2]];
+          const clipZ = reflPlaneZWorld - 0.15 * camUnitsPerM;
+          this.writeBuildingKitCamera(this.buildingReflCameraBuffer!, this.mirrorPvScratch, mirrorEye, camMetersPerUnit, nearLightPv, [clipZ, 1, 0, 0]);
+          this.writeBuildingKitCamera(this.kitReflCameraBuffer!, this.mirrorPvScratch, mirrorEye, camMetersPerUnit, nearLightPv, [0, 0, 0, 1]);
+          this.waterReflectionActive = true;
+        }
+      }
+
+      for (let i = 0; i < 16; i++) this.waterCameraStaging[i] = this.gpuPvScratch[i]!;
+      this.waterCameraStaging[16] = cameraEye[0];
+      this.waterCameraStaging[17] = cameraEye[1];
+      this.waterCameraStaging[18] = cameraEye[2];
+      this.waterCameraStaging[19] = camMetersPerUnit;
+      this.waterCameraStaging[20] = reflStrength;
+      this.waterCameraStaging[21] = reflPlaneZWorld;
+      this.waterCameraStaging[22] = 1 / Math.max(1, frame.drawWidth);
+      this.waterCameraStaging[23] = 1 / Math.max(1, frame.drawHeight);
+      this.device.queue.writeBuffer(this.waterCameraBuffer, 0, this.waterCameraStaging);
     }
 
     // 5. Instanced batches: float64 -> float32 camera-relative matrices, 450m/600m/4500m & frustum culling
@@ -1146,6 +1425,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       this.shadowFrustum.update(ShadowFrameState.casterCullingProjectionView(resolvedShadows));
     }
     this.updateInstancedBatches(frame, camMetersPerUnit, resolvedShadows !== undefined);
+    this.updateLampLights(frame, camMetersPerUnit);
 
     // 5b. Tree-pattern pack-building kit tiles (endure-kit-tiles.wgsl)
     const kitTilesChanged = this.kitTilesRenderer.update(
@@ -1244,6 +1524,95 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     if (this.routeDraws.length > 0 || this.volumeIndexCount > 0) {
       availability.appLayersEnabled = true;
     }
+  }
+
+  prepareGPU(_context: FrameContext, encoder: GPUCommandEncoder): void {
+    if (!this.isFlatThisFrame || !this.waterReflectionActive || !this.pipelines.isReady) return;
+    const p = this.pipelines.pipelines;
+    if (p === undefined || this.waterReflColorTex === null || this.waterReflDepthTex === null) return;
+    const pass = encoder.beginRenderPass({
+      label: "endure water planar reflection",
+      colorAttachments: [
+        {
+          view: this.waterReflColorTex.createView(),
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          loadOp: "clear",
+          storeOp: "store",
+        },
+      ],
+      depthStencilAttachment: {
+        view: this.waterReflDepthTex.createView(),
+        depthClearValue: 1,
+        depthLoadOp: "clear",
+        depthStoreOp: "discard",
+      },
+    });
+    // 1. Procedural buildings (mirrored, clipped below water plane)
+    if (this.buildingTiles.size > 0 && this.buildingReflGroup !== null) {
+      const env = this.controller.environment;
+      const bldgPipe =
+        (this.envStaging[23] ?? 0) < -1.5
+          ? p.buildingOpaqueRefl
+          : env.night <= 0.001
+            ? p.buildingOpaqueDayRefl
+            : env.night >= 0.999
+              ? p.buildingOpaqueNightRefl
+              : p.buildingOpaqueRefl;
+      let bound = false;
+      const frame = this.lastInput;
+      const eyeX = frame?.cameraEye[0] ?? 0;
+      const eyeY = frame?.cameraEye[1] ?? 0;
+      for (const tile of this.buildingTiles.values()) {
+        if (tile.opaqueIndexBuffer === null || tile.opaqueIndexCount === 0) continue;
+        if (tile.lastUnitsPerMeter > 0) {
+          const distM = Math.hypot(tile.lastOriginX - eyeX, tile.lastOriginY - eyeY) / tile.lastUnitsPerMeter;
+          if (distM > 3200) continue;
+        }
+        if (!bound) {
+          pass.setPipeline(bldgPipe);
+          pass.setBindGroup(0, this.buildingReflGroup);
+          bound = true;
+        }
+        pass.setBindGroup(1, tile.uniformGroup);
+        pass.setBindGroup(2, tile.activeReliefGroup);
+        pass.setVertexBuffer(0, tile.vertexBuffer);
+        pass.setIndexBuffer(tile.opaqueIndexBuffer, "uint32");
+        pass.drawIndexed(tile.opaqueIndexCount);
+      }
+    }
+    // 2. Kit-tile buildings (mirrored)
+    if (this.kitReflGroup !== null) {
+      this.kitTilesRenderer.encodeWorld(pass, this.kitReflGroup, true);
+    }
+    // 3. World-space instanced kits & landmarks (mirrored)
+    if (this.sortedPropWorldDraws.length > 0 && this.kitReflGroup !== null) {
+      let bound = false;
+      let lastTexId = -1;
+      let lastMeshId = -1;
+      for (let i = 0; i < this.sortedPropWorldDraws.length; i++) {
+        const d = this.sortedPropWorldDraws[i]!;
+        if (d.camId !== 0) continue;
+        const asset = d.asset;
+        if (asset === null || asset.indexCount === 0 || d.instGroup === null) continue;
+        if (!bound) {
+          pass.setPipeline(p.kitOpaqueRefl);
+          pass.setBindGroup(0, this.kitReflGroup);
+          bound = true;
+        }
+        if (d.texSortId !== lastTexId) {
+          pass.setBindGroup(2, asset.textureGroup);
+          lastTexId = d.texSortId;
+        }
+        if (d.meshId !== lastMeshId) {
+          pass.setVertexBuffer(0, asset.vertexBuffer);
+          pass.setIndexBuffer(asset.indexBuffer, "uint32");
+          lastMeshId = d.meshId;
+        }
+        pass.setBindGroup(1, d.instGroup);
+        pass.drawIndexed(asset.indexCount, d.instanceCount);
+      }
+    }
+    pass.end();
   }
 
   encode(layer: RenderLayer, pass: GPURenderPassEncoder, _context: FrameContext): void {
@@ -1891,6 +2260,13 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.bloomVUniformBuffer.destroy();
     this.bloomCompUniformBuffer.destroy();
     this.releaseBloomTextures();
+    this.releaseWaterReflectionTargets();
+    this.waterReflFallbackTex.destroy();
+    this.shadowMapFallbackTex.destroy();
+    if (this.ownsFallbackShadowUniform) this.shadowUniformBuffer.destroy();
+    this.lightCameraBuffer.destroy();
+    this.lightInstanceBuffer?.destroy();
+    this.lightInstanceBuffer = null;
     this.defaultWhiteTex.destroy();
     this.defaultBlackTex.destroy();
     this.fallbackReliefTex.destroy();
@@ -1956,9 +2332,12 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.facadeAtlasTex = f.texture;
     this.buildingTexturesBytes = p.bytes + f.bytes;
     this.buildingTexturesRevision = tex.revision;
-    this.buildingWorldGroup = this.makeBuildingFrameGroup(this.buildingWorldCameraBuffer);
-    this.buildingNearShadowGroup = this.makeBuildingFrameGroup(this.buildingNearShadowCameraBuffer);
-    this.buildingFarShadowGroup = this.makeBuildingFrameGroup(this.buildingFarShadowCameraBuffer);
+    this.buildingWorldGroup = this.makeBuildingFrameGroup(this.buildingWorldCameraBuffer, true);
+    this.buildingNearShadowGroup = this.makeBuildingFrameGroup(this.buildingNearShadowCameraBuffer, false);
+    this.buildingFarShadowGroup = this.makeBuildingFrameGroup(this.buildingFarShadowCameraBuffer, false);
+    if (this.buildingReflCameraBuffer !== null) {
+      this.buildingReflGroup = this.makeBuildingFrameGroup(this.buildingReflCameraBuffer, false);
+    }
   }
 
   private syncBuildingTiles(): void {
@@ -2129,6 +2508,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       layout: this.pipelines.waterTileLayout,
       entries: [{ binding: 0, resource: { buffer: uniformBuffer } }],
     });
+    const waterStats = computeWaterSurfaceStats(vertices, indices);
     return {
       key,
       tile,
@@ -2149,6 +2529,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       activeReliefGroup: this.fallbackReliefSubrectGroup,
       lastLiftWorldZ: 0,
       aabb: computeVertexAabb(vertices, 10),
+      hasAnimatedWater: waterStats.hasAnimatedWater,
+      waterAreaM2: waterStats.waterAreaM2,
+      waterCentroidLocal: waterStats.waterCentroidLocal,
+      waterRadiusM: waterStats.waterRadiusM,
       gpuBytes: vertexBuffer.size + indexBuffer.size + uniformBuffer.size + reliefUniformBuffer.size,
       lastOriginX: 0,
       lastOriginY: 0,
@@ -2460,15 +2844,16 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       key: camKey,
       id: this.nextTilePropCameraId++,
       camWorldBuffer,
-      camWorldGroup: this.makeKitFrameGroup(camWorldBuffer),
+      camWorldGroup: this.makeKitFrameGroup(camWorldBuffer, true),
       camNearBuffer,
-      camNearGroup: this.makeKitFrameGroup(camNearBuffer),
+      camNearGroup: this.makeKitFrameGroup(camNearBuffer, false),
       camFarBuffer,
-      camFarGroup: this.makeKitFrameGroup(camFarBuffer),
+      camFarGroup: this.makeKitFrameGroup(camFarBuffer, false),
       lastComputedFrame: -1,
       lastWorldUploadedFrame: -1,
       lastShadowUploadedFrame: -1,
       eyeLocal: [0, 0, 0],
+      shadowOriginScale: [0, 0, 0, 1],
       pvTile: new Float64Array(16),
       nearLightPvTile: new Float64Array(16),
       farLightPvTile: new Float64Array(16),
@@ -2846,6 +3231,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
             camSlot.eyeLocal[0] = (cameraEye[0] - ox) * invU;
             camSlot.eyeLocal[1] = (cameraEye[1] - oy) * invU;
             camSlot.eyeLocal[2] = (cameraEye[2] - originZ) * invU;
+            camSlot.shadowOriginScale[0] = ox;
+            camSlot.shadowOriginScale[1] = oy;
+            camSlot.shadowOriginScale[2] = originZ;
+            camSlot.shadowOriginScale[3] = tileU;
             mat4Multiply(camSlot.pvTile, this.gpuPvScratch, m);
             if (nearLightPv !== undefined) {
               mat4Multiply(camSlot.nearLightPvTile, nearLightPv, m);
@@ -2949,12 +3338,20 @@ export class EndureWorldSubsystem implements RenderSubsystem {
               camSlot.eyeLocal,
               1.0,
               camSlot.hasNearLightPv ? camSlot.nearLightPvTile : undefined,
+              camSlot.shadowOriginScale,
             );
             camSlot.lastWorldUploadedFrame = this.frameCounter;
           }
           if (batchNearCasters > 0 && camSlot.lastShadowUploadedFrame !== this.frameCounter) {
             if (camSlot.hasNearLightPv) {
-              this.writeBuildingKitCamera(camSlot.camNearBuffer, camSlot.pvTile, camSlot.eyeLocal, 1.0, camSlot.nearLightPvTile);
+              this.writeBuildingKitCamera(
+                camSlot.camNearBuffer,
+                camSlot.pvTile,
+                camSlot.eyeLocal,
+                1.0,
+                camSlot.nearLightPvTile,
+                camSlot.shadowOriginScale,
+              );
             }
             camSlot.lastShadowUploadedFrame = this.frameCounter;
           }
@@ -3282,11 +3679,20 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private encodeProceduralBuildingsOpaque(pass: GPURenderPassEncoder): void {
     const p = this.pipelines.pipelines;
     if (p === undefined || this.buildingTiles.size === 0) return;
+    const env = this.controller.environment;
+    const bldgPipe =
+      (this.envStaging[23] ?? 0) < -1.5
+        ? p.buildingOpaque
+        : env.night <= 0.001
+          ? p.buildingOpaqueDay
+          : env.night >= 0.999
+            ? p.buildingOpaqueNight
+            : p.buildingOpaque;
     let bound = false;
     for (const tile of this.buildingTiles.values()) {
       if (tile.opaqueIndexBuffer === null || tile.opaqueIndexCount === 0) continue;
       if (!bound) {
-        pass.setPipeline(p.buildingOpaque);
+        pass.setPipeline(bldgPipe);
         pass.setBindGroup(0, this.buildingWorldGroup);
         pass.setStencilReference(TileSourceStencilPriority.surfaceMaskBit);
         bound = true;
@@ -3327,7 +3733,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         if (tile.indexCount === 0) continue;
         if (!bound) {
           pass.setPipeline(p.water);
-          pass.setBindGroup(0, this.waterFrameGroup);
+          pass.setBindGroup(0, this.waterReflectionActive && this.waterReflFrameGroup !== null ? this.waterReflFrameGroup : this.waterFrameGroup);
           bound = true;
         }
         pass.setBindGroup(1, tile.uniformGroup);
@@ -3480,8 +3886,30 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     if (p === undefined) return;
     const w = sceneColor.width;
     const h = sceneColor.height;
+    const hasLights = env.night > 0.02 && this.lightInstanceCount > 0 && sceneDepth !== undefined && this.lightInstanceBuffer !== null;
     const hasSsao = env.ssaoStrength > 0.001 && sceneDepth !== undefined;
     const hasBloom = env.bloomStrength > 0.001;
+
+    // 0. Night streetlamp & stadium-lamp additive light pools reading scene depth (before bloom)
+    if (hasLights) {
+      const lightGroup = this.device.createBindGroup({
+        label: "endure lights depth",
+        layout: this.pipelines.lightLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.lightCameraBuffer } },
+          { binding: 1, resource: sceneDepth },
+        ],
+      });
+      const lightPass = encoder.beginRenderPass({
+        label: "endure night lamp lights",
+        colorAttachments: [{ view: sceneColor.createView(), loadOp: "load", storeOp: "store" }],
+      });
+      lightPass.setPipeline(p.lights);
+      lightPass.setBindGroup(0, lightGroup);
+      lightPass.setVertexBuffer(0, this.lightInstanceBuffer!);
+      lightPass.draw(4, this.lightInstanceCount);
+      lightPass.end();
+    }
 
     // 1. Optional depth-based 12-tap Vogel-disk SSAO multiplied directly onto sceneColor
     if (hasSsao) {
@@ -3646,12 +4074,170 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     return (metres - relief.datumMetres) * relief.strength * relief.worldUnitsPerMetre;
   }
 
+  private releaseWaterReflectionTargets(): void {
+    this.waterReflColorTex?.destroy();
+    this.waterReflDepthTex?.destroy();
+    this.buildingReflCameraBuffer?.destroy();
+    this.kitReflCameraBuffer?.destroy();
+    this.waterReflColorTex = null;
+    this.waterReflDepthTex = null;
+    this.waterReflFrameGroup = null;
+    this.buildingReflCameraBuffer = null;
+    this.buildingReflGroup = null;
+    this.kitReflCameraBuffer = null;
+    this.kitReflGroup = null;
+    this.waterReflWidth = 0;
+    this.waterReflHeight = 0;
+  }
+
+  private ensureWaterReflectionTargets(width: number, height: number): void {
+    const rw = Math.max(1, Math.floor(width / 2));
+    const rh = Math.max(1, Math.floor(height / 2));
+    if (this.waterReflColorTex !== null && this.waterReflWidth === rw && this.waterReflHeight === rh) return;
+    this.waterReflColorTex?.destroy();
+    this.waterReflDepthTex?.destroy();
+    this.waterReflColorTex = this.device.createTexture({
+      label: "endure water refl color",
+      size: [rw, rh],
+      format: this.colorFormat,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.waterReflDepthTex = this.device.createTexture({
+      label: "endure water refl depth",
+      size: [rw, rh],
+      format: "depth32float",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    this.waterReflWidth = rw;
+    this.waterReflHeight = rh;
+    this.waterReflFrameGroup = this.device.createBindGroup({
+      label: "endure water frame reflection",
+      layout: this.pipelines.waterFrameLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.waterCameraBuffer } },
+        { binding: 1, resource: { buffer: this.envUniformBuffer } },
+        { binding: 2, resource: this.waterReflColorTex.createView() },
+        { binding: 3, resource: this.pipelines.linearSampler },
+      ],
+    });
+    if (this.buildingReflCameraBuffer === null) {
+      this.buildingReflCameraBuffer = createUniform(this.device, "endure building refl cam", ENDURE_BUILDING_CAMERA_BYTES);
+      this.buildingReflGroup = this.makeBuildingFrameGroup(this.buildingReflCameraBuffer, false);
+    }
+    if (this.kitReflCameraBuffer === null) {
+      this.kitReflCameraBuffer = createUniform(this.device, "endure kit refl cam", ENDURE_KIT_CAMERA_BYTES);
+      this.kitReflGroup = this.makeKitFrameGroup(this.kitReflCameraBuffer, false);
+    }
+  }
+
+  private updateLampLights(frame: EndureWorldFrameInput, metersPerUnit: number): void {
+    this.lightInstanceCount = 0;
+    const night = Math.max(0, Math.min(1, this.controller.environment.night));
+    if (night <= 0.02 || !mat4Invert(this.invPvScratch, frame.projectionView)) return;
+
+    const { flatRenderState, cameraEye } = frame;
+    const neededFloats: number[] = [];
+    for (const stored of this.controller.instancedBatches.values()) {
+      const kind = classifyLampAssetId(stored.assetId);
+      if (kind === undefined) continue;
+      const isStadium = kind === "stadium";
+      const maxDistM = isStadium ? 900 : 420;
+      for (let i = 0; i < stored.instances.length; i++) {
+        if (neededFloats.length / 8 >= MAX_LAMP_LIGHTS) break;
+        const inst = stored.instances[i]!;
+        const { x: wx, y: wy, unitsPerMeter } = geoToFlatWorld(inst.lng, inst.lat, flatRenderState.pan, flatRenderState.renderMapSize);
+        const groundZ = inst.relativeToGround ? this.reliefZAt(frame, inst.lng, inst.lat) : 0;
+        const baseZ = groundZ + (inst.altitudeMeters ?? 0) * unitsPerMeter;
+        const scaleY = Array.isArray(inst.scale) ? inst.scale[2]! : typeof inst.scale === "number" ? inst.scale : 1;
+        const bulbHeightM = isStadium ? Math.max(12, 18 * scaleY) : Math.max(3.8, 6.2 * scaleY);
+        const wz = baseZ + bulbHeightM * unitsPerMeter;
+        const distM = Math.hypot(wx - cameraEye[0], wy - cameraEye[1], wz - cameraEye[2]) * metersPerUnit;
+        if (distM > maxDistM) continue;
+        const distFade = 1 - Math.max(0, Math.min(1, (distM - maxDistM * 0.65) / (maxDistM * 0.35)));
+        const radiusM = isStadium ? 32 : 12.5;
+        const radiusW = radiusM * unitsPerMeter;
+        const brightness = (isStadium ? 1.55 : 1.05) * night * distFade;
+        if (brightness <= 0.01) continue;
+        const cr = isStadium ? 0.94 : 1.0;
+        const cg = isStadium ? 0.96 : 0.78;
+        const cb = isStadium ? 1.0 : 0.46;
+        neededFloats.push(wx, wy, wz, radiusW, cr * brightness, cg * brightness, cb * brightness, isStadium ? 1.0 : 0.65);
+      }
+      if (neededFloats.length / 8 >= MAX_LAMP_LIGHTS) break;
+    }
+
+    const count = neededFloats.length / 8;
+    if (count === 0) return;
+
+    const nearC = unprojectNdc(this.invPvScratch, 0, 0, 0);
+    const farC = unprojectNdc(this.invPvScratch, 0, 0, 1);
+    const fdx = farC[0] - nearC[0];
+    const fdy = farC[1] - nearC[1];
+    const fdz = farC[2] - nearC[2];
+    const flen = Math.hypot(fdx, fdy, fdz) || 1;
+    const camFwd: [number, number, number] = [fdx / flen, fdy / flen, fdz / flen];
+    const midC = unprojectNdc(this.invPvScratch, 0, 0, 0.5);
+    const midR = unprojectNdc(this.invPvScratch, 1, 0, 0.5);
+    const midT = unprojectNdc(this.invPvScratch, 0, 1, 0.5);
+    const midD = Math.max(1e-9, Math.hypot(midC[0] - cameraEye[0], midC[1] - cameraEye[1], midC[2] - cameraEye[2]));
+    const rdx = midR[0] - midC[0];
+    const rdy = midR[1] - midC[1];
+    const rdz = midR[2] - midC[2];
+    const rlen = Math.hypot(rdx, rdy, rdz) || 1;
+    const udx = midT[0] - midC[0];
+    const udy = midT[1] - midC[1];
+    const udz = midT[2] - midC[2];
+    const ulen = Math.hypot(udx, udy, udz) || 1;
+    const tanFovX = Math.max(0.05, Math.min(4.0, rlen / midD));
+    const tanFovY = Math.max(0.05, Math.min(4.0, ulen / midD));
+
+    const lc = this.lightCameraStaging;
+    for (let i = 0; i < 16; i++) lc[i] = this.gpuPvScratch[i]!;
+    lc[16] = cameraEye[0];
+    lc[17] = cameraEye[1];
+    lc[18] = cameraEye[2];
+    lc[19] = metersPerUnit;
+    lc[20] = rdx / rlen;
+    lc[21] = rdy / rlen;
+    lc[22] = rdz / rlen;
+    lc[23] = tanFovX;
+    lc[24] = udx / ulen;
+    lc[25] = udy / ulen;
+    lc[26] = udz / ulen;
+    lc[27] = tanFovY;
+    lc[28] = camFwd[0];
+    lc[29] = camFwd[1];
+    lc[30] = camFwd[2];
+    lc[31] = RenderCamera.nearPlane;
+    lc[32] = RenderCamera.gpuFarPlane;
+    lc[33] = Math.max(1, frame.drawWidth);
+    lc[34] = Math.max(1, frame.drawHeight);
+    lc[35] = night;
+    this.device.queue.writeBuffer(this.lightCameraBuffer, 0, lc);
+
+    if (count > this.lightInstanceCapacity) {
+      this.lightInstanceBuffer?.destroy();
+      const cap = nextPow2(Math.max(32, count));
+      this.lightInstanceBuffer = this.device.createBuffer({
+        label: "endure lamp light instances",
+        size: cap * ENDURE_LIGHT_INSTANCE_STRIDE,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      this.lightInstanceCapacity = cap;
+      this.lightScratch = new Float32Array(cap * 8);
+    }
+    this.lightScratch.set(neededFloats, 0);
+    this.device.queue.writeBuffer(this.lightInstanceBuffer!, 0, this.lightScratch.subarray(0, neededFloats.length));
+    this.lightInstanceCount = count;
+  }
+
   private writeBuildingKitCamera(
     buffer: GPUBuffer,
-    pv: Mat4,
+    pv: ArrayLike<number>,
     eye: Vec3,
     metersPerUnit: number,
     lightPv: Mat4 | undefined,
+    tail4: readonly [number, number, number, number] = [0, 0, 0, 1],
   ): void {
     const s = this.buildingCameraStaging;
     for (let i = 0; i < 16; i++) s[i] = pv[i]!;
@@ -3664,6 +4250,10 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     } else {
       for (let i = 0; i < 16; i++) s[20 + i] = pv[i]!;
     }
+    s[36] = tail4[0];
+    s[37] = tail4[1];
+    s[38] = tail4[2];
+    s[39] = tail4[3];
     this.device.queue.writeBuffer(buffer, 0, s);
   }
 
@@ -3690,7 +4280,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     this.device.queue.writeBuffer(buffer, 0, s);
   }
 
-  private makeBuildingFrameGroup(cameraBuffer: GPUBuffer): GPUBindGroup {
+  private makeBuildingFrameGroup(cameraBuffer: GPUBuffer, samplesShadowMap: boolean): GPUBindGroup {
     return this.device.createBindGroup({
       label: "endure building frame",
       layout: this.pipelines.buildingFrameLayout,
@@ -3701,6 +4291,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         { binding: 3, resource: (this.facadeAtlasTex ?? this.defaultWhiteTex).createView() },
         { binding: 4, resource: this.pipelines.nearestSampler },
         { binding: 5, resource: this.pipelines.linearSampler },
+        { binding: 6, resource: { buffer: this.shadowUniformBuffer } },
+        { binding: 7, resource: samplesShadowMap ? this.shadowMapWorldView : this.shadowMapFallbackView },
+        { binding: 8, resource: this.shadowComparisonSampler },
       ],
     });
   }
@@ -3845,13 +4438,16 @@ export class EndureWorldSubsystem implements RenderSubsystem {
       });
   }
 
-  private makeKitFrameGroup(cameraBuffer: GPUBuffer): GPUBindGroup {
+  private makeKitFrameGroup(cameraBuffer: GPUBuffer, samplesShadowMap: boolean): GPUBindGroup {
     return this.device.createBindGroup({
       label: "endure kit frame",
       layout: this.pipelines.kitFrameLayout,
       entries: [
         { binding: 0, resource: { buffer: cameraBuffer } },
         { binding: 1, resource: { buffer: this.envUniformBuffer } },
+        { binding: 2, resource: { buffer: this.shadowUniformBuffer } },
+        { binding: 3, resource: samplesShadowMap ? this.shadowMapWorldView : this.shadowMapFallbackView },
+        { binding: 4, resource: this.shadowComparisonSampler },
       ],
     });
   }
