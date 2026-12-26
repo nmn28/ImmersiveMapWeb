@@ -46,6 +46,7 @@
  * draw their tiles whole.
  */
 
+import { CAMERA_UNIFORM_BYTE_LENGTH, writeCameraUniform } from "../../camera/camera-uniform.ts";
 import { Frustum } from "../../camera/frustum.ts";
 import { mat4Invert } from "../../math/mat4-invert.ts";
 import { type Mat4, mat4Multiply } from "../../math/matrix.ts";
@@ -149,6 +150,8 @@ interface DrawItem {
   readonly caster: ShadowCasterKeyPlacement;
   /** The tile's bounds on the flat world's plane: x, y of the minimum, x, y of the maximum. */
   readonly footprint: readonly [number, number, number, number];
+  /** Tile bounding-sphere center XY in render world units for reflection distance culling. */
+  readonly centerXY: readonly [number, number];
   /** The world pass's triangles: runs of first triangle and count, the models in view and large enough (`visibleModelRuns`). */
   runs: readonly number[];
   /** Whether the world pass draws the tile's culled index buffer (`ModelTileTriangleCuller`), its `triangleCount` triangles, rather than the runs of the tile's own. */
@@ -231,6 +234,13 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
   private recordStagingU32 = new Uint32Array(this.recordStaging.buffer);
   private usedRecords = 0;
   private retiredBuffers: GPUBuffer[] = [];
+  /** Lazy reflection resources — allocated only when water reflection actually qualifies. */
+  private reflCameraBuffer: GPUBuffer | null = null;
+  private readonly reflCameraStaging = new Float32Array(CAMERA_UNIFORM_BYTE_LENGTH / 4);
+  private reflRecordBuffer: GPUBuffer | null = null;
+  private reflRecordGroup: GPUBindGroup | null = null;
+  private reflRecordStaging = new Float32Array(0);
+  private reflRecordStagingU32 = new Uint32Array(0);
   /** The frame's depth bias, the settings' at the camera's zoom (read each frame, so a change applies live): the draws and the culling take the same. */
   private depthBias = 0;
   /** The frame's `[0, 1]` night factor for nocturnal darkening & landmark floodlight uplighting. */
@@ -577,6 +587,7 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
         isLandmark: false,
         caster: { resident: mesh, placeIn, quarters: quartersAll },
         footprint,
+        centerXY: [center[0], center[1]],
         runs: [],
         drawsCulled: false,
         triangleCount: 0,
@@ -599,6 +610,7 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
           isLandmark: false,
           caster: casterItem.caster,
           footprint,
+          centerXY: [center[0], center[1]],
           runs: [],
           drawsCulled: false,
           triangleCount: 0,
@@ -616,6 +628,7 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
           isLandmark: true,
           caster: casterItem.caster,
           footprint,
+          centerXY: [center[0], center[1]],
           runs: [],
           drawsCulled: false,
           triangleCount: 0,
@@ -908,12 +921,104 @@ export class ModelTileRenderSubsystem implements RenderSubsystem {
     }
   }
 
+  /**
+   * Draws archive model tiles into the mirrored half-res planar water reflection pass,
+   * clipped below `waterClipZ` and distance-culled at 3200 m (matching procedural buildings).
+   * Zero cost when not called (water reflection inactive).
+   */
+  encodeReflection(
+    pass: GPURenderPassEncoder,
+    mirrorPV: ArrayLike<number>,
+    mirrorEye: readonly [number, number, number],
+    waterClipZ: number,
+    cameraEye: readonly [number, number, number],
+    metersPerUnit: number,
+  ): void {
+    if (this.drawItems.length === 0) return;
+    const kept: DrawItem[] = [];
+    for (const item of this.drawItems) {
+      if (item.runs.length === 0) continue;
+      const distM = Math.hypot(item.centerXY[0] - cameraEye[0], item.centerXY[1] - cameraEye[1]) * metersPerUnit;
+      if (distM > 3200) continue;
+      kept.push(item);
+    }
+    if (kept.length === 0) return;
+
+    if (this.reflCameraBuffer === null) {
+      this.reflCameraBuffer = this.device.createBuffer({
+        label: "model tile reflection camera",
+        size: CAMERA_UNIFORM_BYTE_LENGTH,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+    }
+    writeCameraUniform(this.reflCameraStaging, 0, mirrorPV as Mat4, mirrorEye);
+    this.device.queue.writeBuffer(this.reflCameraBuffer, 0, this.reflCameraStaging);
+
+    const capacity = this.reflRecordStaging.length / MODEL_TILE_RECORD_FLOATS;
+    if (this.reflRecordBuffer === null || kept.length > capacity) {
+      let next = Math.max(16, capacity);
+      while (next < kept.length) next *= 2;
+      this.reflRecordStaging = new Float32Array(next * MODEL_TILE_RECORD_FLOATS);
+      this.reflRecordStagingU32 = new Uint32Array(this.reflRecordStaging.buffer);
+      if (this.reflRecordBuffer !== null) this.retiredBuffers.push(this.reflRecordBuffer);
+      this.reflRecordBuffer = this.device.createBuffer({
+        label: "model tile reflection draws",
+        size: next * MODEL_TILE_DRAW_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.reflRecordGroup = this.device.createBindGroup({
+        label: "model tile reflection draws",
+        layout: this.pipelines.modelTileDrawLayout,
+        entries: [{ binding: 0, resource: { buffer: this.reflRecordBuffer } }],
+      });
+    }
+
+    const night = this.nightFactor;
+    const uplight = night > 0.01 ? night : 0;
+    for (let i = 0; i < kept.length; i++) {
+      const item = kept[i]!;
+      writeModelTileDrawRecord(
+        this.reflRecordStaging,
+        this.reflRecordStagingU32,
+        i * MODEL_TILE_RECORD_FLOATS,
+        item.model,
+        0,
+        night,
+        item.isLandmark ? uplight : 0,
+        item.isLandmark ? 1 : 0,
+        waterClipZ,
+        item.modelSeed,
+        item.tileOriginAndScale,
+      );
+    }
+    this.device.queue.writeBuffer(this.reflRecordBuffer, 0, this.reflRecordStaging, 0, kept.length * MODEL_TILE_RECORD_FLOATS);
+
+    const p = this.pipelines.pipelines;
+    pass.setPipeline(p.modelTileRefl);
+    pass.setBindGroup(0, this.frame.bindGroupWithCamera(this.reflCameraBuffer));
+    pass.setBindGroup(1, this.reflRecordGroup!);
+    for (let i = 0; i < kept.length; i++) {
+      const item = kept[i]!;
+      pass.setBindGroup(2, item.mesh.textureGroup);
+      pass.setVertexBuffer(0, item.mesh.vertexBuffer);
+      pass.setIndexBuffer(item.mesh.indexBuffer, "uint32");
+      for (let run = 0; run < item.runs.length; run += 2) {
+        pass.drawIndexed(item.runs[run + 1]! * 3, 1, item.runs[run]! * 3, 0, i);
+      }
+    }
+  }
+
   /** Lets go of every loaded tile and restarts the rise. */
   destroy(): void {
     this.lastDrawnTiles = [];
     this.sceneModelState.setModelFootprints([]);
     this.frameCommitted();
     this.recordBuffer.destroy();
+    this.reflCameraBuffer?.destroy();
+    this.reflCameraBuffer = null;
+    this.reflRecordBuffer?.destroy();
+    this.reflRecordBuffer = null;
+    this.reflRecordGroup = null;
     this.culler?.destroy();
     this.uploader?.destroy();
     this.store?.destroy();

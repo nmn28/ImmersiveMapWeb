@@ -823,6 +823,9 @@ export class ImmersiveMapRenderer {
       },
       this.shadows.resources,
     );
+    this.endureWorld.setModelTilesReflectionEncoder((pass, mirrorPV, mirrorEye, waterClipZ, cameraEye, metersPerUnit) => {
+      this.models.modelTiles.encodeReflection(pass, mirrorPV, mirrorEye, waterClipZ, cameraEye, metersPerUnit);
+    });
     this.engine.register(this.endureWorld);
     // The labels: the names painted on the map in the world pass, and the
     // screen labels, decided on the CPU after the buildings' rise (the roofs

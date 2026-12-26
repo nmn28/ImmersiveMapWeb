@@ -528,6 +528,10 @@ export class TileWorkingSet<R extends WorkingSetTile> {
       return predictedTiles(visible, lead, maxZ, roomy ? 16 : 8);
     }
     if (!moving && (roomy || allVisibleResident)) {
+      const saveData =
+        typeof navigator !== "undefined" &&
+        (navigator as { connection?: { saveData?: boolean } }).connection?.saveData === true;
+      if (saveData) return [];
       const key = `${maxZ}:${Math.round(pose.centerMercator[0] * 1e5)}:${Math.round(pose.centerMercator[1] * 1e5)}`;
       if (key !== this.lastPrefetchKey || allVisibleResident) {
         this.lastPrefetchKey = key;

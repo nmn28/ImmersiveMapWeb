@@ -160,6 +160,7 @@ const casterDepth: GPUDepthStencilState = { format: ShadowCascadeAtlas.depthForm
 type Built = {
   modelTile: GPURenderPipeline;
   modelTileClipped: GPURenderPipeline;
+  modelTileRefl: GPURenderPipeline;
   modelTileCaster: GPURenderPipeline;
   sceneModel: GPURenderPipeline;
   sceneModelHoleInside: GPURenderPipeline;
@@ -333,6 +334,15 @@ export class ModelPipelines {
     return {
       modelTile: modelTile(false),
       modelTileClipped: modelTile(true),
+      modelTileRefl: {
+        label: "model tile reflection",
+        layout: tileLayout,
+        vertex: { module: tileModule, ...stageEntry(tileCode, "modelTileVertex", { kModelTileClipsBelowGround: 1 }), buffers: [modelTileVertexLayout] },
+        fragment: { module: tileModule, ...stageEntry(tileCode, "modelTileFragment", { kModelTileClipsBelowGround: 1 }), targets: [{ format: colorFormat }] },
+        primitive: both,
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less-equal" },
+        multisample: { count: 1 },
+      },
       // Depth only, both faces, like the scene models' casters.
       modelTileCaster: {
         label: "model tile caster",

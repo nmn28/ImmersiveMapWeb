@@ -527,6 +527,19 @@ export class EndureWorldSubsystem implements RenderSubsystem {
   private kitReflGroup: GPUBindGroup | null = null;
   private readonly mirrorPvScratch = new Float32Array(16);
   private readonly invPvScratch = new Float64Array(16);
+  private waterReflMirrorEye: [number, number, number] = [0, 0, 0];
+  private waterReflClipZ = 0;
+  private waterReflMetersPerUnit = 1;
+  private modelTilesReflectionEncoder:
+    | ((
+        pass: GPURenderPassEncoder,
+        mirrorPV: Float32Array,
+        mirrorEye: readonly [number, number, number],
+        waterClipZ: number,
+        cameraEye: readonly [number, number, number],
+        metersPerUnit: number,
+      ) => void)
+    | null = null;
 
   // Night lamp light pools (`endure-lights.wgsl`)
   private readonly lightCameraBuffer: GPUBuffer;
@@ -1407,6 +1420,9 @@ export class EndureWorldSubsystem implements RenderSubsystem {
           const clipZ = reflPlaneZWorld - 0.15 * camUnitsPerM;
           this.writeBuildingKitCamera(this.buildingReflCameraBuffer!, this.mirrorPvScratch, mirrorEye, camMetersPerUnit, nearLightPv, [clipZ, 1, 0, 0]);
           this.writeBuildingKitCamera(this.kitReflCameraBuffer!, this.mirrorPvScratch, mirrorEye, camMetersPerUnit, nearLightPv, [0, 0, 0, 1]);
+          this.waterReflMirrorEye = [mirrorEye[0], mirrorEye[1], mirrorEye[2]];
+          this.waterReflClipZ = clipZ;
+          this.waterReflMetersPerUnit = camMetersPerUnit;
           this.waterReflectionActive = true;
         }
       }
@@ -1530,6 +1546,22 @@ export class EndureWorldSubsystem implements RenderSubsystem {
     }
   }
 
+  /** Registers the archive model-tiles reflection encoder invoked inside the mirrored water pass. */
+  setModelTilesReflectionEncoder(
+    encoder:
+      | ((
+          pass: GPURenderPassEncoder,
+          mirrorPV: Float32Array,
+          mirrorEye: readonly [number, number, number],
+          waterClipZ: number,
+          cameraEye: readonly [number, number, number],
+          metersPerUnit: number,
+        ) => void)
+      | null,
+  ): void {
+    this.modelTilesReflectionEncoder = encoder;
+  }
+
   prepareGPU(_context: FrameContext, encoder: GPUCommandEncoder): void {
     if (!this.isFlatThisFrame || !this.waterReflectionActive || !this.pipelines.isReady) return;
     const p = this.pipelines.pipelines;
@@ -1615,6 +1647,17 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         pass.setBindGroup(1, d.instGroup);
         pass.drawIndexed(asset.indexCount, d.instanceCount);
       }
+    }
+    // 4. Archive model tiles (mirrored, clipped below water plane, 3200 m limit)
+    if (this.modelTilesReflectionEncoder !== null && this.lastInput !== null) {
+      this.modelTilesReflectionEncoder(
+        pass,
+        this.mirrorPvScratch,
+        this.waterReflMirrorEye,
+        this.waterReflClipZ,
+        this.lastInput.cameraEye,
+        this.waterReflMetersPerUnit,
+      );
     }
     pass.end();
   }
@@ -4151,6 +4194,7 @@ export class EndureWorldSubsystem implements RenderSubsystem {
         if (neededFloats.length / 8 >= MAX_LAMP_LIGHTS) break;
         const inst = stored.instances[i]!;
         const { x: wx, y: wy, unitsPerMeter } = geoToFlatWorld(inst.lng, inst.lat, flatRenderState.pan, flatRenderState.renderMapSize);
+        if (Math.hypot(wx - cameraEye[0], wy - cameraEye[1]) * metersPerUnit > maxDistM) continue;
         const groundZ = inst.relativeToGround ? this.reliefZAt(frame, inst.lng, inst.lat) : 0;
         const baseZ = groundZ + (inst.altitudeMeters ?? 0) * unitsPerMeter;
         const scaleY = Array.isArray(inst.scale) ? inst.scale[2]! : typeof inst.scale === "number" ? inst.scale : 1;

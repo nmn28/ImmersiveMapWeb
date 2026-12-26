@@ -54,6 +54,7 @@ export class StandingFrame {
   /** The trees' frame (`TreeFrameUniformLayout`). */
   readonly treeFrameBuffer: GPUBuffer;
   private group: { generation: number; group: GPUBindGroup } | undefined;
+  private customCameraGroups = new WeakMap<GPUBuffer, { generation: number; group: GPUBindGroup }>();
 
   constructor(
     private readonly device: GPUDevice,
@@ -92,6 +93,31 @@ export class StandingFrame {
       };
     }
     return this.group.group;
+  }
+
+  /** The frame group using a custom camera uniform buffer (e.g. mirrored planar water reflection). */
+  bindGroupWithCamera(cameraBuffer: GPUBuffer): GPUBindGroup {
+    const resources = this.shadows.resources;
+    const generation = resources.generation;
+    const cached = this.customCameraGroups.get(cameraBuffer);
+    if (cached?.generation === generation) {
+      return cached.group;
+    }
+    const group = this.device.createBindGroup({
+      label: "standing frame (custom camera)",
+      layout: this.pipelines.standingFrameLayout,
+      entries: [
+        { binding: 0, resource: { buffer: cameraBuffer } },
+        { binding: 1, resource: { buffer: this.buildingFogBuffer } },
+        { binding: 2, resource: { buffer: resources.shadowUniformBuffer } },
+        { binding: 3, resource: resources.shadowMapView },
+        { binding: 4, resource: resources.comparisonSampler },
+        { binding: 5, resource: { buffer: this.treeFrameBuffer } },
+        { binding: 7, resource: { buffer: this.paletteBuffer } },
+      ],
+    });
+    this.customCameraGroups.set(cameraBuffer, { generation, group });
+    return group;
   }
 
   destroy(): void {
